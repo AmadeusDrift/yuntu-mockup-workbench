@@ -94,6 +94,32 @@ class EffectsTests(unittest.TestCase):
                                        Layer('shade', mode=BlendMode.SOFT_LIGHT)], (4, 4), 'test')
         self.assertEqual([op.get('blend', 'normal') for op in ops], ['normal', 'screen', 'soft_light'])
 
+    def test_thumbnail_skips_only_empty_print_target_and_its_clipping_layers(self):
+        background = Layer('background')
+        target = Layer('PRINT_1', kind='smartobject')
+        target.width = target.height = 0
+        target.has_pixels = lambda: False
+        target.topil = lambda: None
+        clip = Layer('shine', clipping=True)
+        size = (4, 4)
+        compiler = engine.Compiler(self.folder, '__WORKBENCH_PRINT__')
+        compiler.thumbnail_target_ids = {id(target)}
+        ops = compiler.compile_layers([background, target, clip], size, 'thumbnail')
+        renderer = self.renderer(ops)
+        image = renderer.render_scene(renderer.data['scenes'][0], None, 'stretch', {})
+        self.assertEqual(image.tobytes(), background.topil().tobytes())
+        self.assertTrue(target.visible)
+
+        target.width = 4
+        with self.assertRaisesRegex(ValueError, 'PRINT_1.*没有可读取的图层像素'):
+            compiler.compile_layers([background, target], size, 'thumbnail')
+        target.width = 0
+        compiler.thumbnail_target_ids.clear()
+        with self.assertRaisesRegex(ValueError, 'PRINT_1.*没有可读取的图层像素'):
+            compiler.compile_layers([background, target], size, 'export')
+        compiler.target_layer_ids = {id(target)}
+        self.assertEqual(engine.slot_count(compiler.compile_layers([background, target], size, 'export')), 1)
+
     def test_clipped_multiply_white_preserves_backdrop_for_static_and_dynamic_base(self):
         for dynamic in (False, True):
             with self.subTest(dynamic=dynamic):
@@ -107,6 +133,49 @@ class EffectsTests(unittest.TestCase):
                 renderer = self.renderer(ops, workbench=True)
                 out = renderer.render_scene(renderer.data['scenes'][0], Image.new('RGBA', (4, 4), 'white'), 'stretch', {})
                 self.assertEqual(out.getpixel((2, 2)), (100, 150, 200, 255))
+
+    def test_clipped_drop_shadow_uses_layer_shape_then_clips_to_base(self):
+        # Photoshop reference: hidden source pixels can cast a shadow into the
+        # base, but the shadow of visible pixels cannot extend beyond the base.
+        size = (24, 12)
+        background = Layer('Background')
+        background.topil = lambda: Image.new('RGBA', size, 'white')
+        base = Layer('Base')
+        base_image = Image.new('RGBA', size)
+        base_image.paste((160, 200, 160, 255), (4, 2, 14, 10))
+        base.topil = base_image.copy
+        print_image = Image.new('RGBA', size)
+        print_image.paste((220, 40, 40, 255), (1, 4, 3, 8))
+        print_image.paste((220, 40, 40, 255), (10, 4, 13, 8))
+        for dynamic in (False, True):
+            with self.subTest(dynamic=dynamic):
+                compiler = engine.Compiler(self.folder, 'PRODUCT')
+                clipped = Layer('PRODUCT', kind='smartobject', clipping=True)
+                clipped.topil = print_image.copy
+                clipped.has_effects = lambda: True
+                clipped.effects = [SimpleNamespace(
+                    enabled=True, name='DropShadow', descriptor={}, blend_mode=BlendMode.MULTIPLY,
+                    color={b'Rd  ': 0, b'Grn ': 0, b'Bl  ': 0},
+                    angle=180, distance=4, size=0, noise=0, choke=0, opacity=50,
+                )]
+                clipped.tagged_blocks[Tag.SMART_OBJECT_LAYER_DATA1].data = {
+                    b'Sz  ': {b'Wdth': 24, b'Hght': 12}, b'Trnf': [0, 0, 24, 0, 24, 12, 0, 12],
+                }
+                compiler.target_layer_ids = {id(clipped)} if dynamic else set()
+                ops = compiler.compile_layers([background, base, clipped], size, 'Scene')
+                renderer = self.renderer(ops, workbench=True, size=size)
+                rendered = renderer.render_scene(renderer.data['scenes'][0], print_image, 'stretch', {})
+                self.assertEqual(engine.slot_count(ops), int(dynamic))
+                self.assertEqual(rendered.getpixel((5, 6)), (80, 100, 80, 255))
+                self.assertEqual(rendered.getpixel((10, 6)), (220, 40, 40, 255))
+                self.assertEqual(rendered.getpixel((15, 6)), (255, 255, 255, 255))
+
+    def test_other_clipped_layer_styles_remain_unsupported(self):
+        clipped = Layer('Clipped color', clipping=True)
+        clipped.has_effects = lambda: True
+        clipped.effects = [SimpleNamespace(enabled=True, name='ColorOverlay')]
+        with self.assertRaisesRegex(ValueError, 'Clipped color.*只支持简单投影'):
+            engine.Compiler(self.folder, 'PRODUCT').compile_layers([Layer('Base'), clipped], (4, 4), 'Scene')
 
     def test_selected_layer_keeps_real_name_in_errors(self):
         compiler = engine.Compiler(self.folder, '__WORKBENCH_PRINT__')

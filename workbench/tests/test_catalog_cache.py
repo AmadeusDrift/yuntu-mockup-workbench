@@ -33,6 +33,24 @@ class CatalogTests(unittest.TestCase):
                   dict(id='3', name='FIXED', source='b')]
         self.assertEqual(catalog.detect_targets(layers), {'1', '2'})
 
+    def test_hidden_root_and_scene_instances_identify_print_without_layer_names(self):
+        import catalog
+        layers = [dict(id='3', name='原始内容', source='print', root=True, visible=False),
+                  dict(id='0.0', name='图层 A', source='print', visible=True),
+                  dict(id='1.1', name='图层 B', source='print', visible=True),
+                  dict(id='0.1', name='背景 A', source='background', visible=True),
+                  dict(id='1.0', name='背景 B', source='background', visible=True),
+                  dict(id='2.0', name='备用', source='print', visible=False)]
+        self.assertEqual(catalog.detect_targets(layers), {'0.0', '1.1'})
+
+    def test_multiple_unlabelled_linked_sources_require_manual_mapping(self):
+        import catalog
+        layers = [dict(id='3', name='原始内容', source='a', root=True, visible=False),
+                  dict(id='4', name='其他内容', source='b', root=True, visible=False),
+                  dict(id='0.0', name='图层 A', source='a', visible=True),
+                  dict(id='0.1', name='图层 B', source='b', visible=True)]
+        self.assertEqual(catalog.detect_targets(layers), set())
+
     def test_no_guessing_arbitrary_smart_objects(self):
         import catalog
         self.assertEqual(catalog.detect_targets([dict(id='1', name='背景', source='a')]), set())
@@ -82,6 +100,37 @@ class CacheTests(unittest.TestCase):
             template['scenes'][0]['mode']='fixed'
             self.assertNotEqual(store.ensure(template,build),first)
             self.assertEqual(len(calls),2)
+
+    def test_rebuilds_cache_when_directory_exists_without_manifest(self):
+        import cache
+        with tempfile.TemporaryDirectory() as td:
+            store = cache.DiskCache(td)
+            template = {'name': 'test', 'digest': 'abc', 'scenes': []}
+            target = store.root / cache.cache_key(template)
+            target.mkdir()
+            (target / 'orphan.png').write_bytes(b'old cache asset')
+
+            manifest = store.ensure(template, lambda stage: (stage / 'template.json').write_text('{}'))
+
+            self.assertEqual(manifest, target / 'template.json')
+            self.assertEqual(manifest.read_text(), '{}')
+            self.assertFalse((target / 'orphan.png').exists())
+            self.assertEqual(list(store.root.iterdir()), [target])
+
+    def test_reuses_cache_published_during_build(self):
+        import cache
+        with tempfile.TemporaryDirectory() as td:
+            store, other = cache.DiskCache(td), cache.DiskCache(td)
+            template = {'name': 'test', 'digest': 'abc', 'scenes': []}
+
+            def build(stage):
+                other.ensure(template, lambda path: (path / 'template.json').write_text('{"first": true}'))
+                (stage / 'template.json').write_text('{"first": false}')
+
+            manifest = store.ensure(template, build)
+
+            self.assertEqual(json.loads(manifest.read_text()), {'first': True})
+            self.assertEqual(list(store.root.iterdir()), [manifest.parent])
 
     def test_clean_preserves_active_cache_and_never_touches_source(self):
         import cache

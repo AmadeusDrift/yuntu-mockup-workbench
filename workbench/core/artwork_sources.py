@@ -30,7 +30,7 @@ def group_members(folder, allow_single=False):
 def natural(value):
     return [int(p) if p.isdigit() else p.casefold() for p in re.split(r'(\d+)',value)]
 
-def discover(folder,extensions=EXTENSIONS,exclude=None):
+def discover(folder,extensions=EXTENSIONS,exclude=None,*,recursive=True):
     root=Path(folder)
     if not str(folder).strip() or not root.is_dir():raise ValueError('请选择存在的印花文件夹')
     excluded=['预览','参考','preview','reference'] if exclude is None else exclude
@@ -42,7 +42,8 @@ def discover(folder,extensions=EXTENSIONS,exclude=None):
         if (directory/'运行状态.json').is_file():return
         for path in sorted(directory.iterdir(),key=order):
             if linked(path):continue
-            if path.is_dir():walk(path)
+            if path.is_dir():
+                if recursive:walk(path)
             elif path.suffix.lower() in extensions and not any(word.casefold() in path.name.casefold() for word in excluded if word):result.append(path)
     walk(root)
     return result

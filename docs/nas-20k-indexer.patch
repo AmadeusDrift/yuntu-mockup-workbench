@@ -1,0 +1,31 @@
+--- a/request-index-102.mjs
++++ b/request-index-102.mjs
+@@ -11,7 +11,9 @@
+ const imagePattern = /\.jpe?g$/i;
+ const verifyName = /^([a-z0-9][a-z0-9_-]{0,63})\.([a-f0-9]{32})\.verify\.json$/;
+ const maxImageBytes = 25 * 1024 * 1024;
+-const maxRequestBytes = 4 * 1024 * 1024;
++const maxRequestBytes = 16 * 1024 * 1024;
++const maxRequestItems = 20000;
++const maxReceiptBytes = 32 * 1024 * 1024;
+ const sha256 = (value) => createHash("sha256").update(value).digest("hex");
+ const stamp = (info) => [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":");
+ const invalidText = /[\u0000-\u001f\ufffe\uffff]/u;
+@@ -119,7 +121,7 @@
+       typeof data.batchId !== "string" || !identifier.test(data.batchId) ||
+       typeof data.product !== "string" || data.product.length > 150 || !data.product.trim() || invalidText.test(data.product) ||
+       !source || source[0].toLowerCase() !== operatorId ||
+-      !Array.isArray(data.items) || !data.items.length || data.items.length > 10000) {
++      !Array.isArray(data.items) || !data.items.length || data.items.length > maxRequestItems) {
+     return { issue: "invalid_request_fields_or_operator_scope" };
+   }
+   const positions = new Set();
+@@ -268,7 +270,7 @@
+     const name = "urls-" + ready.exportId + ".xlsx";
+     const expectedBook = sha256(buildRequestWorkbook(ready));
+     const resultPath = join(folder,"urls.json"), bookPath = join(folder,name);
+-    const receipt = await readRegular(resultPath, 16 * 1024 * 1024);
++    const receipt = await readRegular(resultPath, maxReceiptBytes);
+     const published = decoded(receipt.buffer);
+     if (!isDeepStrictEqual(published, {...ready, workbook:{file:name, sha256:expectedBook}}))
+       return {status:"mismatch", issues:[{reason:"result_changed"}]};

@@ -46,6 +46,30 @@ class CompatibilityTests(unittest.TestCase):
             result=self.audit_layers([base,effect])
             self.assertEqual(result['status'],'ready')
 
+    def test_empty_text_placeholder_does_not_block_or_expose_clipping_layers(self):
+        from types import SimpleNamespace
+        from test_effects import Layer
+        placeholder = Layer('empty text', kind='type')
+        placeholder.text = ''
+        placeholder.width = placeholder.height = 0
+        placeholder._record.channel_info = [SimpleNamespace(length=2)] * 4
+        placeholder.topil = lambda: None
+        clipped = Layer('clipped adjustment', kind='selectivecolor', clipping=True)
+        result = self.audit_layers([Layer('background'), placeholder, clipped])
+        self.assertEqual(result['status'], 'ready', result['issues'])
+
+    def test_text_with_content_and_missing_pixels_is_still_blocked(self):
+        from types import SimpleNamespace
+        from test_effects import Layer
+        text = Layer('missing raster', kind='type')
+        text.text = 'Visible label'
+        text.width = text.height = 0
+        text._record.channel_info = [SimpleNamespace(length=2)] * 4
+        text.topil = lambda: None
+        result = self.audit_layers([text])
+        self.assertEqual(result['status'], 'blocked')
+        self.assertIn('没有可读取的图层像素', result['issues'][0]['message'])
+
     def test_multiple_unsupported_effects_are_reported_but_hidden_effect_is_ignored(self):
         from test_effects import Layer
         hidden=Layer('hidden',kind='selectivecolor');hidden.visible=False

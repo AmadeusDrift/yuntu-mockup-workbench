@@ -7,12 +7,12 @@ import engine
 
 
 class PlacementTests(unittest.TestCase):
-    def renderer(self, size=(40, 40), mask=False):
+    def renderer(self, size=(40, 40), mask=False, inset=0):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         root = Path(folder.name)
         w,h=size
-        slot=dict(kind='slot', native_size=list(size),quad=[[0,0],[w,0],[w,h],[0,h]])
+        slot=dict(kind='slot', native_size=list(size),quad=[[inset,inset],[w-inset,inset],[w-inset,h-inset],[inset,h-inset]])
         if mask:
             m=Image.new('L',size,0);m.paste(255,(10,10,30,30));m.save(root/'mask.png');slot['mask']='mask.png'
         scene=dict(name='test',width=w,height=h,ops=[slot])
@@ -30,6 +30,28 @@ class PlacementTests(unittest.TestCase):
         renderer,scene=self.renderer(mask=True)
         result=renderer.render_scene(scene,Image.new('RGBA',(40,40),'red'),'contain',{},placement={'scale':50,'offset_x':25})
         self.assertEqual(result.getchannel('A').getbbox(),(20,10,30,30))
+
+    def test_complete_fit_keeps_artwork_beyond_unmasked_slot_in_preview_and_export(self):
+        full, _ = self.renderer((80, 80), inset=20)
+        artwork = Image.new('RGBA', (40, 40))
+        artwork.paste('red', (4, 0, 36, 40))
+        artwork.paste((0, 0, 0, 0), (8, 8, 32, 28))
+        artwork.paste('blue', (12, 34, 28, 40))
+        for fit in ('auto', 'contain'):
+            for renderer in (full, full.scaled_preview(40)):
+                scene = renderer.data['scenes'][0]
+                edge = scene['height']
+                with self.subTest(fit=fit, edge=edge):
+                    result = renderer.render_scene(scene, artwork, fit, {}, placement={'offset_y': 25})
+                    self.assertEqual(result.getpixel((edge // 2, 17 * edge // 20)), (0, 0, 255, 255))
+                    self.assertEqual(result.getpixel((edge // 2, 19 * edge // 20))[3], 0)
+
+    def test_cover_and_psd_masks_keep_the_print_boundary(self):
+        art = Image.new('RGBA', (80, 80), 'red')
+        for mode, masked in (('cover', False), ('contain', True)):
+            renderer, scene = self.renderer((80, 80), mask=masked, inset=20)
+            result = renderer.render_scene(scene, art, mode, {}, placement={'offset_y': 10})
+            self.assertEqual(result.getpixel((40, 62))[3], 0)
 
     def test_default_is_pixel_identical_for_all_fits_and_rotations(self):
         renderer,scene=self.renderer()

@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import time
 from PIL import Image
+from image_export import save_image
 
 WORKERS=2
 JOURNAL='批次进度追加.jsonl'
@@ -38,6 +39,8 @@ def input_snapshot(folder,extensions,limit,exclude=None,legacy=False):
 def prepare_product(renderer,source,local_dir,settings,expected_signature):
     """Workers only write their own local input/output cache, never the batch."""
     source=Path(source)
+    from artwork_selection import for_source
+    settings=for_source(settings,source)
     if signature(source)!=tuple(expected_signature): raise ValueError('原图在批次准备后发生变化，请新建批次。')
     job=Path(tempfile.mkdtemp(prefix='sku_',dir=str(local_dir)))
     try:
@@ -53,9 +56,7 @@ def prepare_product(renderer,source,local_dir,settings,expected_signature):
             size=image.size
             try:
                 def encode(target):
-                    if settings['format']=='jpg':
-                        image.save(target,format='JPEG',quality=settings['quality'],subsampling=0,dpi=(settings['ppi'],)*2)
-                    else:image.save(target,format='PNG',dpi=(settings['ppi'],)*2)
+                    save_image(image,target,settings)
                 if renderer.data.get('workbench') and renderer.data['scenes'][index-1].get('fixed'):
                     # One encoded fixed page per batch, then copy it into each SKU.
                     fixed=Path(local_dir)/f'fixed_{index:02d}.{settings["format"]}'
@@ -153,6 +154,49 @@ def publish_product(prepared,dest,source_name,record_before,journal,state,safe_n
     finally:
         remove_upload(stage,dest)
 
+def publish_flat_product(prepared, dest, output, source_name, previous, journal, state, names):
+    """Publish shared-folder files with durable ownership for interrupted retries."""
+    owned = set(previous.get('owned', []))
+    if previous.get('status') == '成功':
+        owned.update(previous['outputs'])
+    for name in names:
+        target = output / name
+        if target.is_symlink() or target.exists() and not target.is_file():
+            raise ValueError(f'已有同名文件，未覆盖：{name}')
+        if target.is_file() and name not in owned:
+            expected = previous.get('sha256', {}).get(name)
+            if not expected or sha256(target) != expected:
+                raise ValueError(f'已有同名文件，未覆盖：{name}')
+            owned.add(name)
+    stage = Path(tempfile.mkdtemp(prefix='.upload_', dir=dest))
+    try:
+        files = prepared['files']
+        for file, name in zip(files, names):
+            copy_validated(file, stage / name)
+        record = {'status': '成功', 'count': len(names), 'outputs': names,
+                  'sizes': {name: file['bytes'] for name, file in zip(names, files)},
+                  'sha256': {name: file['sha256'] for name, file in zip(names, files)}}
+        pending = dict(record, status='发布中', owned=sorted(owned))
+        append_record(journal, source_name, pending)
+        state['records'][source_name] = pending
+        try:
+            for name in names:
+                target = output / name
+                if name in owned:
+                    os.replace(stage / name, target)
+                elif os.name == 'nt':
+                    os.rename(stage / name, target)
+                else:
+                    os.link(stage / name, target)
+        except OSError as error:
+            raise ProgressWriteError(f'发布成品时中断，可在批次记录中继续：{error}') from error
+        append_record(journal, source_name, record)
+        state['records'][source_name] = record
+        return record
+    finally:
+        remove_upload(stage, dest)
+
+
 @contextmanager
 def batch_lock(dest):
     with open(dest/LOCK,'a+b') as stream:
@@ -222,28 +266,58 @@ def checkpoint(api,dest,state,files,journal=None):
     if journal is not None:
         journal.seek(0);journal.truncate();journal.flush();os.fsync(journal.fileno())
 
-def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=None,control=None,progress=lambda *args:None,workers=WORKERS):
+def batch_inputs(api, source, settings, limit):
+    from artwork_selection import select_paths
+    if limit<0:raise ValueError('测试数量不能为负数')
+    if 'input_layout' not in settings:
+        from artwork_sources import legacy_discover
+        paths = legacy_discover(source, api.EXTENSIONS)
+    else:
+        selected = settings.get('selected_artworks', []) if settings.get('export_scope') == 'selected' else []
+        top_level = selected and all(Path(p).parent == source for p in selected)
+        paths = discover(source, api.EXTENSIONS, exclude=settings.get('input_exclude'), recursive=not top_level)
+    paths = select_paths(paths, settings)
+    if limit:paths=paths[:limit]
+    if not paths: raise ValueError('输入文件夹中没有可处理的印花图片')
+    return [(path, *signature(path)) for path in paths]
+
+
+def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=None,control=None,progress=lambda *args:None,workers=WORKERS,flat_output=None,input_files=None,on_product=None):
     start=time.perf_counter()
     if isinstance(workers,bool) or not isinstance(workers,int) or workers not in (1,2): raise ValueError('并行套数只能为1或2。')
     settings=api.settings_checked(settings);control=control or api.Control()
     source=Path(input_folder).resolve()
-    files=input_snapshot(source,api.EXTENSIONS,limit,settings.get('input_exclude'),legacy='input_layout' not in settings)
-    if not files: raise ValueError('输入文件夹中没有可处理的印花图片')
     from export_naming import plan_outputs
-    plans=plan_outputs(files,len(json.loads(Path(manifest).read_text(encoding='utf-8'))['scenes']),settings,api.safe_name,source_root=source)
+    template_data = json.loads(Path(manifest).read_text(encoding='utf-8'))
+    if flat_output is not None:
+        files, plans = flat_output['files'], flat_output['plans']
+        output = flat_output['root']
+        dest = Path(output_folder)
+        schema = 'flat_v1'
+    else:
+        files = input_files if input_files is not None else batch_inputs(api, source, settings, limit)
+        plans = plan_outputs(files, len(template_data['scenes']), settings, api.safe_name, source_root=source,
+                             template_name=settings.get('batch_template_name', Path(manifest).stem))
+        output = None
+        schema = 'custom_patterns_v2' if 'naming' in settings else 'source_sequence_v1'
     identity={'template_hash':hashlib.sha256(Path(manifest).read_bytes()).hexdigest(),'input':str(source),
-              'settings':settings,'naming_schema':'custom_patterns_v2' if 'naming' in settings else 'source_sequence_v1',
+              'settings':settings,'naming_schema':schema,
               'files':[[source_key(path,source),size,mtime] for path,size,mtime in files]}
-    if any(path.is_dir() for path,_,_ in files):validate_roles(json.loads(Path(manifest).read_text(encoding='utf-8')))
-    dest=Path(resume) if resume else api.unique_dir(output_folder,'高速套图')
+    if any(path.is_dir() for path,_,_ in files):validate_roles(template_data)
+    if flat_output is None:
+        dest = Path(resume) if resume else api.unique_dir(output_folder,'高速套图')
     with batch_lock(dest):
         if resume:
             state=json.loads((dest/'运行状态.json').read_text(encoding='utf-8'))
-            if state['identity'].get('naming_schema') not in ('source_sequence_v1','custom_patterns_v2'): raise ValueError('这个旧批次的命名规则不同，请新建批次。')
+            if state['identity'].get('naming_schema') not in ('source_sequence_v1','custom_patterns_v2','flat_v1'): raise ValueError('这个旧批次的命名规则不同，请新建批次。')
             if state['identity']!=identity: raise ValueError('输入文件、模板或输出设置与原批次不同，不能继续该批次')
             replay_journal(dest,state)
         else: state={'identity':identity,'records':{},'template_path':str(Path(manifest).resolve())}
         renderer=api.Renderer(manifest)  # Fully initialized shared, read-only assets/maps.
+        # Continue earlier batches with their original clipping behavior.
+        state.setdefault('placement_version',1 if resume else api.PLACEMENT_VERSION)
+        if state['placement_version']==1:
+            renderer.allow_placement_overflow=False
         renderer._fixed_export_lock=threading.Lock()
         expected=len(renderer.data['scenes']);state['status']='运行中'
         state['batch_mode']='two_product_local_pipeline_v1'
@@ -262,7 +336,9 @@ def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=No
                         while next_index<len(files) and len(pending)<workers and not control.stop.is_set() and not control.paused.is_set():
                             path,size,mtime=files[next_index];next_index+=1
                             old=state['records'].get(source_key(path,source),{})
-                            if completed_record(dest,old,expected):
+                            if completed_record(output if output is not None else dest,old,expected):
+                                if on_product:
+                                    on_product(source_key(path,source), old, reused=True)
                                 completed+=1;progress(completed,len(files),source_key(path,source),'已完成，跳过',str(dest));continue
                             job=pool.submit(prepare_product,renderer,path,local_root,settings,(size,mtime))
                             pending[job]=(path,old)
@@ -276,13 +352,23 @@ def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=No
                             path,old=pending.pop(job);prepared=None
                             try:
                                 prepared=job.result()
-                                record=publish_product(prepared,dest,source_key(path,source),old,journal,state,api.safe_name,plans[source_key(path,source)])
+                                key = source_key(path, source)
+                                if output is not None:
+                                    record = publish_flat_product(prepared, dest, output, key, old, journal, state, plans[key]['files'])
+                                else:
+                                    record = publish_product(prepared, dest, key, old, journal, state, api.safe_name, plans[key])
                             except ProgressWriteError: raise
                             except Exception as error:
-                                record={'status':'失败','count':0,'outputs':[],'error':str(error)}
+                                record = {'status': '失败', 'count': 0, 'outputs': [], 'error': str(error)}
+                                if output is not None and old:
+                                    record = dict(old, status='失败', count=0, error=str(error))
+                                    if old['status'] == '成功':
+                                        record['owned'] = old['outputs']
                                 append_record(journal,source_key(path,source),record);state['records'][source_key(path,source)]=record
                             finally:
                                 if prepared is not None: remove_local_job(prepared['dir'],local_root)
+                            if on_product and record['status'] == '成功':
+                                on_product(source_key(path,source), record)
                             writer.writerow([source_key(path,source),record['status'],record.get('count',0),record.get('error','')]);csv_stream.flush()
                             completed+=1;progress(completed,len(files),source_key(path,source),record['status'],str(dest))
             except BaseException:

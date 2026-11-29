@@ -61,6 +61,7 @@ async function main(){
   report.checks.push('13 template thumbnails; desktop bridge; auto/original-size defaults; advanced collapsed');
   const rejection=await evaluate(async()=>{try{await window.desktop.choose('invalid');return false}catch{return true}});assert(rejection);
   report.checks.push('native IPC sender and argument validation');
+  await evaluate(()=>{document.querySelector('[data-nas-mode="local"]').click();return true});
   await nativeFolder('choose-input',fixtures);
   await wait(()=>document.querySelectorAll('[data-artwork]').length===3);
   assert.equal(await evaluate(()=>document.querySelector('#input-path').value),fixtures);

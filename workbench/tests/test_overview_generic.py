@@ -6,6 +6,30 @@ from artwork_sources import discover
 from export_naming import plan_outputs
 
 class GenericOverviewTests(unittest.TestCase):
+ def test_overview_inverts_across_pages_and_handles_external_images(self):
+  from service import Service
+  with tempfile.TemporaryDirectory() as td:
+   root=Path(td);folder=root/'artwork';folder.mkdir()
+   paths=[folder/f'art-{i:02d}.png' for i in range(45)]
+   external=root/'external.png'
+   for path in [*paths,folder/'reference.png',external]:
+    path.touch()
+   service=Service(root/'data')
+   first=service.invert_overview_selection(str(folder), ['reference'], [str(external)], [str(paths[0])])
+   self.assertEqual(first['selected'],[str(p.resolve()) for p in [*paths[1:],external]])
+   second=service.invert_overview_selection(str(folder), ['reference'], [str(external)], first['selected'])
+   self.assertEqual(second['selected'],[str(paths[0].resolve())])
+   self.assertEqual(service.invert_overview_selection('', [], [str(external)], [])['selected'],[str(external.resolve())])
+
+ def test_overview_inversion_cannot_exceed_the_selection_limit(self):
+  from service import Service
+  with tempfile.TemporaryDirectory() as td:
+   root=Path(td);folder=root/'artwork';folder.mkdir()
+   for i in range(101):
+    (folder/f'{i}.png').touch()
+   with self.assertRaisesRegex(ValueError,'100'):
+    Service(root/'data').invert_overview_selection(str(folder), [], [], [])
+
  def test_any_number_any_names_group_by_folder(self):
   with tempfile.TemporaryDirectory() as td:
    root=Path(td);group=root/'款式A';group.mkdir()

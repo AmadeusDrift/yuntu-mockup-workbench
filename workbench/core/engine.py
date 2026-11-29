@@ -17,6 +17,7 @@ import numpy as np
 from PIL import Image, ImageChops, ImageCms, ImageFilter, ImageOps
 
 VERSION = 4
+PLACEMENT_VERSION = 2
 BATCH_WORKERS = 2
 EXTENSIONS = {'.jpg', '.jpeg', '.png', '.tif', '.tiff', '.webp', '.bmp'}
 MODES = {'auto', 'contain', 'cover', 'cover_bleed', 'stretch'}
@@ -104,6 +105,7 @@ class Compiler:
         self.index = 0
         self.warnings = []
         self.progress = lambda text:None
+        self.thumbnail_target_ids = set()
 
     def asset(self, image):
         self.index += 1
@@ -324,6 +326,16 @@ class Compiler:
             self.warnings.append('网格变形使用缓存近似映射；请先核对图案位置、弯曲边缘和细节。')
         return slot
 
+    @staticmethod
+    def empty_raster(layer):
+        """Identify empty Photoshop layers without hiding unreadable artwork."""
+        if layer.kind not in ('pixel', 'type') or (layer.kind == 'type' and layer.text != ''):
+            return False
+        return ((layer.width == 0 or layer.height == 0)
+                and not layer.has_effects()
+                and all(info.length == 2 for info in layer._record.channel_info)
+                and layer.topil() is None)
+
     def compile_layers(self, layers, size, label, force_visible=None):
         from psd_tools.constants import BlendMode
         from psd_adjustments import SUPPORTED_KINDS, compile_adjustment
@@ -338,7 +350,12 @@ class Compiler:
                 static=Image.new('RGBA',size)
         layers=list(layers)
         for index,layer in enumerate(layers):
-            if layer is not force_visible and not layer.visible:
+            # A print placeholder can have a valid replacement transform but
+            # no saved pixels or effects to contribute to the original image.
+            empty_print = (id(layer) in self.thumbnail_target_ids
+                           and (layer.width, layer.height) == (0, 0)
+                           and not layer.has_pixels() and not layer.has_effects())
+            if empty_print or (layer is not force_visible and not layer.visible):
                 if not layer.clipping:
                     clip_stack=None;clip_hidden=True
                 continue
@@ -347,10 +364,12 @@ class Compiler:
                 if clip_hidden:continue
                 if clip_stack is None or layer.is_group():
                     raise ValueError(here+'：当前只支持剪贴到普通位图/形状或产品智能对象基层，且基层不透明度需为100%')
-                if layer.has_effects():
-                    raise ValueError(here+'：剪贴层自身使用了图层样式，当前暂不支持')
             else:
                 clip_stack=None;clip_hidden=False
+            if self.empty_raster(layer):
+                if not layer.clipping:
+                    clip_hidden=True
+                continue
             blend_if=self.check_layer(layer,here)
             if layer.kind in SUPPORTED_KINDS:
                 if layer.blend_mode!=BlendMode.NORMAL or layer.has_effects():
@@ -411,9 +430,6 @@ class Compiler:
                     raise ValueError(here+'：暂不支持此类调整/填充图层（'+layer.kind+'），请在副本中预先栅格化')
                 bitmap=layer.topil()
                 if bitmap is None:
-                    if layer.kind=='pixel' and (layer.width==0 or layer.height==0) and not layer.has_effects() and all(info.length==2 for info in layer._record.channel_info):
-                        if not layer.clipping:clip_stack=None;clip_hidden=True
-                        continue
                     raise ValueError(here+'：PSD 中没有可读取的图层像素，请在 Photoshop 中重新保存，或将固定层栅格化')
                 full=Image.new('RGBA',size)
                 full.alpha_composite(bitmap.convert('RGBA'),dest=(layer.left,layer.top))
@@ -425,12 +441,15 @@ class Compiler:
                     if ImageChops.difference(full.getchannel('A'),mask).getbbox() is None:
                         mask=None
                 if mask:full.putalpha(ImageChops.multiply(full.getchannel('A'),mask))
-                full=self.color_overlays(full,layer,here)
-                shadow=self.shadow(layer,here,ignore_color_overlay=True)
-                if shadow:shadow=dict(shadow,opacity=shadow['opacity']*layer.opacity/255)
+                if not layer.clipping:
+                    full=self.color_overlays(full,layer,here)
+                shadow=self.shadow(layer,here,ignore_color_overlay=not layer.clipping)
+                if shadow and not layer.clipping:shadow=dict(shadow,opacity=shadow['opacity']*layer.opacity/255)
                 if layer.clipping:
-                    clip_stack['ops'].append({'kind':'static','asset':self.asset(apply_opacity(full,layer.opacity)),
-                                              'blend':self.blend_name(layer),'blend_if':blend_if})
+                    # The renderer draws the shadow inside the clipping group.
+                    # Store the unattenuated alpha for the shadow's source shape.
+                    clip_stack['ops'].append({'kind':'static','asset':self.asset(full),'opacity':layer.opacity,
+                                             'shadow':shadow,'blend':self.blend_name(layer),'blend_if':blend_if})
                 elif index+1<len(layers) and layers[index+1].clipping:
                     self.check_clip_base(layer,here,blend_if)
                     flush()
@@ -750,14 +769,17 @@ def prepare_placement_artwork(artwork,size,mode,fit_policy=2,orientation='origin
         rotation=angle,mode=mode,preserve_alpha=preserve_alpha)
 
 
-def fit_placed_artwork(artwork,size,mode,placement,fit_policy=2,orientation='original',rotation=0,preserve_alpha=False,reference_size=None):
-    scale,dx,dy=placement_values(placement);scale/=100
-    reference_size=reference_size or size
+def placed_artwork_sample(artwork,size,mode,placement,fit_policy,orientation,rotation,reference_size):
+    scale,dx,dy=placement;scale/=100
     image,layout=prepare_placement_artwork(artwork,reference_size,mode,fit_policy,orientation,rotation)
     a,b,c,d,x,y=layout['affine'];tw,th=reference_size
     a*=scale;b*=scale;c*=scale;d*=scale
     x=tw/2+(x-tw/2)*scale+tw*dx/100
     y=th/2+(y-th/2)*scale+th*dy/100
+    left=tw/2+(layout['x']-tw/2)*scale+tw*dx/100
+    top=th/2+(layout['y']-th/2)*scale+th*dy/100
+    overflow=(left < -1e-6 or top < -1e-6 or left+layout['width']*scale > tw+1e-6
+              or top+layout['height']*scale > th+1e-6)
     det=a*d-b*c
     matrix=(d/det,-c/det,(c*y-d*x)/det,-b/det,a/det,(b*x-a*y)/det)
     if tuple(reference_size)!=tuple(size):
@@ -773,8 +795,17 @@ def fit_placed_artwork(artwork,size,mode,placement,fit_policy=2,orientation='ori
         reduced=(max(1,math.ceil(w*rx)),max(1,math.ceil(h*ry)))
         image=image.resize(reduced,Image.Resampling.LANCZOS)
         matrix=tuple(value*(reduced[0]/w if index<3 else reduced[1]/h) for index,value in enumerate(matrix))
-    fill='white' if layout['mode']=='contain' and not (preserve_alpha or layout['preserve_alpha']) else (0,0,0,0)
-    return image.transform(size,Image.Transform.AFFINE,matrix,Image.Resampling.BICUBIC,fillcolor=fill)
+    return image,matrix,layout,overflow
+
+
+def project_placed_artwork(image, size, matrix, projection):
+    # Compose the scene-to-slot homography with the slot-to-artwork affine.
+    # Sampling the scene directly avoids clipping to an intermediate slot canvas.
+    x=projection[:3];y=projection[3:6];denominator=(*projection[6:],1)
+    def row(a,b,c):
+        return tuple(a*u+b*v+c*w for u,v,w in zip(x,y,denominator))
+    coeff=(*row(*matrix[:3]),*row(*matrix[3:]),*projection[6:])
+    return image.transform(size,Image.Transform.PERSPECTIVE,coeff,Image.Resampling.BICUBIC)
 
 
 class Renderer:
@@ -787,6 +818,7 @@ class Renderer:
         self._fixed_images={}
         self._fixed_settings=None
         self._static_layers={}
+        self.allow_placement_overflow=bool(self.data.get('workbench'))
         def walk(ops):
             for op in ops:
                 for key in ('asset','mask','base'):
@@ -817,7 +849,8 @@ class Renderer:
 
     def render_scene(self,scene,artwork,mode,prepared,fit_policy=2,orientation='original',rotation=0,placement=None):
         size=(scene['width'],scene['height'])
-        placed=placement_values(placement)!=(100,0,0)
+        placement_key=placement_values(placement)
+        placed=placement_key!=(100,0,0)
         def compose(ops,initial=None,region=None):
             from blend_modes import composite_rgba
             local_size=(region[2]-region[0],region[3]-region[1]) if region else size
@@ -863,21 +896,25 @@ class Renderer:
                     slot_artwork=artwork[role] if isinstance(artwork,dict) else artwork
                     slot_prepared=prepared.setdefault(('role',role),{}) if isinstance(artwork,dict) else prepared
                     stage_size=tuple(op['native_size'])
-                    if op.get('preview_native_size'):
-                        original_size=tuple(op['preview_native_size'])
-                        preview_key=('preview',original_size,stage_size,placement_values(placement),mode,fit_policy,orientation,rotation)
-                        if preview_key not in slot_prepared:
-                            slot_prepared[preview_key]=fit_placed_artwork(slot_artwork,stage_size,mode,placement,
-                                fit_policy,orientation,rotation,preserve_alpha=bool(self.data.get('workbench')),
-                                reference_size=original_size)
-                        stage_size=preview_key
-                    elif placed:
-                        placement_key=('placement',stage_size,placement_values(placement),mode,fit_policy,orientation,rotation)
-                        if placement_key not in slot_prepared:
-                            slot_prepared[placement_key]=fit_placed_artwork(slot_artwork,stage_size,mode,placement,
-                                fit_policy,orientation,rotation,preserve_alpha=bool(self.data.get('workbench')))
-                        stage_size=placement_key
-                    if stage_size not in slot_prepared:
+                    layer=None
+                    if placed or op.get('preview_native_size'):
+                        original_size=tuple(op.get('preview_native_size',stage_size))
+                        sample_key=('placement',original_size,stage_size,placement_key,mode,fit_policy,orientation,rotation)
+                        if sample_key not in slot_prepared:
+                            slot_prepared[sample_key]=placed_artwork_sample(slot_artwork,stage_size,mode,placement_key,
+                                fit_policy,orientation,rotation,original_size)
+                        image,matrix,layout,overflow=slot_prepared[sample_key]
+                        if (self.allow_placement_overflow and placed and overflow and layout['mode']=='contain'
+                                and not (op.get('mask') or op.get('warp'))):
+                            layer=project_placed_artwork(image,size,matrix,op['coeff'])
+                        else:
+                            fitted_key=('fitted',sample_key)
+                            if fitted_key not in slot_prepared:
+                                white=layout['mode']=='contain' and not (self.data.get('workbench') or layout['preserve_alpha'])
+                                slot_prepared[fitted_key]=image.transform(stage_size,Image.Transform.AFFINE,matrix,
+                                    Image.Resampling.BICUBIC,fillcolor='white' if white else (0,0,0,0))
+                            stage_size=fitted_key
+                    if layer is None and stage_size not in slot_prepared:
                         working=slot_artwork
                         if mode=='cover_bleed':
                             if 'cover_artwork' not in slot_prepared:slot_prepared['cover_artwork']=prepare_cover_artwork(slot_artwork)
@@ -895,11 +932,11 @@ class Renderer:
                         elif mode=='cover_bleed':slot_prepared[stage_size]=cover_with_bleed(working,stage_size)
                         else:slot_prepared[stage_size]=fit_image(working,stage_size,mode,
                             preserve_alpha=bool(self.data.get('workbench')),policy=fit_policy)
-                    if op.get('warp'):
+                    if layer is None and op.get('warp'):
                         from quilt_warp import render_rgba
                         layer=render_rgba(slot_prepared[stage_size],self.warp_maps[op['warp']])
                         if layer.size!=size:raise ValueError('网格映射尺寸与场景不一致，请重新导入 PSD')
-                    else:
+                    elif layer is None:
                         layer=slot_prepared[stage_size].transform(size,Image.Transform.PERSPECTIVE,op['coeff'],Image.Resampling.BICUBIC)
                 else:raise ValueError('未知模板步骤')
                 if op['kind']=='static':
@@ -920,6 +957,8 @@ class Renderer:
         return compose(scene['ops'])
 
     def render(self,path,settings,scene_indices=None):
+        from artwork_selection import for_source
+        settings=for_source(settings,path)
         from artwork_sources import group_members,validate_roles
         members=group_members(path)
         if members:validate_roles(self.data)
@@ -955,9 +994,9 @@ class Renderer:
             im=self.render_scene(scene,artwork,settings['fit'],prepared,fit_policy=settings.get('fit_policy',1),orientation=settings.get('orientation','original'),rotation=settings.get('rotation',0),placement=settings)
             target=(settings['width'],settings['height'])
             if target!=(0,0):
-                fitted=ImageOps.contain(im,target,Image.Resampling.BICUBIC)
-                output=Image.new('RGBA',target,(255,255,255,255) if settings['format']=='jpg' else (0,0,0,0))
-                output.paste(fitted,((target[0]-fitted.width)//2,(target[1]-fitted.height)//2))
+                from image_export import resize_canvas
+                output=resize_canvas(im,target,format=settings['format'])
+                im.close()
                 im=output
             if settings['format']=='jpg':
                 alpha=im.getchannel('A')
@@ -969,7 +1008,8 @@ class Renderer:
 
 
 def settings_checked(settings):
-    s=dict(settings)
+    from artwork_selection import checked
+    s=checked(settings)
     placement_values(s)
     for key in ('width','height','ppi','quality'):s[key]=int(s[key])
     if (s['width'],s['height'])!=(0,0) and (min(s['width'],s['height'])<16 or max(s['width'],s['height'])>8192 or s['width']*s['height']>32_000_000):
@@ -988,6 +1028,11 @@ def settings_checked(settings):
     if 'naming' in s:
         from export_naming import checked_naming
         s['naming']=checked_naming(s['naming'],safe_name)
+    if s.get('output_layout', 'folders') not in ('folders', 'flat'):
+        raise ValueError('输出目录结构无效')
+    if s.get('output_layout') == 'flat' and 'flat_naming' in s:
+        from export_naming import checked_flat_naming
+        s['flat_naming'] = checked_flat_naming(s['flat_naming'], safe_name)
     return s
 
 
@@ -1001,7 +1046,7 @@ class Control:
         return not self.stop.is_set()
 
 
-def batch(manifest,input_folder,output_folder,settings,limit=0,resume=None,control=None,progress=lambda *args:None,workers=BATCH_WORKERS):
+def batch(manifest,input_folder,output_folder,settings,limit=0,resume=None,control=None,progress=lambda *args:None,workers=BATCH_WORKERS,flat_output=None,input_files=None,on_product=None):
     from parallel_batch import run_batch
     return run_batch(sys.modules[__name__],manifest,input_folder,output_folder,settings,
-                     limit=limit,resume=resume,control=control,progress=progress,workers=workers)
+                     limit=limit,resume=resume,control=control,progress=progress,workers=workers,flat_output=flat_output,input_files=input_files,on_product=on_product)

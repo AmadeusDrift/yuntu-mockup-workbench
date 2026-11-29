@@ -57,7 +57,7 @@ def build_portable():
     for source in bootstrap.ROOT.glob('*.py'):
         if source.name not in ('acceptance.py',):
             shutil.copyfile(source,server/source.name)
-    for name in ('core','web'):
+    for name in ('core','web','cloud-runtime'):
         shutil.copytree(bootstrap.ROOT/name,server/name,dirs_exist_ok=True,ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
     seed=app_root/'seed';seed.mkdir(exist_ok=True)
     # A transferable build must not reference PSDs on the build machine.
@@ -154,7 +154,15 @@ def build_installer():
 
 
 if __name__=='__main__':
-    parser=argparse.ArgumentParser();parser.add_argument('--portable-only',action='store_true');args=parser.parse_args()
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--portable-only',action='store_true')
+    parser.add_argument('--candidate',action='store_true',help='Build in a separate versioned candidate directory')
+    args=parser.parse_args()
+    if args.candidate:
+        release=release/'candidates'/VERSION
+        release.mkdir(parents=True,exist_ok=True)
+        stage=release/('套图工作台-v'+VERSION)
+        app_root=stage/'resources'/'app'
     build_portable()
     if not args.portable_only:build_installer()
 

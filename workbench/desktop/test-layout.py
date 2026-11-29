@@ -20,7 +20,10 @@ thumbs=root/'workbench/data/thumbs'
 if thumbs.exists():shutil.copytree(thumbs,data/'thumbs')
 real=json.loads((root/'workbench/data/templates.json').read_text(encoding='utf-8')) if (root/'workbench/data/templates.json').exists() else [template]
 for i,item in enumerate(template['scenes']):item['thumbnail']=real[i%len(real)]['scenes'][0].get('thumbnail')
-(data/'templates.json').write_text(json.dumps([dict(template,id=f'fixture-{i}',name=f'{i:02} 测试模板') for i in range(16)]),encoding='utf-8')
+(data/'templates.json').write_text(json.dumps([
+ dict(template,id=f'fixture-{i}',name=f'{i:02} 测试模板',scenes=template['scenes'][:3] if i==15 else template['scenes'])
+ for i in range(16)
+]),encoding='utf-8')
 settings=dict(width=0,height=0,ppi=72,quality=95,fit='stretch',format='png',trim=False,fit_policy=2,orientation='original',rotation=0,naming=dict(folder='{name}',image='{scene:02}',start=1))
 (data/'preferences.json').write_text(json.dumps(dict(input=str(src),output=str(output),settings=settings,limit=0,preferences_version=2)),encoding='utf-8')
 

@@ -47,6 +47,22 @@ class BatchTests(unittest.TestCase):
 
 
 class ServiceTests(unittest.TestCase):
+    def test_batch_rejects_template_with_no_replacement_before_output(self):
+        from service import DEFAULTS
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / 'input'
+            source.mkdir()
+            Image.new('RGB', (4, 4), 'red').save(source / 'print.png')
+            output = root / 'output'
+            app = Service(root / 'data')
+            app.templates = [dict(id='a', name='Fixed', digest='abc', scenes=[
+                dict(id='1', mode='fixed', targets=[], candidates=[dict(id='print')])])]
+            with self.assertRaisesRegex(ValueError, '没有换图场景'):
+                app.batch(['a'], source, output, DEFAULTS['settings'])
+            self.assertFalse(output.exists())
+            self.assertEqual(app.task['status'], 'idle')
+
     def test_history_save_failure_always_releases_busy_state(self):
         with tempfile.TemporaryDirectory() as td:
             app=Service(Path(td));app.history=[{'status':'已完成'}]
@@ -63,7 +79,7 @@ class ServiceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);src=root/'input';src.mkdir();out=root/'output';out.mkdir()
             Image.new('RGB',(20,20),'red').save(src/'SKU.png')
-            app=Service(root/'data');app.templates=[{'id':'a','name':'Template','digest':'x','scenes':[{'id':'s','mode':'fixed','targets':[],'candidates':[]}]}]
+            app=Service(root/'data');app.templates=[{'id':'a','name':'Template','digest':'x','scenes':[{'id':'s','mode':'replace','targets':['x'],'candidates':[{'id':'x'}]}]}]
             manifest=app.cache.root/('a'*64)/'template.json';manifest.parent.mkdir();manifest.write_text('{}')
             app.manifest=lambda template:manifest
             def interrupted(*args,**kwargs):

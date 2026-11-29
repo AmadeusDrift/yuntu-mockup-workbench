@@ -8,8 +8,8 @@
   "compatibility_date": "2026-11-05",
   "manifest_url": "https://taotu.htcerp.app/updates/stable/latest.json",
   "desktop_client_status": "implemented-0.3.1",
-  "published_release": "0.3.7",
-  "verified_on": "2026-11-09 Asia/Shanghai",
+  "published_release": "1.0.7",
+  "verified_on": "2026-11-27 Asia/Hong_Kong",
   "compatibility_flags": [
     "nodejs_compat"
   ]

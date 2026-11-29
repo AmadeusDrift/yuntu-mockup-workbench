@@ -1,0 +1,78 @@
+/* Paired batches use the same blue controls and two-column desktop work surface. */
+.queue-page { max-width: 1560px; margin: 0 auto; }
+.queue-page .page-heading { margin-bottom: 20px; }
+.queue-layout { display: grid; grid-template-columns: minmax(260px, 320px) minmax(0, 1fr); gap: 18px; align-items: start; }
+.queue-composer, .queue-board { min-width: 0; background: white; border: 1px solid var(--border); border-radius: var(--radius); }
+.queue-composer > header, .queue-head { padding: 18px 20px; border-bottom: 1px solid var(--border); }
+.queue-layout h2 { margin: 0; font-size: 16px; color: var(--ink); }
+.queue-composer form { display: grid; gap: 19px; padding: 20px; }
+.queue-field { display: grid; gap: 7px; min-width: 0; }
+.queue-field > label, .export-range label, .artwork-select-tools > label { margin: 0; font-weight: 600; font-size: 12px; color: var(--ink); }
+.queue-field-label { display: flex; align-items: center; justify-content: space-between; }
+.queue-field-label label { margin: 0; font-size: 12px; font-weight: 600; }
+.queue-field-label .text { min-height: 20px; padding: 0; font-size: 12px; }
+.queue-field input, .queue-field select { width: 100%; }
+.queue-source-actions, .queue-path { display: flex; gap: 7px; }
+.queue-source-actions button { flex: 1; padding-inline: 6px; }
+.queue-path button, .queue-head button { flex: none; }
+.queue-field .text { justify-self: start; }
+.queue-prefs { display: grid; justify-items: start; gap: 2px; border-top: 1px solid var(--border); padding-top: 12px; font-size: 12px; color: var(--muted); }
+.queue-prefs .text { min-height: 26px; font-size: 12px; }
+.queue-add, .workflow-actions > .enqueue-button { border: 1px solid #adbfed; background: #eef3ff; color: var(--blue-dark); }
+.queue-add { min-height: 40px; font-weight: 600; }
+#queue-error { margin: 0; overflow-wrap: anywhere; font-size: 12px; line-height: 1.6; color: #a3372c; }
+.queue-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.queue-head p, .queue-empty p { margin: 5px 0 0; font-size: 12px; color: var(--muted); line-height: 1.6; }
+.queue-row { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; align-items: start; gap: 12px; padding: 15px 18px; border-bottom: 1px solid var(--border); }
+.queue-row:last-child { border-bottom: 0; border-radius: 0 0 var(--radius) var(--radius); }
+.queue-row[data-status=running] { background: #f2f6ff; box-shadow: inset 3px 0 var(--blue); }
+.queue-rank { margin-top: 2px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.queue-row[data-status=running] .queue-rank { color: var(--blue); }
+.queue-pair { display: grid; min-width: 0; gap: 4px; }
+.queue-pair > strong, .queue-pair > span, .queue-pair > small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queue-pair > strong { font-size: 14px; }
+.queue-pair > span { color: #354e70; font-size: 13px; }
+.queue-pair .ui-icon { width: 14px; height: 14px; vertical-align: -2px; margin-right: 3px; }
+.queue-pair > small, .queue-details, .queue-progress small, .queue-message { font-size: 12px; color: var(--muted); line-height: 1.55; }
+.queue-details summary { width: fit-content; cursor: pointer; }
+.queue-details p, .queue-message { margin: 3px 0; overflow-wrap: anywhere; }
+.queue-progress { display: grid; gap: 4px; margin-top: 4px; }
+.queue-progress progress { width: 100%; height: 5px; }
+.queue-row-tools { display: grid; justify-items: end; gap: 11px; }
+.queue-row-tools > div { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
+.queue-row-tools button { padding: 3px 8px; min-height: 28px; font-size: 12px; }
+.queue-status { width: fit-content; border-radius: 5px; padding: 3px 8px; font-size: 11px; background: #eef1f5; color: #475d78; }
+[data-status=running] .queue-status, [data-status=waiting_excel] .queue-status { color: var(--blue-dark); background: #dfeaff; }
+[data-status=done] .queue-status { color: #226448; background: #e6f2eb; }
+[data-status=delivery_error] .queue-status, [data-status=failed] .queue-status, [data-status=partial] .queue-status { color: #95372c; background: #fceae5; }
+.queue-empty { padding: 42px 18px; display: grid; justify-items: center; text-align: center; }
+.queue-empty > .ui-icon { width: 27px; height: 27px; color: #7088ad; margin-bottom: 12px; }
+.queue-empty strong { font-size: 14px; }
+.queue-finished-title { padding: 9px 18px; border-block: 1px solid var(--border); font-size: 12px; color: var(--muted); background: #f7f9fc; }
+.queue-notice { display: flex; align-items: center; gap: 10px; padding: 4px 12px; margin-bottom: 8px; border: 1px solid #c7d7f8; border-radius: 7px; background: #f4f8ff; }
+.queue-notice span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queue-notice button { flex: none; }
+.history-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+[data-queue-count] { font-size: 11px; font-weight: 600; border-radius: 5px; padding: 1px 5px; background: #e4edff; color: var(--blue-dark); }
+.import-options { margin: 12px 0; border-block: 1px solid var(--border); }
+.import-options summary { padding: 9px 0; cursor: pointer; font-weight: 600; font-size: 12px; }
+.import-options summary small { margin-left: 8px; color: var(--muted); font-weight: 400; }
+.artwork-select-tools { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; margin: 10px 0 14px; }
+.artwork-select-tools .selection-toolbar { flex: 1 1 auto; flex-wrap: wrap; }
+.artwork-select-tools > label, .export-range label { display: grid; gap: 5px; }
+.artwork-select-tools select { min-height: 32px; height: 32px; padding-block: 4px; font-size: 12px; }
+.export-range { padding: 14px 0; margin: 12px 0; border-block: 1px solid var(--border); }
+.export-range h3 { margin: 0 0 10px; font-size: 14px; }
+.export-range .text { font-size: 12px; margin-top: 4px; }
+.overview-quick { display: flex; gap: 8px; align-items: center; }
+.overview-quick button { font-size: 11px; min-height: 28px; padding: 4px 8px; }
+.workbench-page .page-tools { display: flex; align-items: center; gap: 8px; }
+@media (max-width:1200px) {
+  .queue-layout { grid-template-columns: 268px minmax(0, 1fr); gap: 14px; }
+  .queue-composer form, .queue-composer > header, .queue-head { padding: 15px; }
+  .sidebar [data-queue-count] { display: none; }
+}
+@media (max-width:900px) {
+  .queue-layout { grid-template-columns: minmax(0, 1fr); }
+  .workflow-actions { flex-wrap: wrap; justify-content: end; }
+}

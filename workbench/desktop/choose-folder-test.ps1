@@ -1,4 +1,4 @@
-param([int]$OwnerPid,[string]$Folder,[switch]$CancelAll)
+param([int]$OwnerPid,[string]$Folder,[switch]$CancelAll,[string]$DialogTitle)
 $ErrorActionPreference='Stop'
 Add-Type @"
 using System;
@@ -23,11 +23,12 @@ public static class NativeFolderScriptTest {
   if(c.ToString()=="#32770"&&t.ToString()==title&&IsWindowVisible(h))list.Add(h);return true;
  },IntPtr.Zero);return list.ToArray();}
  public static IntPtr Child(IntPtr parent,int id,string classname){IntPtr result=IntPtr.Zero;EnumChildWindows(parent,(h,l)=>{
-  var c=new StringBuilder(256);GetClassName(h,c,256);if(GetDlgCtrlID(h)==id&&c.ToString()==classname){result=h;return false;}return true;
+  var c=new StringBuilder(256);GetClassName(h,c,256);if((id<0||GetDlgCtrlID(h)==id)&&c.ToString()==classname){result=h;return false;}return true;
  },IntPtr.Zero);return result;}
 }
 "@
 $taskTitle=([char[]](0x9009,0x62e9,0x6587,0x4ef6,0x5939))-join ''
+if($DialogTitle){$taskTitle=$DialogTitle}
 if($CancelAll){foreach($taskDialog in [NativeFolderScriptTest]::Dialogs($OwnerPid,$taskTitle)){[NativeFolderScriptTest]::Message($taskDialog,0x10,[IntPtr]::Zero,[IntPtr]::Zero)|Out-Null};exit 0}
 $taskSelected=[IntPtr]::Zero
 for($taskAttempt=0;$taskAttempt -lt 100;$taskAttempt++){
@@ -35,9 +36,21 @@ for($taskAttempt=0;$taskAttempt -lt 100;$taskAttempt++){
  if($taskSelected -ne [IntPtr]::Zero){break};Start-Sleep -Milliseconds 100
 }
 if($taskSelected -eq [IntPtr]::Zero){throw 'Native folder dialog did not appear'}
-$taskEdit=[NativeFolderScriptTest]::Child($taskSelected,1152,'Edit')
-$taskButton=[NativeFolderScriptTest]::Child($taskSelected,1,'Button')
-if($taskEdit -eq [IntPtr]::Zero -or $taskButton -eq [IntPtr]::Zero){throw 'Native folder controls missing'}
+for($taskAttempt=0;$taskAttempt -lt 35;$taskAttempt++){
+ $taskEdit=[NativeFolderScriptTest]::Child($taskSelected,1152,'Edit')
+ if($taskEdit -eq [IntPtr]::Zero -and $DialogTitle){
+   $taskCombo=[NativeFolderScriptTest]::Child($taskSelected,1148,'ComboBox')
+   if($taskCombo -ne [IntPtr]::Zero){$taskEdit=[NativeFolderScriptTest]::Child($taskCombo,-1,'Edit')}
+   if($taskEdit -eq [IntPtr]::Zero){$taskEdit=[NativeFolderScriptTest]::Child($taskSelected,1001,'Edit')}
+ }
+ $taskButton=[NativeFolderScriptTest]::Child($taskSelected,1,'Button')
+ if($taskEdit -ne [IntPtr]::Zero -and $taskButton -ne [IntPtr]::Zero){break}
+ Start-Sleep -Milliseconds 100
+}
+if($taskEdit -eq [IntPtr]::Zero -or $taskButton -eq [IntPtr]::Zero){
+ [NativeFolderScriptTest]::Message($taskSelected,0x10,[IntPtr]::Zero,[IntPtr]::Zero)|Out-Null
+ throw 'Native picker controls missing'
+}
 [NativeFolderScriptTest]::Text($taskEdit,0xC,[IntPtr]::Zero,$Folder)|Out-Null
 [NativeFolderScriptTest]::Message($taskButton,0xF5,[IntPtr]::Zero,[IntPtr]::Zero)|Out-Null
-Write-Output 'Folder chosen through native dialog'
+Write-Output 'Selection submitted through native dialog'

@@ -29,7 +29,7 @@ async function main(){
  assert.equal(fs.readdirSync(cacheDir).filter(p=>p.endsWith('.png')).length,6);
  await wait(()=>evaluate(()=>document.querySelector('.overview-result strong')?.textContent.includes('场景 3')&&!document.querySelector('.overview-options')&&!document.querySelector('[data-action="overview-set"]').disabled));
  const shot=await command('Page.captureScreenshot',{format:'png'});fs.writeFileSync(path.join(run,'overview-ui.png'),Buffer.from(shot.data,'base64'));
- await click('[data-step-target="4"]');await click('[data-action="batch"]');const done=await task('batch');assert.equal(done.history[0].counts.success,6);assert.equal(done.history[0].counts.failed,0);
+ await click('[data-step-target="4"]');await click('[data-nas-mode="local"]');await click('[data-action="batch"]');const done=await task('batch');assert.equal(done.history[0].counts.success,6);assert.equal(done.history[0].counts.failed,0);
  fs.writeFileSync(path.join(run,'ui-result.json'),JSON.stringify({output:done.history[0].path,saved:saved.path}));ws.close();console.log('PASS: multi-select, chosen scene, five-scene overview, cache reuse, save JPG and grouped batch');
 }
 main().catch(error=>{console.error(error);if(ws)ws.close();process.exitCode=1});

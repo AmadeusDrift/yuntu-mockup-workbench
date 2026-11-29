@@ -44,6 +44,7 @@ async function main(){
  await evaluate(value=>{const el=document.querySelector('#input-path');el.value=value;el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));return true},input);
  await wait(()=>evaluate(()=>document.querySelectorAll('[data-artwork]').length===2));
  await click('[data-step-target="4"]');
+ await click('[data-nas-mode="local"]');
  await evaluate(value=>{const el=document.querySelector('#output-path');el.value=value;el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));return true},output);
  await evaluate(()=>{const el=document.querySelector('[data-naming-mode="folder"]');el.value='{index:03}';el.dispatchEvent(new Event('change',{bubbles:true}));return true});
  await wait(async()=>{const s=await api('/api/state');return s.preferences.settings.naming?.folder==='{index:03}'&&s.preferences.output===output;});

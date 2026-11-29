@@ -1,4 +1,5 @@
 """Content-addressed disk caches; only active templates consume renderer memory."""
+import errno
 import hashlib
 import json
 import re
@@ -18,6 +19,11 @@ def cache_key(template):
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
+def check_cache_directory(folder):
+    if folder.is_symlink() or (hasattr(folder, 'is_junction') and folder.is_junction()):
+        raise ValueError('缓存目录不能是链接')
+
+
 class DiskCache:
     def __init__(self, root, limit_bytes=10 * 1024**3):
         self.root = Path(root).resolve()
@@ -29,8 +35,7 @@ class DiskCache:
 
     def _remove(self, folder):
         folder = Path(folder)
-        if folder.is_symlink() or (hasattr(folder, 'is_junction') and folder.is_junction()):
-            raise ValueError('缓存目录不能是链接')
+        check_cache_directory(folder)
         resolved = folder.resolve()
         if resolved.parent != self.root or not re.fullmatch(r'(?:[a-f0-9]{64}|\.building_[a-f0-9]{32})', folder.name):
             raise ValueError('缓存清理范围无效')
@@ -71,6 +76,7 @@ class DiskCache:
         with self.lock:
             folder = self.root / key
             manifest = folder / 'template.json'
+            check_cache_directory(folder)
             if manifest.is_file():
                 meta = {'name': template['name'], 'last_used': time.time()}
                 (folder / 'cache-meta.json').write_text(json.dumps(meta), encoding='utf-8')
@@ -86,7 +92,20 @@ class DiskCache:
                     raise ValueError('这个模板超过缓存容量，请在缓存管理中提高容量')
                 (stage / 'cache-meta.json').write_text(json.dumps(
                     {'name': template['name'], 'last_used': time.time()}), encoding='utf-8')
-                stage.rename(folder)
+                for attempt in range(2):
+                    try:
+                        stage.rename(folder)
+                        break
+                    except OSError as error:
+                        if error.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                            raise
+                        check_cache_directory(folder)
+                        if manifest.is_file():
+                            return manifest
+                        if attempt or key in self.active or not folder.is_dir():
+                            raise
+                        # A previous incomplete cache still owns the stable name.
+                        self._remove(folder)
                 # Protect the just-built cache while evicting older entries.
                 self.active.add(key)
                 try:

@@ -1,0 +1,187 @@
+"""Durable FIFO of independent mockup batches sharing the service's single worker."""
+import uuid
+from pathlib import Path
+
+from nas_export import batch_info
+
+
+class TaskQueue:
+    filename = 'task-queue.json'
+
+    def __init__(self, service):
+        self.service = service
+        self.jobs = service._read(self.filename, [])
+        self.running = False
+        if any(job['status'] == 'running' for job in self.jobs):
+            self._commit([dict(job, status='interrupted', message='软件已关闭，可继续本组。')
+                          if job['status'] == 'running' else job for job in self.jobs])
+
+    def _commit(self, jobs):
+        # The service lock serializes writers. Publish in memory only after atomic replacement.
+        self.service.save(self.filename, jobs)
+        self.jobs = jobs
+
+    def summary(self):
+        deliveries = {entry['nas']['exportId']: entry['nas'] for entry in self.service.history if 'nas' in entry}
+        jobs = []
+        for job in self.jobs:
+            row = {key: value for key, value in job.items() if key != 'plan'}
+            if 'exportId' in row:
+                nas = deliveries.get(row['exportId'])
+                if nas is None:
+                    saved = job.get('plan', {}).get('nas')
+                    nas = (batch_info(saved) if saved else {'exportId': row['exportId']}) | {'status': 'queued'}
+                row['nas'] = nas
+                if row['status'] in ('done', 'interrupted') and nas.get('backgroundUpload'):
+                    stage = nas['status']
+                    if stage in ('staged','publishing','submitting','waiting_connection','upload_paused','settling_upload'):
+                        row['status'] = 'uploading'
+                    elif stage in ('transfer_failed','stopped','interrupted'):
+                        row['status'] = 'delivery_stopped'
+                    elif stage in ('ready','awaiting_result','read_error','waiting_for_images'):
+                        row['status'] = 'done'
+                if nas.get('sourceDirectory'):
+                    row['output'] = str(Path(nas['shareRoot']) / 'incoming' / '成品' / nas['sourceDirectory'])
+            if row.get('cloudId'):
+                cloud = self.service.cloud.jobs.get(row['cloudId'])
+                if cloud and row['status'] == 'done' and cloud['upload'] != 'ready':
+                    row['status'] = 'uploading' if cloud['upload'] in ('waiting','running') else 'delivery_stopped'
+            jobs.append(row)
+        return dict(running=self.running, jobs=jobs)
+
+    def add(self, data):
+        service = self.service
+        ident = str(uuid.UUID(data['request_id']))
+        with service.lock:
+            existing = next((job for job in self.jobs if job['id'] == ident), None)
+            if existing:
+                return {key: existing[key] for key in ('id', 'exportId', 'partCount', 'cloudId') if key in existing}
+        plan = service.prepare_batch(data['ids'], data['input'], data.get('output', ''), data['settings'],
+                                     data.get('limit', 0), data.get('scene_selection'), nas=data.get('nas'), cloud=data.get('cloud'))
+        files = plan['files']
+        job = dict(id=ident, status='pending', templates=[t['name'] for t in plan['templates']],
+                   input=plan['input'], output=plan['output'], count=len(files),
+                   samples=[row[0] for row in files[:3]], format=plan['settings']['format'],
+                   images=len(files) * sum(len(scenes) for _, scenes in plan['scene_numbers']),
+                   plan=plan, results=[], message='')
+        with service.nas.admission_lock:
+            with service.lock:
+                existing = next((j for j in self.jobs if j['id'] == ident), None)
+                if existing:
+                    return {key: existing[key] for key in ('id', 'exportId', 'partCount', 'cloudId') if key in existing}
+                if service.shutting_down:
+                    raise ValueError('工作台正在关闭，请重新打开后添加配对')
+            nas = plan.get('nas')
+            with service.nas.reserve_for_admission(nas), service.lock:
+                if service.shutting_down:
+                    raise ValueError('工作台正在关闭，请重新打开后添加配对')
+                if nas:
+                    job.update(exportId=nas['exportId'], output=str(service.nas.share / 'incoming' / '成品' / nas['sourceDirectory']))
+                    if nas.get('partCount'):
+                        job['partCount'] = nas['partCount']
+                if 'cloud' in plan:
+                    job.update(cloudId=plan['cloud']['exportId'],
+                               output=plan['cloud'].get('localOutput', plan['cloud']['groupLabel']))
+                self._commit([*self.jobs, job])
+                return {key: job[key] for key in ('id', 'exportId', 'partCount', 'cloudId') if key in job}
+
+    def command(self, action, ident=None):
+        with self.service.lock:
+            if action == 'start':
+                if self.service.shutting_down:
+                    raise ValueError('工作台正在关闭，队列已保存')
+                if not self.running and not any(j['status'] == 'pending' for j in self.jobs):
+                    raise ValueError('请先添加待运行的配对')
+                self.running = True
+                self._dispatch()
+            elif action == 'hold':
+                self.running = False
+            else:
+                self._change_job(action, ident)
+        return {'ok': True}
+
+    def _change_job(self, action, ident):
+        jobs = list(self.jobs)
+        index = next((i for i, job in enumerate(jobs) if job['id'] == ident), None)
+        if index is None:
+            raise ValueError('这组任务已移除，请查看最新队列')
+        job = jobs[index]
+        if job['status'] == 'running':
+            raise ValueError('这组任务已经开始运行')
+        if action == 'remove':
+            if job.get('cloudId') in [self.service.cloud.active, *self.service.cloud.waiting] and job.get('cloudId'):
+                raise ValueError('请先暂停或完成本批云图上传')
+            if job.get('exportId') and (job['exportId'] in self.service.nas.pending_uploads
+                                        or job['exportId'] == self.service.nas.active_upload):
+                raise ValueError('请先停止或完成本批上传，再移除记录')
+            jobs.pop(index)
+        elif action == 'retry' and job['status'] in ('failed', 'partial', 'stopped', 'interrupted'):
+            jobs.pop(index)
+            jobs.append(dict(job, status='pending', message=''))
+        elif action in ('up', 'down') and job['status'] == 'pending':
+            pending = [i for i, item in enumerate(jobs) if item['status'] == 'pending']
+            target = pending.index(index) + (-1 if action == 'up' else 1)
+            if not 0 <= target < len(pending):
+                raise ValueError('已到达队列边界')
+            other = pending[target]
+            jobs[index], jobs[other] = jobs[other], jobs[index]
+        else:
+            raise ValueError('当前队列状态不支持这个操作')
+        self._commit(jobs)
+        if not any(j['status'] in ('running', 'pending') for j in jobs):
+            self.running = False
+
+    def _dispatch(self):
+        if not self.running or self.service.control is not None:
+            return
+        job = next((j for j in self.jobs if j['status'] == 'pending'), None)
+        if job is None:
+            self.running = False
+            return
+        reserved = False
+        try:
+            self._commit([dict(j, status='running') if j is job else j for j in self.jobs])
+            reserved = True
+            self.service.start('batch', lambda: self.service.run_prepared_batch(job['plan']), queue_id=job['id'],
+                               nas_id=job.get('exportId'), cloud_id=job.get('cloudId'), output_directory=None if job.get('exportId') or job.get('cloudId') else job['output'])
+        except Exception:
+            self.running = False
+            if reserved:
+                self._commit([job if j['id'] == job['id'] else j for j in self.jobs])
+            raise
+
+    def finished(self, ident, stopped):
+        # Called under the worker lock before another request can take the renderer.
+        if stopped:
+            self.running = False
+        if ident:
+            task = self.service.task
+            entries = [entry for entry in self.service.history if entry.get('queue_id') == ident]
+            failures = sum(entry.get('counts', {}).get('failed', 0) for entry in entries)
+            status = 'done'
+            message = ''
+            if task['error']:
+                status, message = 'failed', task['error']
+            elif stopped:
+                status, message = 'stopped', '已保存进度，可继续本组。'
+            elif failures:
+                status = 'partial' if any(e.get('counts', {}).get('success') for e in entries) else 'failed'
+                message = f'{failures} 项处理失败，详情见输出文件夹中的处理记录。'
+            jobs = list(self.jobs)
+            index = next(i for i, job in enumerate(jobs) if job['id'] == ident)
+            job = dict(jobs[index], status=status, message=message,
+                       results=list(dict.fromkeys(entry['output'] if entry.get('kind') == 'nas_batch' else entry['path']
+                                                  for entry in reversed(entries))))
+            if job.get('exportId') and job['results']:
+                job['output'] = job['results'][-1]
+            if status == 'done':
+                del job['plan']
+            jobs[index] = job
+            try:
+                self._commit(jobs)
+            except OSError:
+                # On restart the durable 'running' reservation also recovers as interrupted.
+                self.jobs[index] = dict(self.jobs[index], status='interrupted', results=job['results'],
+                                        message='队列进度未能写入磁盘，可重新排队检查并续跑。')
+                raise
+        self._dispatch()

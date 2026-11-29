@@ -6,16 +6,21 @@ const {test}=require('node:test');
 // browser facilities; the queue, identities and response ordering are production code.
 function boot(){
   const events=new Map(),windowEvents=new Map(),timers=new Map(),requests=[];let timerId=0;
-  const element={addEventListener(type,fn){if(!events.has(type))events.set(type,[]);events.get(type).push(fn);},classList:{toggle(){},add(){},remove(){}},dataset:{},style:{},matches(){return false;},hasAttribute(){return false;},setAttribute(){}};
+  const element={addEventListener(type,fn){if(!events.has(type))events.set(type,[]);events.get(type).push(fn);},querySelectorAll(){return [];},classList:{toggle(){},add(){},remove(){}},dataset:{},style:{},matches(){return false;},hasAttribute(){return false;},setAttribute(){}};
   const sandbox={console,structuredClone,JSON,Map,Set,Promise,Date,Number,Math,Boolean,String,Array,Uint8ClampedArray,
-    window:{addEventListener(type,fn){windowEvents.set(type,fn);}},document:{querySelector(){return element;},querySelectorAll(){return [];},activeElement:null},
+    window:{addEventListener(type,fn){windowEvents.set(type,fn);}},document:{addEventListener(){},querySelector(){return element;},querySelectorAll(){return [];},activeElement:null},
     setTimeout(fn,delay){const id=++timerId;timers.set(id,{fn,delay});return id;},clearTimeout(id){timers.delete(id);},
     Image:class{set src(value){this.url=value;this.complete=true;this.naturalWidth=16;this.naturalHeight=16;queueMicrotask(()=>this.onload?.());}},
     fetch(){throw Error('Unexpected bootstrap fetch');}};
   const ctx=vm.createContext(sandbox),run=code=>vm.runInContext(code,ctx);
   const file=path.join(__dirname,'../web/app.js');
-  run(fs.readFileSync(file,'utf8').replace(/\npoll\(\);\r?\n/,'\n'));
-  run(`paintEditor=()=>{}; updateLocks=()=>{}; renderTask=()=>{}; updateWorkflow=()=>{}; notify=()=>{}; renderPage=()=>{};
+  const appSource=fs.readFileSync(file,'utf8').replace(/^import \{([\w, ]+)\} from '(\.\/[\w-]+\.js)';\r?$/gm,(_line,names,module)=>{
+    const source=fs.readFileSync(path.resolve(path.dirname(file),module),'utf8').replace(/^export function /gm,'function ');
+    return 'const {'+names+'}=(()=>{'+source+';return {'+names+'};})();';
+  });
+  run(appSource.replace(/\npoll\(\);\r?\n/,'\n'));
+  run(`const realUpdateLocks=updateLocks, realRefresh=refresh, realPersistPreferences=persistPreferences;
+    paintEditor=()=>{}; updateLocks=()=>{}; renderTask=()=>{}; updateWorkflow=()=>{}; notify=()=>{}; renderPage=()=>{};
     if(typeof paintPreviewStatus==='function')paintPreviewStatus=()=>{};
     if(typeof updatePreviewContent==='function')updatePreviewContent=()=>{};
     persistPreferences=async()=>{}; refresh=async()=>{};
@@ -26,6 +31,84 @@ function boot(){
   run(`request=(url,body)=>send(url,body);`);
   return {run,requests,timers,events,windowEvents,ctx,async drain(){for(let i=0;i<8;i++)await Promise.resolve();}};
 }
+
+test('remembering the output controls startup fill and preserves a hidden last path',async()=>{
+  const previous='C:/exports/previous';
+  for(const enabled of [undefined,false]){
+    const b=boot();
+    b.run(`initialized=false; editorEnabled=false; updatePreviewContent=()=>{};
+      refresh=realRefresh; persistPreferences=realPersistPreferences;`);
+    const loaded=b.run('refresh()');
+    assert.equal(b.requests[0].url,'/api/state');
+    b.requests[0].resolve({preferences:{output:previous,remember_output:enabled,export_destination:'local'},task:{status:'idle'}});
+    await loaded;
+    assert.equal(b.requests.length,1,'starting the workbench must only read state');
+    assert.equal(b.run('output'),enabled===false?'':previous);
+    assert.equal(b.run('rememberOutput'),enabled!==false);
+    const html=b.run('renderWorkbench()');
+    assert.equal(/data-remember-output checked/.test(html),enabled!==false);
+
+    if(enabled===false){
+      const handlers=b.events.get('change');
+      for(const handler of handlers)handler({target:{checked:true,hasAttribute:name=>name==='data-remember-output',dataset:{}}});
+      const save=[...b.timers.values()].find(timer=>timer.delay===500).fn();
+      await b.drain();
+      assert.equal(b.requests[1].url,'/api/preferences');
+      assert.equal(b.requests[1].body.remember_output,true);
+      assert.equal(Object.hasOwn(b.requests[1].body,'output'),false);
+      b.requests[1].resolve({ok:true});
+      await save;
+    }
+  }
+});
+
+test('selected placement keeps other prints unchanged and follows preview source',()=>{
+  const b=boot();
+  b.run(`settings.selected_artworks=['A.png','B.png'];placementScope='selected';placement.offset_y=15;placement.scale=80;`);
+  assert.equal(b.run('settings.offset_y'),0);
+  assert.equal(b.run('placement.offset_y'),15);
+  b.run(`source='B.png'`);assert.equal(b.run('placement.scale'),80);
+  b.run(`source='C.png'`);assert.equal(b.run('placement.offset_y'),0);
+  b.run(`placement.offset_y=40`);assert.equal(b.run('placement.offset_y'),0);
+  b.run(`source='A.png';placementScope='all';placement.offset_y=3`);
+  b.run(`source='B.png'`);assert.equal(b.run('placement.offset_y'),3);
+  assert.equal(b.run('placement.scale'),80);
+});
+
+test('export selection does not invalidate rendered pixels and current override does',()=>{
+  const b=boot(),key=b.run('currentPreviewKey()');
+  b.run(`settings.export_scope='selected';settings.selected_artworks=['B.png']`);
+  assert.equal(b.run('currentPreviewKey()'),key);
+  b.run(`settings.artwork_placements={'b.png':{scale:50}}`);
+  assert.equal(b.run('currentPreviewKey()'),key);
+  b.run(`settings.artwork_placements['a.png']={scale:50}`);
+  assert.notEqual(b.run('currentPreviewKey()'),key);
+});
+
+test('changed PSD explains the blocked preview instead of promising an automatic check',async()=>{
+  const b=boot();
+  b.run(`editorEnabled=false;workflowStep=2;state.templates[0].stale=true;state.templates[0].path='D:/moved/<template>.psd';state.templates[0].compatibility={status:'pending'};`);
+  assert.equal(b.run('editorBlocked()'),true);
+  const html=b.run('renderCompatibility(currentTemplate())');
+  assert.match(html,/PSD 文件已变化或无法访问/);
+  assert.match(html,/data-action="refresh-template"/);
+  assert.match(html,/data-action="import"/);
+  assert.doesNotMatch(html,/首次使用前会自动检查/);
+  assert.match(html,/&lt;template&gt;/);
+  b.run('editorEnabled=true;queueEditorPreview(false)');await b.run('flushEditor()');
+  assert.equal(b.requests.length,0,'stale PSD must not render against old scene metadata');
+});
+
+test('stale template permits artwork selection but keeps rendering locked',()=>{
+  const b=boot();b.run(`state.templates[0].stale=true`);
+  const tile={dataset:{artwork:'B.png'},closest(){return null;},hasAttribute(name){return name==='data-artwork';}};
+  const preview={dataset:{action:'preview'},closest(){return null;},hasAttribute(){return false;}};
+  b.ctx.document.querySelector=()=>null;
+  b.ctx.document.querySelectorAll=selector=>selector==='[data-edit]'?[tile,preview]:[];
+  b.run('realUpdateLocks()');
+  assert.equal(tile.disabled,false);assert.equal(preview.disabled,true);
+  b.run(`connected=false;realUpdateLocks()`);assert.equal(tile.disabled,true);
+});
 
 test('known incompatible template never queues PSD work and report escapes layer names',async()=>{
   const b=boot();b.run(`state.templates[0].compatibility={status:'blocked',issues:[{message:'1/<unsupported>'}],warnings:[]};queueEditorPreview(false);`);
@@ -95,6 +178,89 @@ test('rapid sample changes keep global placement, brightness and scene',()=>{
   assert.deepEqual(JSON.parse(b.run('JSON.stringify([settings.scale,settings.offset_x,settings.offset_y,settings.brightness])')),[137,18,-9,12]);
 });
 
+test('switching artwork keeps the explicitly selected preview mode',async()=>{
+  const b=boot();
+  b.run('paintSampleNavigator=()=>{};updateSampleSelection=()=>{};workflowStep=3;editorSceneIndex=1;');
+  await b.run("handleAction('preview')");
+  assert.equal(b.run('editorDesired.allScenes'),true);
+  b.run("selectSample('B.png',1)");
+  assert.equal(b.run('editorDesired.body.source'),'B.png');
+  assert.equal(b.run('editorDesired.allScenes'),true);
+  assert.equal(b.run("'scene' in editorDesired.body"),false);
+  await b.run("handleAction('preview-single')");
+  b.run("selectSample('C.png',2)");
+  assert.equal(b.run('editorDesired.body.source'),'C.png');
+  assert.equal(b.run('editorDesired.body.scene'),1);
+});
+
+test('whole-set mode keeps editing and waits for the drag to end before rendering',async()=>{
+  const b=boot();
+  await b.run("handleAction('preview')");
+  b.run("editorSceneIndex=1;queueEditorPreview(false);");
+  b.run('flushEditor()');await b.drain();
+  assert.equal(b.requests[0].url,'/api/editor');
+  assert.equal(b.requests[0].body.scene,1);
+  b.requests[0].resolve({task_id:'geometry'});await b.drain();
+  b.run(`state.task={task_id:'geometry',kind:'editor',status:'done',editor:{template_id:'template',source:'A.png',scene:1,url:'base'}};receiveEditor();
+    editorDrag={pointer:1};settings.scale=125;queueEditorPreview();`);
+  b.run('flushEditor()');await b.drain();
+  assert.equal(b.requests.length,1);
+  b.run('editorDrag=null;queueEditorPreview(false);flushEditor();');await b.drain();
+  assert.equal(b.requests[1].url,'/api/preview');
+  assert.equal(b.requests[1].body.draft,false);
+  assert.equal(b.requests[1].body.scene,undefined);
+  assert.equal(b.requests[1].body.settings.scale,125);
+});
+
+test('overview inversion uses the filtered folder and manually added candidates without touching export selection',async()=>{
+  const b=boot();
+  b.run(`overviewOpen=true;artworkTotal=50;overviewSelected.add('A.png');settings.input_exclude=['reference'];
+    settings.selected_artworks=['A.png'];choose=async()=>['external.png'];`);
+  await b.run("handleAction('overview-add')");
+  assert.match(b.run('renderOverviewControls()'),/data-action="overview-invert"/);
+  const inversion=b.run("handleAction('overview-invert')");await b.drain();
+  const {url,body}=b.requests[0];
+  assert.equal(url,'/api/overview-invert');
+  assert.deepEqual(JSON.parse(JSON.stringify(body)),{
+    folder:'artworks',exclude:['reference'],added:['external.png'],selected:['A.png','external.png']
+  });
+  b.requests[0].resolve({selected:['B.png','last-page.png']});
+  await inversion;
+  assert.deepEqual(JSON.parse(b.run('JSON.stringify([...overviewSelected])')),['B.png','last-page.png']);
+  assert.deepEqual(JSON.parse(b.run('JSON.stringify(settings.selected_artworks)')),['A.png']);
+});
+
+test('confirmation puts overview selection beside the artwork selection toolbar',async()=>{
+  const b=boot();
+  b.run(`workflowStep=3;artworkTotal=3831;sampleIndex=40;source='B.png';
+    artworkFiles=[{path:'other-page.png'}];artworkPages.set(40,[{path:'B.png'},{path:'C.png'},{path:'D.png'}]);
+    settings.selected_artworks=['B.png'];overviewSelected.add('another-page.png');`);
+  const html=b.run('renderSampleNavigator()');
+  assert.match(html,/data-action="pick-clear"[^>]*>清空勾选<\/button><\/div><div class="selection-toolbar overview-quick"/);
+  assert.match(html,/data-overview-current/);
+  assert.match(html,/data-action="overview-invert-page"[^>]*>反选本页（跳过当前）/);
+  assert.doesNotMatch(b.run('renderOverviewControls()'),/data-action="overview-invert-page"/);
+  await b.run("handleAction('overview-invert-page')");
+  assert.deepEqual(JSON.parse(b.run('JSON.stringify([...overviewSelected])')),['another-page.png','C.png','D.png']);
+  assert.equal(b.run('overviewOpen'),true);
+  assert.match(b.run('renderSampleNavigator()'),/data-action="overview-invert-page"[^>]*>反选本页<\/button>/);
+  await b.run("handleAction('overview-invert-page')");
+  assert.deepEqual(JSON.parse(b.run('JSON.stringify([...overviewSelected])')),['another-page.png','B.png']);
+  assert.deepEqual(JSON.parse(b.run('JSON.stringify(settings.selected_artworks)')),['B.png']);
+  assert.equal(b.requests.length,0,'page inversion should only use the displayed artwork page');
+});
+
+test('current artwork can be added directly to the overview while its preview is running',()=>{
+  const b=boot();
+  b.run("workflowStep=3;state.task={kind:'preview',status:'running'};artworkIndices.set('A.png',0);");
+  b.events.get('change')[0]({target:{
+    checked:true,dataset:{},hasAttribute:name=>name==='data-overview-current'
+  }});
+  assert.equal(b.run("overviewSelected.has('A.png')"),true);
+  assert.match(b.run('renderSampleNavigator()'),/data-overview-current checked/);
+  assert.equal(b.run('overviewAdded.size'),0);
+});
+
 test('preview settings and sample controls remain editable while an automatic task runs',()=>{
   const b=boot();assert.equal(b.run('typeof editorBlocked'),'function');
   b.run(`state.task={kind:'preview',status:'running'};editorFlight={kind:'preview'};`);
@@ -138,7 +304,7 @@ test('brightness lookup preserves black, highlights and expected midtones',()=>{
 });
 
 test('an old full-set image is never labeled as a quick draft during a scene change',()=>{
-  const b=boot();b.run(`queueEditorPreview(false,true);displayedPreview={key:editorDesired.key,allScenes:true,preview_quality:'full',preview_source:'A.png'};editorSceneIndex=1;queueEditorPreview(false);`);
+  const b=boot();b.run(`previewAllScenes=true;queueEditorPreview(false);displayedPreview={key:editorDesired.key,allScenes:true,preview_quality:'full',preview_source:'A.png'};editorSceneIndex=1;queueEditorPreview(false);`);
   // Restore the actual status painter after the harness disabled routine DOM work.
   const code=fs.readFileSync(path.join(__dirname,'../web/app.js'),'utf8');
   const statusCode=code.slice(code.indexOf('function paintPreviewStatus(){'),code.indexOf('\nfunction renderTemplates()',code.indexOf('function paintPreviewStatus(){')));

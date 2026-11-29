@@ -1,5 +1,5 @@
 'use strict';
-const {app, BrowserWindow, ipcMain, dialog, Menu, screen} = require('electron');
+const {app, BrowserWindow, ipcMain, dialog, Menu, screen, shell} = require('electron');
 const {spawn} = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -22,16 +22,16 @@ async function installUpdate() {
   try {
     file=await updater.verifiedInstaller();
     const state=await api('/api/state');
-    if(['running','paused','stopping'].includes(state.task.status)) {
+    if(['running','paused','stopping'].includes(state.task.status)||state.nasTransfers||state.cloudTransfers||state.nasCleanups) {
       const result=await dialog.showMessageBox(window,{type:'question',title:'保存进度并更新',message:'当前还有套图任务，是否保存进度后安装更新？',detail:'更新后可在“批次记录”继续处理。',buttons:['保存并更新','稍后安装'],defaultId:1,cancelId:1});
       if(result.response!==0)return;
     }
     updater.set({status:'installing',message:'正在保存进度，请稍候…'});
     // Require a successful task stop before handing over to the installer.
     const wasActive=['running','paused','stopping'].includes(state.task.status);
-    if(wasActive)await api('/api/control',{action:'stop'});
+    await api('/api/control',{action:'prepare-update'});
     let latest=await api('/api/state');
-    while(['running','paused','stopping'].includes(latest.task.status)){await new Promise(r=>setTimeout(r,250));latest=await api('/api/state')}
+    while(['running','paused','stopping'].includes(latest.task.status)||latest.nasTransfers||latest.cloudTransfers){await new Promise(r=>setTimeout(r,250));latest=await api('/api/state')}
     if(wasActive&&(latest.task.status==='failed'||latest.task.error))throw new Error('任务未能成功保存，请先处理：'+(latest.task.error||latest.task.message));
     closing=true;await stopBackend();
     const installer=spawn(file,['/AUTORESTART','/PROFILE="'+dataRoot+'"','/D='+path.dirname(app.getPath('exe'))],{detached:true,stdio:'ignore',windowsHide:false,windowsVerbatimArguments:true});
@@ -72,11 +72,11 @@ async function stopBackend() {
   if (!backend || backend.exitCode !== null) return;
   if (origin) {
     try {
+      await api('/api/control',{action:'shutdown'});
       let state = await api('/api/state');
-      if (['running','paused','stopping'].includes(state.task.status)) {
+      if (['running','paused','stopping'].includes(state.task.status)||state.nasTransfers||state.cloudTransfers||state.nasCleanups) {
         if(window&&!window.isDestroyed())window.setTitle('正在保存套图进度，请稍候…');
-        await api('/api/control',{action:'stop'});
-        while (['running','paused','stopping'].includes(state.task.status)) {
+        while (['running','paused','stopping'].includes(state.task.status)||state.nasTransfers||state.cloudTransfers||state.nasCleanups) {
           await new Promise(resolve=>setTimeout(resolve,200));
           state=await api('/api/state');
         }
@@ -115,7 +115,7 @@ function launchBackend() {
     const script=path.join(__dirname,'workbench','server.py');
     backend=spawn(executable,['-I','-B',script,'--no-open','--desktop','--data-root',dataRoot],{
       cwd:__dirname,windowsHide:true,stdio:['pipe','pipe','pipe'],
-      env:{...process.env,MOCKUP_RUNTIME_ROOT:pythonRoot,PYTHONIOENCODING:'utf-8'}
+      env:{...process.env,MOCKUP_NODE:process.execPath,MOCKUP_RUNTIME_ROOT:pythonRoot,PYTHONIOENCODING:'utf-8'}
     });
     let output='',errorText='',settled=false;
     const timer=setTimeout(()=>finish(new Error('启动超时，请重新打开软件。')),45000);
@@ -147,7 +147,11 @@ else {
     window=new BrowserWindow({width:Math.min(1520,area.width),height:Math.min(960,area.height),minWidth:1060,minHeight:700,
       title:'套图工作台 v'+app.getVersion(),frame:false,show:false,backgroundColor:'#f3f8fe',icon:path.join(__dirname,'app.ico'),
       webPreferences:{preload:path.join(__dirname,'preload.cjs'),nodeIntegration:false,contextIsolation:true,sandbox:true}});
-    window.webContents.setWindowOpenHandler(()=>({action:'deny'}));
+    window.webContents.setWindowOpenHandler(({url})=>{
+      if(window.webContents.getURL()===origin+'/' && /^https:\/\/images\.htcerp\.app\/asset\/v2\/[a-f0-9]{32}\.jpg$/.test(url))
+        shell.openExternal(url).catch(()=>dialog.showErrorBox('打开图片链接失败','请从本批 Excel 中复制图片链接。'));
+      return {action:'deny'};
+    });
     window.on('page-title-updated',event=>event.preventDefault());
     window.webContents.session.setPermissionRequestHandler((_contents,_permission,callback)=>callback(false));
     window.webContents.on('will-navigate',(event,url)=>{if(url!==origin+'/')event.preventDefault()});

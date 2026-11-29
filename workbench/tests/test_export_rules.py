@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -31,6 +32,179 @@ def make_batch(root, names=('art10.png', 'art2.png', 'art1.png')):
 
 
 class ExportRuleTests(unittest.TestCase):
+    def test_flat_batch_uses_one_folder_and_resumes_original_scene_selection(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _, source, output, settings = make_batch(root, ('flower.png', 'leaf.png'))
+            settings.update(output_layout='flat', flat_naming='{scene}_{artwork}_{template}')
+            app = self.batch_service(root)
+            selection = {'a': ['3', '1'], 'b': ['2']}
+            app.batch(['a', 'b'], source, output, settings, scene_selection=selection)
+            self.wait_for_batch(app)
+            batch, = output.iterdir()
+            expected = {f'{scene}_{art}_{template}.png' for art in ('flower', 'leaf')
+                        for template, scenes in [('Alpha', (1, 3)), ('Beta', (2,))] for scene in scenes}
+            self.assertEqual({p.name for p in batch.glob('*.png')}, expected)
+            with Image.open(batch / '3_flower_Alpha.png') as image:
+                self.assertEqual(image.getpixel((12, 12)), (255, 255, 0, 255))
+            self.assertEqual([s['mode'] for s in app.templates[0]['scenes']], ['replace'] * 3)
+            path = batch / '2_leaf_Beta.png'
+            path.unlink()
+            intact = batch / '1_leaf_Alpha.png'
+            stamp = intact.stat().st_mtime_ns
+            app.resume(app.history[0]['path'])
+            self.wait_for_batch(app)
+            self.assertTrue(path.is_file())
+            self.assertEqual(intact.stat().st_mtime_ns, stamp)
+
+    def test_flat_sequences_continue_across_templates_and_reject_collisions(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _, source, output, settings = make_batch(root, ('flower.png', 'leaf.png'))
+            app = self.batch_service(root)
+            settings.update(output_layout='flat', flat_naming='{scene}_{artwork}')
+            with self.assertRaisesRegex(ValueError, '重名'):
+                app.batch(['a', 'b'], source, output, settings)
+            self.assertEqual(list(output.iterdir()), [])
+            settings.pop('flat_naming')
+            app.batch(['a', 'b'], source, output, settings)
+            self.wait_for_batch(app)
+            batch, = output.iterdir()
+            self.assertEqual({p.name for p in batch.glob('*.png')}, {f'{i}.png' for i in range(1, 13)})
+            with Image.open(batch / '7.png') as image:
+                self.assertEqual(image.getpixel((12, 12)), (255, 0, 0, 255))
+
+    def test_selected_scenes_also_apply_to_normal_folder_layout(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _, source, output, settings = make_batch(root, ('flower.png',))
+            app = self.batch_service(root)
+            with self.assertRaisesRegex(ValueError, '至少选择'):
+                app.batch(['a'], source, output, settings, scene_selection={'a': []})
+            app.batch(['a'], source, output, settings, scene_selection={'a': ['2']})
+            self.wait_for_batch(app)
+            image_path, = output.rglob('*.png')
+            self.assertEqual(image_path.relative_to(output).parts[2:], ('001', '01.png'))
+            with Image.open(image_path) as image:
+                self.assertEqual(image.getpixel((12, 12)), (0, 0, 255, 255))
+            image_path.unlink()
+            app.resume(app.history[0]['path'])
+            self.wait_for_batch(app)
+            self.assertTrue(image_path.is_file())
+
+    def test_grouped_custom_name_can_include_template_and_actual_artwork(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _, source, output, settings = make_batch(root, ('flower.png',))
+            (source / 'product').mkdir()
+            (source / 'flower.png').rename(source / 'product' / 'flower.png')
+            settings.update(input_layout='folders')
+            settings['naming']['image'] = '{scene}_{artwork}_{template}'
+            app = self.batch_service(root)
+            app.batch(['a'], source, output, settings)
+            self.wait_for_batch(app)
+            self.assertEqual({p.name for p in output.rglob('*.png')},
+                             {f'{n}_flower_Alpha.png' for n in (1, 2, 3)})
+
+    def test_flat_resume_runs_templates_that_had_not_started(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _, source, output, settings = make_batch(root, ('flower.png',))
+            settings.update(output_layout='flat')
+            app = self.batch_service(root)
+            batch_engine = engine.batch
+
+            def stop_after_template(*args, **kwargs):
+                result = batch_engine(*args, **kwargs)
+                app.control.stop.set()
+                return result
+
+            with patch.object(engine, 'batch', stop_after_template):
+                app.batch(['a', 'b'], source, output, settings, scene_selection={'a': ['2'], 'b': ['3']})
+                self.wait_for_batch(app)
+            batch, = output.iterdir()
+            self.assertEqual(app.history[0]['status'], '已停止')
+            self.assertEqual({p.name for p in batch.glob('*.png')}, {'1.png'})
+            app.resume(app.history[0]['path'])
+            self.wait_for_batch(app)
+            self.assertEqual({p.name for p in batch.glob('*.png')}, {'1.png', '2.png'})
+            with Image.open(batch / '2.png') as image:
+                self.assertEqual(image.getpixel((12, 12)), (255, 255, 0, 255))
+
+    def test_flat_resume_detects_reordered_scenes_that_would_rename_existing_outputs(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _, source, output, settings = make_batch(root, ('flower.png',))
+            settings.update(output_layout='flat', flat_naming='{scene}')
+            app = self.batch_service(root)
+            app.batch(['a'], source, output, settings, scene_selection={'a': ['2']})
+            self.wait_for_batch(app)
+            scenes = app.templates[0]['scenes']
+            scenes[0], scenes[1] = scenes[1], scenes[0]
+            app.resume(app.history[0]['path'])
+            self.wait_for_batch(app, status='failed')
+            batch, = output.iterdir()
+            self.assertEqual({p.name for p in batch.glob('*.png')}, {'2.png'})
+
+    def test_flat_retry_preserves_an_unrelated_file_created_during_publication(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _, source, output, settings = make_batch(root, ('flower.png',))
+            settings.update(output_layout='flat')
+            app = self.batch_service(root)
+            move = 'rename' if os.name == 'nt' else 'link'
+            publish = getattr(os, move)
+
+            def create_collision(staged, target, *args, **kwargs):
+                if Path(target).name == '2.png':
+                    Path(target).write_bytes(b'unrelated file')
+                return publish(staged, target, *args, **kwargs)
+
+            with patch.object(os, move, create_collision):
+                app.batch(['a'], source, output, settings)
+                self.wait_for_batch(app, status='failed')
+            batch, = output.iterdir()
+            app.resume(app.history[0]['path'])
+            self.wait_for_batch(app)
+            self.assertEqual((batch / '2.png').read_bytes(), b'unrelated file')
+            self.assertEqual(app.history[0]['counts']['failed'], 1)
+            (batch / '2.png').unlink()
+            app.resume(app.history[0]['path'])
+            self.wait_for_batch(app)
+            self.assertEqual(app.history[0]['counts']['success'], 1)
+            with Image.open(batch / '2.png') as image:
+                self.assertEqual(image.getpixel((12, 12)), (0, 0, 255, 255))
+
+    @staticmethod
+    def batch_service(root):
+        app = Service(root / 'data')
+        base = json.loads((root / 'cache' / 'template.json').read_text())
+        app.templates = [dict(id=ident, name=name, digest=ident, scenes=[
+            dict(id=str(i), name=str(i), mode='replace', targets=['print'], candidates=[dict(id='print')])
+            for i in (1, 2, 3)]) for ident, name in [('a', 'Alpha'), ('b', 'Beta')]]
+
+        def manifest(template):
+            selected = [s for s in template['scenes'] if s['mode'] != 'skip']
+            key = template['id'] + ''.join(s['id'] for s in selected)
+            folder = app.cache.root / (key + '0' * 64)[:64]
+            folder.mkdir(exist_ok=True)
+            for scene in base['scenes']:
+                asset = scene['ops'][0]['asset']
+                (folder / asset).write_bytes((root / 'cache' / asset).read_bytes())
+            path = folder / 'template.json'
+            path.write_text(json.dumps(dict(base, scenes=[base['scenes'][int(s['id']) - 1] for s in selected])))
+            return path
+
+        app.manifest = manifest
+        return app
+
+    def wait_for_batch(self, app, status='done'):
+        for _ in range(300):
+            if app.task['status'] not in ('running', 'paused', 'stopping'):
+                break
+            time.sleep(.01)
+        self.assertEqual(app.task['status'], status, app.task['error'])
+
     def test_numbered_folders_are_deterministic_and_images_follow_scene_order(self):
         import parallel_batch
         with tempfile.TemporaryDirectory() as td:
@@ -90,16 +264,25 @@ class ExportRuleTests(unittest.TestCase):
             self.assertEqual(list(output.iterdir()), [])
 
     def test_scene_order_is_saved_and_kept_after_reimport(self):
+        from psd_tools import PSDImage
+        from psd_tools.api.layers import Group, PixelLayer
         with tempfile.TemporaryDirectory() as td:
-            app = Service(Path(td) / 'data')
-            template = dict(id='a', name='Template', digest='abc', scenes=[dict(id=str(i), name=str(i), mode='fixed', targets=[], candidates=[]) for i in (1, 2, 3)])
-            app.templates = [copy.deepcopy(template)]
+            root = Path(td)
+            psd = PSDImage.new('RGB', (4, 4))
+            for name in ('1', '2', '3'):
+                group = Group.new(parent=psd, name=name)
+                PixelLayer.frompil(Image.new('RGB', psd.size, 'blue'), group)
+            path = root / 'template.psd'
+            psd.save(path)
+            app = Service(root / 'data')
+            template = catalog.inspect(path, app.root / 'thumbs')
+            app.templates = [template]
             reordered = [template['scenes'][i] for i in (2, 0, 1)]
-            app.configure('a', reordered)
-            self.assertEqual([s['id'] for s in Service(app.root).templates[0]['scenes']], ['3', '1', '2'])
-            with patch.object(catalog, 'inspect', return_value=copy.deepcopy(template)):
-                app.scan(['template.psd'])
-                for _ in range(200):
-                    if app.task['status'] not in ('running', 'paused', 'stopping'): break
-                    time.sleep(.01)
-            self.assertEqual([s['id'] for s in app.templates[0]['scenes']], ['3', '1', '2'])
+            app.configure(template['id'], reordered)
+            self.assertEqual([s['name'] for s in Service(app.root).templates[0]['scenes']], ['3', '1', '2'])
+            app.scan([path])
+            for _ in range(200):
+                if app.task['status'] not in ('running', 'paused', 'stopping'): break
+                time.sleep(.01)
+            self.assertEqual(app.task['status'], 'done', app.task['error'])
+            self.assertEqual([s['name'] for s in app.templates[0]['scenes']], ['3', '1', '2'])

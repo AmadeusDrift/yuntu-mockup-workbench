@@ -16,7 +16,7 @@ import uuid
 PRODUCT='yuntu-mockup-workbench'
 MANIFEST='resources/app/install-manifest.json'
 MARKER='.workbench-update.json'
-CONFIGS=('templates.json','preferences.json','history.json','cache-settings.json','desktop-seeded.json')
+CONFIGS=('templates.json','preferences.json','adjust-preferences.json','history.json','task-queue.json','cache-settings.json','desktop-seeded.json')
 
 
 class UpdateError(Exception):

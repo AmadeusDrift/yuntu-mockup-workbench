@@ -12,6 +12,9 @@ import engine
 import compatibility
 
 
+UNRECOGNIZED_PRINT = '没有认准印花层。请展开场景，手动选择需要换图的智能对象。'
+
+
 def natural(value):
     return [int(part) if part.isdigit() else part.casefold() for part in re.split(r'(\d+)', value)]
 
@@ -54,7 +57,24 @@ def detect_targets(layers):
         return set()
     named = [l for l in layers if l['name'].upper() == 'PRODUCT' or l['name'].upper().startswith('PRINT_')]
     sources = {l['source'] for l in named if l.get('source')}
-    return {l['id'] for l in layers if l in named or (l.get('source') and l['source'] in sources)}
+    if named:
+        return {l['id'] for l in layers if l in named or l.get('source') in sources}
+
+    # A hidden root object can be the source for transformed copies in the
+    # scenes. Other smart objects, such as background props, stay untouched.
+    root_sources = {l['source'] for l in layers
+                    if l.get('root') and l.get('visible') is False and l.get('source')}
+    instances = [l for l in layers if not l.get('root') and l.get('visible')
+                 and l.get('source') in root_sources]
+    if len({l['source'] for l in instances}) == 1:
+        return {l['id'] for l in instances}
+    return set()
+
+
+def smart_layers(psd):
+    return [{'id': i, 'name': l.name, 'source': source_id(l), 'root': '.' not in i,
+             'path': label, 'visible': getattr(l, 'visible', True)}
+            for i, l, label in walk(psd) if l.kind == 'smartobject']
 
 
 def scene_nodes(psd):
@@ -63,9 +83,7 @@ def scene_nodes(psd):
     if numbered:
         return sorted(numbered, key=lambda item: natural(item[1].name.strip()))
     if groups:
-        smart = [{'id':i, 'name':l.name, 'source':source_id(l), 'root':'.' not in i}
-                 for i,l,_ in walk(psd) if l.kind == 'smartobject']
-        targets = detect_targets(smart)
+        targets = detect_targets(smart_layers(psd))
         actual = [(str(i), l) for i,l in groups if any(t.startswith(str(i)+'.') for t in targets)]
         if actual:
             return actual
@@ -73,11 +91,14 @@ def scene_nodes(psd):
     return [('document', psd)]
 
 
-def scene_image(psd, scene, scenes):
+def scene_image(psd, scene, scenes, detected=None):
     # Use the same checked compositor as export. The vendor composite silently
     # ignores several adjustment types, which used to produce misleading thumbs.
     with tempfile.TemporaryDirectory(prefix='taotu-thumbnail-') as folder:
         compiler = engine.Compiler(folder, '__WORKBENCH_PRINT__')
+        if detected is None:
+            detected = detect_targets(smart_layers(psd))
+        compiler.thumbnail_target_ids = {id(layer) for ident, layer, _ in walk(psd) if ident in detected}
         sid = next(ident for ident, group in scenes if group is scene)
         ops = compile_scene(psd, {'id':sid,'name':str(sid),'mode':'fixed','targets':[]}, compiler)
         return render_static(compiler, ops, psd.size)
@@ -107,16 +128,25 @@ def inspect(path, media_root, progress=lambda message: None, previous=None):
     ident = hashlib.sha256(str(path).casefold().encode()).hexdigest()[:20]
     thumb_dir = Path(media_root) / ident
     thumb_dir.mkdir(parents=True, exist_ok=True)
-    layers = list(walk(psd))
-    smart = [{'id': i, 'name': l.name, 'source': source_id(l), 'root': '.' not in i,
-              'path': label, 'visible': l.visible} for i, l, label in layers if l.kind == 'smartobject']
+    smart = smart_layers(psd)
     detected = detect_targets(smart)
+    same_source = previous and previous['digest'] == signature['sha256']
+    # A settings save adds artwork_roles even if no roles were assigned.
+    had_only_unrecognized_defaults = (
+        same_source and UNRECOGNIZED_PRINT in previous.get('warnings', [])
+        and all(s['mode'] == 'fixed' and not s['targets'] and 'artwork_roles' not in s
+                for s in previous['scenes'])
+    )
     scenes = scene_nodes(psd)
+    if same_source and not had_only_unrecognized_defaults and any(
+        s['id'] == 'document' for s in previous['scenes']
+    ):
+        scenes = [('document', psd)]
     records, warnings = [], []
     if any(l.is_group() for l in psd) and not any(re.fullmatch(r'\d+', l.name.strip()) for l in psd if l.is_group()):
         warnings.append('未找到数字场景组。当前按含印花的组识别，其他组作为公共内容；若有独立介绍页，请把场景组命名为 1、2、3 后重新导入。')
     if not detected:
-        warnings.append('没有认准印花层。请展开场景，手动选择需要换图的智能对象。')
+        warnings.append(UNRECOGNIZED_PRINT)
     for i, (sid, group) in enumerate(scenes):
         progress(f'读取 {path.stem} · 场景 {i + 1}/{len(scenes)}')
         candidates = [dict(s, linked=s['id'] in detected) for s in smart
@@ -124,7 +154,7 @@ def inspect(path, media_root, progress=lambda message: None, previous=None):
         targets = [s['id'] for s in candidates if s['id'] in detected]
         thumb = None
         try:
-            image = scene_image(psd, group, scenes)
+            image = scene_image(psd, group, scenes, detected)
             image = ImageOps.contain(image, (360, 360))
             image.save(thumb_dir / f'{i}.png')
             thumb = f'/media/thumbs/{ident}/{i}.png'
@@ -133,14 +163,16 @@ def inspect(path, media_root, progress=lambda message: None, previous=None):
         records.append({'id': sid, 'name': group.name.strip() if sid != 'document' else '1',
                         'mode': 'replace' if targets else 'fixed', 'targets': targets,
                         'candidates': candidates, 'thumbnail': thumb})
-    if previous and previous['digest'] == signature['sha256']:
+    if same_source:
         by_id = {s['id']:s for s in previous['scenes']}
         for scene in records:
             old = by_id.get(scene['id'])
-            if old:
+            if old and not had_only_unrecognized_defaults:
                 scene.update({k:old[k] for k in ('mode','targets','artwork_roles') if k in old})
         order = {s['id']:i for i,s in enumerate(previous['scenes'])}
         records.sort(key=lambda scene:order.get(scene['id'],len(order)))
+    if any(scene['mode'] == 'replace' and scene['targets'] for scene in records):
+        warnings = [warning for warning in warnings if warning != UNRECOGNIZED_PRINT]
     item = {'id': ident, 'name': path.stem, 'path': str(path), 'signature': signature,
             'digest': signature['sha256'], 'canvas': list(psd.size), 'scenes': records, 'warnings': warnings}
     item['compatibility'] = audit(psd, item, progress)
@@ -203,7 +235,7 @@ def compile_template(template, folder, progress=lambda message: None, report=Non
 
 
 def compile_scene(psd, scene, compiler):
-    nodes = dict(scene_nodes(psd))
+    nodes = scene_layout(psd, scene)
     group = nodes[scene['id']]
     fixed = scene['mode'] == 'fixed'
     if not fixed and not scene['targets']:
@@ -217,6 +249,11 @@ def compile_scene(psd, scene, compiler):
     if not fixed and not engine.slot_count(ops):
         raise ValueError(f'场景 {scene["name"]} 选中的印花不可见，请检查图层开关')
     return ops
+
+
+def scene_layout(psd, scene):
+    # Templates imported as one document still use that layout until reimported.
+    return {'document': psd} if scene['id'] == 'document' else dict(scene_nodes(psd))
 
 
 def freeze_static_prefixes(compiler, ops, size):
@@ -242,7 +279,7 @@ def layer_issues(psd, scene, compiler, features):
     from psd_tools.constants import BlendMode
     from psd_adjustments import SUPPORTED_KINDS, compile_adjustment
     from tone_adjustments import brightness_contrast_lut
-    nodes = dict(scene_nodes(psd)); group = nodes[scene['id']]
+    nodes = scene_layout(psd, scene); group = nodes[scene['id']]
     groups = set(nodes.values()) - {psd}
     active = [layer for layer in psd if layer not in groups or layer is group]
     lookup = {ident:layer for ident,layer,_ in walk(psd)}
@@ -256,6 +293,10 @@ def layer_issues(psd, scene, compiler, features):
                 continue
             if layer.clipping and hidden_base:continue
             if not layer.clipping:hidden_base=False
+            if compiler.empty_raster(layer):
+                if not layer.clipping:
+                    hidden_base=True;have_base=False
+                continue
             label=prefix+'/'+layer.name
             feature=layer.kind+':'+layer.blend_mode.name.lower()
             features[feature]=features.get(feature,0)+1
@@ -269,15 +310,7 @@ def layer_issues(psd, scene, compiler, features):
             blend_if=check(lambda:compiler.check_layer(layer,label))
             if layer.clipping:
                 if not have_base or layer.is_group():check(lambda:fail('当前只支持剪贴到普通位图/形状或产品智能对象基层，且基层不透明度需为100%'))
-                if layer.has_effects():check(lambda:fail('剪贴层自身使用了图层样式，当前暂不支持'))
             else:have_base=False
-            # Match compile_layers: empty pixel bases suppress the entire clip chain.
-            empty=(layer.kind=='pixel' and (layer.width==0 or layer.height==0)
-                   and not layer.has_effects() and all(info.length==2 for info in layer._record.channel_info)
-                   and layer.topil() is None)
-            if empty:
-                if not layer.clipping:hidden_base=True
-                continue
             dynamic=id(layer) in targets
             adjustment=layer.kind in SUPPORTED_KINDS or layer.kind=='brightnesscontrast'
             if adjustment:
@@ -296,8 +329,9 @@ def layer_issues(psd, scene, compiler, features):
             elif layer.kind in ('pixel','smartobject','type','shape'):
                 check(lambda:compiler.mask(layer,psd.size,label,include_vector=False))
                 if layer.has_effects():
-                    check(lambda:compiler.color_overlays(Image.new('RGBA',(1,1)),layer,label))
-                    check(lambda:compiler.shadow(layer,label,ignore_color_overlay=True))
+                    if not layer.clipping:
+                        check(lambda:compiler.color_overlays(Image.new('RGBA',(1,1)),layer,label))
+                    check(lambda:compiler.shadow(layer,label,ignore_color_overlay=not layer.clipping))
             else:check(lambda:fail('暂不支持此类调整/填充图层（'+layer.kind+'），请在副本中预先栅格化'))
             if not layer.clipping and not layer.is_group() and not adjustment and index+1<len(layers) and layers[index+1].clipping:
                 have_base=True

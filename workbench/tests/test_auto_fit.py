@@ -90,7 +90,7 @@ class BrowserAndPreferencesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td); source=root/'source';source.mkdir();app=Service(root/'data')
             Image.new('RGB',(100,100),'red').save(source/'art.png')
-            app.templates=[dict(id='a',name='Template',scenes=[dict(id='s',mode='fixed',targets=[],candidates=[])])]
+            app.templates=[dict(id='a',name='Template',scenes=[dict(id='s',mode='replace',targets=['x'],candidates=[dict(id='x')])])]
             folder=app.cache.root/('a'*64);folder.mkdir()
             slot=dict(kind='slot',native_size=[100,95],quad=[[0,0],[100,0],[100,95],[0,95]],opacity=255)
             manifest=folder/'template.json'
@@ -110,6 +110,27 @@ class BrowserAndPreferencesTests(unittest.TestCase):
             self.assertFalse(output.exists(), 'Output must wait for all template compatibility checks')
             with self.assertRaises(ValueError):app.batch(['a'],source,'',settings())
 
+            Image.new('RGB', (100, 100), 'blue').save(source / 'art.jpg')
+            app.batch(['a'], source, output, settings())
+            for _ in range(200):
+                if app.task['status'] not in ('running', 'paused', 'stopping'):
+                    break
+                time.sleep(.01)
+            self.assertEqual(app.task['status'], 'failed', app.task['error'])
+            self.assertIn('重名', app.task['error'])
+            self.assertFalse(output.parent.exists())
+
+            (source / 'art.jpg').unlink()
+            app.save_preferences({'remember_output': False})
+            app.batch(['a'], source, output, settings())
+            for _ in range(200):
+                if app.task['status'] not in ('running', 'paused', 'stopping'):
+                    break
+                time.sleep(.01)
+            self.assertEqual(app.task['status'], 'done', app.task['error'])
+            self.assertEqual(len(list(output.rglob('*.png'))), 1)
+            self.assertIs(Service(root / 'data').preferences['remember_output'], False)
+
     def test_defaults_and_preferences_preserve_custom_settings(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td); app = Service(root / 'data')
@@ -118,8 +139,35 @@ class BrowserAndPreferencesTests(unittest.TestCase):
             output = root / 'new' / 'output'
             result = app.save_preferences(dict(input='', output=str(output), settings=settings(width=600, height=900)))
             self.assertTrue(result['ok'])
-            self.assertTrue(output.is_dir())
-            self.assertEqual(Service(root / 'data').preferences['settings']['height'], 900)
+            self.assertFalse(output.parent.exists())
+            restored = Service(root / 'data').state()['preferences']
+            self.assertEqual(restored['settings']['height'], 900)
+            self.assertEqual(restored['output'], str(output))
+
+    def test_legacy_output_is_remembered_without_creating_it_on_start_or_auto_save(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / 'input'
+            source.mkdir()
+            output = root / 'previous' / 'output'
+            app = Service(root / 'data')
+            legacy = {key: value for key, value in app.preferences.items() if key != 'remember_output'}
+            app.save('preferences.json', dict(legacy, input=str(source), output=str(output)))
+
+            restarted = Service(root / 'data')
+            restored = restarted.state()['preferences']
+            restarted.artworks(restored['input'])
+            self.assertEqual(restored['output'], str(output))
+            self.assertFalse(output.parent.exists())
+            restarted.save_preferences(dict(restored, settings=dict(restored['settings'], brightness=1)))
+            self.assertFalse(output.parent.exists())
+            self.assertEqual(restarted.task['status'], 'idle')
+            self.assertIs(restored['remember_output'], True)
+
+            restarted.save_preferences({'remember_output': False})
+            reopened = Service(root / 'data')
+            self.assertIs(reopened.preferences['remember_output'], False)
+            self.assertEqual(reopened.preferences['output'], str(output))
 
     def test_preferences_reject_source_as_output_before_creating_directories(self):
         with tempfile.TemporaryDirectory() as td:
