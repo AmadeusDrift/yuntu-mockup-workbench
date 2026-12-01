@@ -2,17 +2,21 @@
 import argparse
 import json
 import mimetypes
+import os
 import subprocess
 import sys
 import threading
 import webbrowser
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bootstrap
+from backend_process import AUTOMATION_ROUTE, app_version, updating
+import engine
 from service import Service
 import artwork_adjust_service
 
@@ -29,7 +33,7 @@ def choose(kind, filename=None):
     return {'paths': json.loads(process.stdout)}
 
 
-def create_server(service, port=0):
+def create_server(service, port=0, identity=None):
     web = Path(__file__).parent / 'web'
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -55,8 +59,12 @@ def create_server(service, port=0):
             if not self.trusted():
                 return self.reply({'error': '仅允许本机工作台访问'}, 403)
             route = unquote(urlsplit(self.path).path)
+            if route == '/api/health' and identity:
+                return self.reply(dict(identity, stopping=service.shutting_down))
             if route == '/api/state':
                 return self.reply(service.state())
+            if route == '/api/progress':
+                return self.reply(service.progress_state())
             if route == '/api/task':
                 return self.reply(service.task_state())
             if route.startswith('/media/'):
@@ -89,7 +97,16 @@ def create_server(service, port=0):
                     raise ValueError('请求大小无效')
                 data = json.loads(self.rfile.read(length))
                 route = urlsplit(self.path).path
-                if route == '/api/choose':
+                if route == '/api/backend/stop' or route.startswith(AUTOMATION_ROUTE):
+                    if not identity or self.headers.get('X-Workbench-Instance') != identity['instanceId']:
+                        return self.reply({'error': '工作台后台已更换，请重新连接'}, 409)
+                    if route == '/api/backend/stop':
+                        schedule_shutdown(service, self.server)
+                        result = {'ok': True}
+                    else:
+                        from automation_api import dispatch
+                        result = dispatch(service, route.removeprefix(AUTOMATION_ROUTE), data, identity)
+                elif route == '/api/choose':
                     result = choose(data['kind'])
                 elif route == '/api/scan':
                     result = service.scan(data['paths'])
@@ -97,6 +114,8 @@ def create_server(service, port=0):
                     result = service.configure(data['id'], data['scenes'])
                 elif route == '/api/preview':
                     result = service.preview(data['id'], data['source'], data['settings'], data.get('scene'), data.get('draft', False))
+                elif route == '/api/queue/preview':
+                    result = service.preview_next_batch(data)
                 elif route == '/api/adjust/preferences':
                     result = artwork_adjust_service.save_preferences(service, data)
                 elif route == '/api/adjust/preview':
@@ -179,49 +198,78 @@ def create_server(service, port=0):
     return ThreadingHTTPServer(('127.0.0.1', port), Handler)
 
 
+def finish_shutdown(service, server):
+    while (service.control or service.nas.uploading or service.cloud.active
+           or service.nas.cleanup_threads):
+        time.sleep(.1)
+    server.shutdown()
+
+
+def schedule_shutdown(service, server):
+    with service.lock:
+        if not getattr(server, 'stop_scheduled', False):
+            service.command('shutdown')
+            server.stop_scheduled = True
+            threading.Thread(target=finish_shutdown, args=(service, server), daemon=True).start()
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--port', type=int, default=0)
     parser.add_argument('--no-open', action='store_true')
     parser.add_argument('--data-root', type=Path, default=bootstrap.ROOT / 'data')
     parser.add_argument('--desktop', action='store_true')
+    parser.add_argument('--managed', action='store_true')
+    parser.add_argument('--app-version', default=app_version())
     args = parser.parse_args()
+    if args.managed and updating(args.data_root):
+        raise SystemExit(0)
     from parallel_batch import batch_lock
     args.data_root.mkdir(parents=True, exist_ok=True)
     instance = batch_lock(args.data_root)
     try:
         instance.__enter__()
     except ValueError:
+        if args.managed:
+            raise SystemExit(0)
         previous = json.loads((args.data_root / 'server.json').read_text(encoding='utf-8'))['url']
         print(previous, flush=True)
         if not args.no_open:
             webbrowser.open(previous)
         raise SystemExit(0)
     server = None
-    app = Service(args.data_root)
+    app = None
     try:
-        server = create_server(app, args.port)
+        app = Service(args.data_root.resolve())
+        identity = dict(instanceId=uuid.uuid4().hex, pid=os.getpid(), dataRoot=str(app.root), version=args.app_version)
+        server = create_server(app, args.port, identity)
         url = f'http://127.0.0.1:{server.server_port}'
-        (app.root / 'server.json').write_text(json.dumps({'url': url}), encoding='utf-8')
+        identity['url'] = url
+        engine.write_json(app.root / 'server.json', identity)
         print(url, flush=True)
         if args.desktop:
             def desktop_lifecycle():
                 # The owning desktop process keeps stdin open; EOF also handles crashes.
                 sys.stdin.readline()
                 app.command('shutdown')
-                while app.task['status'] in ('running', 'paused', 'stopping') or app.nas.uploading or app.cloud.active:
-                    time.sleep(.1)
-                server.shutdown()
+                finish_shutdown(app, server)
             threading.Thread(target=desktop_lifecycle, daemon=True, name='desktop-lifecycle').start()
+        if args.managed:
+            def watch_update():
+                while not updating(app.root):
+                    time.sleep(.5)
+                schedule_shutdown(app, server)
+            threading.Thread(target=watch_update, daemon=True, name='workbench-update-monitor').start()
         if not args.no_open:
             threading.Timer(0.5, lambda: webbrowser.open(url)).start()
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        app.cloud.stop(closing=True)
-        app.nas.shutdown()
-        app.close()
+        if app:
+            app.cloud.stop(closing=True)
+            app.nas.shutdown()
+            app.close()
         if server:
             server.server_close()
         instance.__exit__(None, None, None)

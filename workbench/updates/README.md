@@ -1,6 +1,10 @@
 # 更新服务部署记录
 
-当前稳定版 **1.0.7** 于 2026-11-27 发布。「边套边传」和「先套后传」共用本地保存目录与命名流程。边套边传通过 PSD 专用账号自动上传，整批确认后在所选位置自动出表。成品 JPG 长期保留在本地，原四个运营账号与专用账号共用公司上传并发池。ERP 下载和 1.0.6 更新器分别校验了同一份 195,240,729 字节的安装包。[ERP 产品页](https://htcerp.app/software) · [下载 1.0.7](https://taotu.htcerp.app/updates/stable/Taotu-Workbench-Setup-1.0.7-x64.exe) · [发布验收](../../release/software-page-1.0.7-verification.json) · [导出验收](../../release/candidates/1.0.7/导出验收.md)
+当前稳定版 **1.1.0** 于 2026-11-30 发布，支持 Codex 通过原生 MCP 调用套图工作台。MCP 与桌面端共用套图队列，支持「边套边传」和「先套再传」。稳定通道版本清单已验签，公开下载的 210,247,056 字节安装包与本地验收包的 SHA-256 一致。[下载 1.1.0](https://taotu.htcerp.app/updates/stable/Taotu-Workbench-Setup-1.1.0-x64.exe) · [MCP 验收](../../release/candidates/1.1.0/MCP验收.md)
+
+**1.0.8** 于 2026-11-30 发布。套图运行中可以独立配置、预览和排队下一批。导出进度页使用全宽批次选择器，显示套图与云图上传进度，并提供按批次续传、调整上传顺序及交付操作。正式下载文件共 195,251,709 字节，SHA-256 与本地候选包一致。[下载 1.0.8](https://taotu.htcerp.app/updates/stable/Taotu-Workbench-Setup-1.0.8-x64.exe) · [本地验收](../../release/candidates/1.0.8/本地验收.md)
+
+**1.0.7** 于 2026-11-27 发布。「边套边传」和「先套后传」共用本地保存目录与命名流程。边套边传通过 PSD 专用账号自动上传，整批确认后在所选位置自动出表。成品 JPG 长期保留在本地，原四个运营账号与专用账号共用公司上传并发池。ERP 下载和 1.0.6 更新器分别校验了同一份 195,240,729 字节的安装包。[ERP 产品页](https://htcerp.app/software) · [下载 1.0.7](https://taotu.htcerp.app/updates/stable/Taotu-Workbench-Setup-1.0.7-x64.exe) · [发布验收](../../release/software-page-1.0.7-verification.json) · [导出验收](../../release/candidates/1.0.7/导出验收.md)
 
 **1.0.6** 于 2026-11-27 发布，支持云图边套边传、逐图绑定与分批交付 Excel。云图正式后端已启用套图接入。ERP 产品页与 1.0.5 更新器分别完整下载了 195240257 字节的安装包，SHA-256 均与验收候选一致，1.0.5 更新器验签通过并进入可安装状态。[产品发布页](https://htcerp.app/software) · [下载 1.0.6](https://taotu.htcerp.app/updates/stable/Taotu-Workbench-Setup-1.0.6-x64.exe) · [发布验收](../../release/software-page-1.0.6-verification.json)
 

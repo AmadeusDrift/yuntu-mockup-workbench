@@ -70,7 +70,6 @@ def until(check):
 queued=dict(request_id=str(uuid.uuid4()),ids=['a'], input=str(source),settings=settings,cloud=cloud_options,limit=2)
 if not legacy:
     queued.update(output=str(root/'queue-output'),settings=dict(settings,output_layout='flat'))
-b=app.queue.add(queued)['cloudId']
 manifest=app.manifest
 seen=[]
 observed_b=0
@@ -81,6 +80,15 @@ def observe(template):
         until(lambda:any(j['confirmed']>0 and j['render']=='running' for j in cloud.jobs.values()))
         seen.append('first PSD already uploading before second PSD render')
         ident=app.task['cloudExportId']
+        assert cloud.jobs[ident]['retryAttempt']==1
+        def first_template_metrics():
+            with app.lock:
+                return next((j for j in cloud.job_snapshots() if j['exportId']==ident and j.get('telemetry')), None)
+        until(first_template_metrics)
+        live = first_template_metrics()
+        assert live['telemetry']['phase'] in ('preparing','waiting','transferring','confirming','retrying')
+        assert live['groupConfirmed'][0]['confirmed'] > 0
+        assert live['groupConfirmed'][1]['confirmed'] == live['groupGenerated'][1] == 0
         cloud.command(ident,'pause')
         until(lambda:cloud.active is None)
         cloud.command(ident,'retry')
@@ -95,10 +103,19 @@ def observe(template):
         path.write_text(json.dumps(m))
     return path
 
-with patch.object(app,'manifest',side_effect=observe):
+original_session = cloud.session
+session_failures = []
+def recover_session(operator):
+    if cloud.active and not session_failures:
+        session_failures.append(operator)
+        raise ConnectionResetError('QA temporary connection reset')
+    return original_session(operator)
+
+with patch.object(app,'manifest',side_effect=observe), patch.object(cloud,'session',side_effect=recover_session):
     a=app.batch(['a','b'],source,'' if legacy else root/'direct-output',settings|{'naming':dict(folder='{name}',image='{scene:02}',start=1)},
                 cloud=cloud_options)['cloudId']
-    app.queue.command('start')
+    b=app.queue.add(dict(queued, auto_start=True))['cloudId']
+    assert app.queue.add(dict(queued, auto_start=True))['cloudId']==b
     until(lambda:len(cloud.jobs)==2 and all(j.get('cleanup')=='done' if legacy else j['upload']=='ready' for j in cloud.jobs.values()))
 assert len(seen)==3, seen
 for ident in (a,b):
@@ -106,6 +123,11 @@ for ident in (a,b):
     items=read_json(folder/'items.json')
     batch=read_json(folder/'plan.json')['cloud']
     receipt=read_json(folder/'urls.json')
+    job=cloud.jobs[ident]
+    assert job['groupGenerated']==job['groupImageCounts']
+    assert [g['confirmed'] for g in job['groupConfirmed']]==job['groupImageCounts']
+    assert all(g['completeSets']==job['groupSetCount'] and not g['partialSets'] for g in job['groupConfirmed'])
+    assert not any(j['exportId']==ident and 'telemetry' in j for j in cloud.job_snapshots())
     links={r['number']:r['url'] for r in receipt['rows']}
     workbook = folder/'产品图片链接.xlsx' if legacy else Path(cloud.jobs[ident]['workbookPath'])
     with ZipFile(workbook) as book:

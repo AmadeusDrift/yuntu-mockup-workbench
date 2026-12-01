@@ -1,9 +1,12 @@
 """Shared discovery for preview and export; a triptych folder is one product."""
 import hashlib
 import json
+import os
 import re
+import uuid
+from contextlib import suppress
 from pathlib import Path
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, PngImagePlugin
 
 ROLES={'left':'左','center':'中','right':'右'}
 EXTENSIONS={'.png','.jpg','.jpeg','.webp','.bmp','.tif','.tiff'}
@@ -30,21 +33,31 @@ def group_members(folder, allow_single=False):
 def natural(value):
     return [int(p) if p.isdigit() else p.casefold() for p in re.split(r'(\d+)',value)]
 
-def discover(folder,extensions=EXTENSIONS,exclude=None,*,recursive=True):
+def discover(folder,extensions=EXTENSIONS,exclude=None,*,recursive=True,excluded_paths=None):
     root=Path(folder)
     if not str(folder).strip() or not root.is_dir():raise ValueError('请选择存在的印花文件夹')
-    excluded=['预览','参考','preview','reference'] if exclude is None else exclude
+    words=tuple(word.casefold() for word in (('预览','参考','preview','reference') if exclude is None else exclude) if word)
+    roles={'左':0,'中':1,'右':2,'left':0,'center':1,'right':2}
+    junction=getattr(os.DirEntry,'is_junction',None)
     result=[]
-    def order(path):
-        roles=['左','中','右','left','center','right']
-        return (0,roles.index(path.stem.casefold())%3) if path.stem.casefold() in roles else (1,natural(path.name))
+    def order(entry):
+        role=roles.get(Path(entry.name).stem.casefold())
+        return (0,role) if role is not None else (1,natural(entry.name))
     def walk(directory):
         if (directory/'运行状态.json').is_file():return
-        for path in sorted(directory.iterdir(),key=order):
-            if linked(path):continue
-            if path.is_dir():
-                if recursive:walk(path)
-            elif path.suffix.lower() in extensions and not any(word.casefold() in path.name.casefold() for word in excluded if word):result.append(path)
+        with os.scandir(directory) as entries:
+            children=sorted(entries,key=order)
+        for entry in children:
+            if entry.is_symlink() or (junction is not None and junction(entry)):continue
+            if entry.is_dir(follow_symlinks=False):
+                if recursive:walk(Path(entry.path))
+                continue
+            path=Path(entry.path)
+            if path.suffix.lower() not in extensions:continue
+            if any(word in entry.name.casefold() for word in words):
+                if excluded_paths is not None:excluded_paths.append(path)
+            else:
+                result.append(path)
     walk(root)
     return result
 
@@ -89,6 +102,33 @@ def thumbnail(path):
             im=ImageOps.exif_transpose(raw).convert('RGBA');im.thumbnail((106,150))
             result.paste(im,(i*110+(106-im.width)//2,(150-im.height)//2),im);im.close()
     return result
+
+def cached_thumbnail(path, cache, resolved):
+    key=hashlib.sha256(('artwork-thumbnail-v2:'+str(resolved)+repr(signature(path))).encode('utf-8')).hexdigest()
+    target=cache/(key+'.png')
+    try:
+        with Image.open(target, formats=('PNG',)) as image:
+            width,height,has_alpha=json.loads(image.info['workbench-original'])
+            if type(width) is not int or type(height) is not int or min(width,height)<1 or type(has_alpha) is not bool:
+                raise ValueError('缩略图缺少有效的原图信息')
+            image.verify()
+    except (OSError, KeyError, ValueError, TypeError, SyntaxError):
+        with thumbnail(path) as image:
+            width,height=image.size
+            has_alpha=image.getchannel('A').getextrema()[0]<255
+            image.thumbnail((220,220))
+            metadata=PngImagePlugin.PngInfo()
+            metadata.add_text('workbench-original',json.dumps([width,height,has_alpha]))
+            temporary=target.with_suffix('.'+uuid.uuid4().hex+'.part')
+            try:
+                image.save(temporary,format='PNG',pnginfo=metadata)
+                temporary.replace(target)
+            finally:
+                temporary.unlink(missing_ok=True)
+    else:
+        with suppress(OSError):
+            os.utime(target,None)
+    return target,width,height,has_alpha
 
 def slots(ops):
     for op in ops:

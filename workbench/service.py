@@ -54,10 +54,12 @@ class Service:
         self.history = self._read('history.json', [])
         self.cache = DiskCache(self.root / 'cache', self._read('cache-settings.json', {}).get('limit_bytes', 10 * 1024**3))
         self.preview_session = PreviewSession(self.cache)
+        self.next_preview_lock = threading.Lock()
         self._verified_source = None
         self._snapshot_id = 0
         self.task = {'status': 'idle', 'kind': '', 'message': '选择模板，开始套图。', 'progress': 0,
                      'total': 0, 'results': [], 'preview': [], 'error': ''}
+        self.recent_operations = {}
         self.control = None
         self.template_import_active = False
         self.shutting_down = False
@@ -66,6 +68,7 @@ class Service:
         self.queue = TaskQueue(self)
         self.nas.recover()
         self.adjust_preferences = artwork_adjust_service.load_preferences(self)
+        self.cloud.recover()
 
     def _read(self, name, default):
         try:
@@ -76,15 +79,22 @@ class Service:
     def save(self, name, value):
         engine.write_json(self.root / name, value)
 
-    def state(self):
+    def progress_state(self):
         with self.lock:
             self._snapshot_id += 1
-            result = copy.deepcopy({'templates': self.templates, 'preferences': self.preferences, 'adjust_preferences': self.adjust_preferences,
-                                    'nasPreferences': self.nas.preferences, 'nasTransfers': self.nas.uploading,
-                                    'nasCleanups': len(self.nas.cleanup_threads), 'cloudJobs': list(self.cloud.jobs.values()),
-                                    'cloudTransfers': bool(self.cloud.active or self.cloud.waiting),
-                                    'history': self.history, 'task': self.task, 'queue': self.queue.summary(),
+            return copy.deepcopy({'nasTransfers': self.nas.uploading,
+                                    'nasCleanups': len(self.nas.cleanup_threads), 'cloudJobs': self.cloud.job_snapshots(),
+                                    'cloudUploadQueue': self.cloud.upload_queue(),
+                                    'cloudTransfers': bool(self.cloud.active or self.cloud.waiting or self.cloud.retry_timers),
+                                    'task': self.task, 'queue': self.queue.summary(),
                                     'snapshot_id': self._snapshot_id})
+
+    def state(self):
+        with self.lock:
+            result = self.progress_state()
+            result.update(copy.deepcopy({'templates': self.templates, 'preferences': self.preferences,
+                                         'adjust_preferences': self.adjust_preferences, 'nasPreferences': self.nas.preferences,
+                                         'history': self.history}))
         for template in result['templates']:
             template['compatibility'] = compatibility.current(template) or {'status':'pending','issues':[],'warnings':[]}
             try:
@@ -163,6 +173,13 @@ class Service:
                     finally:
                         self.control = None
                         self.task.update(status=final_status, error=error, message=message)
+                        if kind != 'batch':
+                            snapshot = copy.deepcopy(self.task)
+                            if stopped and final_status == 'done':
+                                snapshot['status'] = 'stopped'
+                            self.recent_operations[task_id] = snapshot
+                            while len(self.recent_operations) > 24:
+                                del self.recent_operations[next(iter(self.recent_operations))]
                         try:
                             self.queue.finished(queue_id, stopped)
                         except Exception as exc:
@@ -287,14 +304,9 @@ class Service:
             template, folder, lambda message: self.update(message=message), report=save_report))
 
     @staticmethod
-    def input_images(folder, exclude=None):
-        if not str(folder).strip():
-            raise ValueError('请选择存在的印花文件夹')
-        root = Path(folder)
-        if not root.is_dir():
-            raise ValueError('请选择存在的印花文件夹')
+    def input_images(folder, exclude=None, *, excluded_paths=None):
         from artwork_sources import discover
-        return discover(root,engine.EXTENSIONS,exclude=exclude)
+        return discover(folder,engine.EXTENSIONS,exclude=exclude,excluded_paths=excluded_paths)
 
     def artworks(self, folder, offset=0, limit=40, exclude=None, *, query='', skipped=None):
         offset=int(offset);limit=min(100,max(1,int(limit)))
@@ -306,40 +318,33 @@ class Service:
         from artwork_selection import checked_paths, path_key
         skipped_keys = {path_key(path) for path in checked_paths([] if skipped is None else skipped, '跳过印花')}
         source = Path(folder).resolve()
-        images=self.input_images(source,exclude)
+        excluded_paths=[]
+        images=self.input_images(source,exclude,excluded_paths=excluded_paths)
         files=[]
-        from artwork_sources import thumbnail as source_thumbnail, signature as source_signature, source_key
+        from artwork_sources import cached_thumbnail, source_key
         needle = query.strip().replace('\\', '/').casefold()
         filtered = [path for path in images if needle in source_key(path, source).casefold()] if needle else images
         offset = min(offset, (max(0, len(filtered)-1) // limit) * limit)
         skipped_count = sum(os.path.normcase(str(path)) in skipped_keys for path in images) if skipped_keys else 0
         cache=self.root/'artworks'
         for path in filtered[offset:offset+limit]:
-            key=hashlib.sha256((str(path.resolve())+repr(source_signature(path))).encode('utf-8')).hexdigest()
+            resolved=path.resolve()
             label=source_key(path,source)
             kind='triptych' if path.is_dir() else 'image'
-            thumbnail=cache/(key+'.png')
             try:
-                with source_thumbnail(path) as image:
-                    width,height=image.size
-                    has_alpha=image.getchannel('A').getextrema()[0]<255
-                    if not thumbnail.is_file():
-                        image.thumbnail((220,220))
-                        image.save(thumbnail)
-                    else:thumbnail.touch()
-                files.append(dict(path=str(path.resolve()),name=label,kind=kind,url='/media/artworks/'+thumbnail.name,
+                thumbnail,width,height,has_alpha=cached_thumbnail(path,cache,resolved)
+                files.append(dict(path=str(resolved),name=label,kind=kind,url='/media/artworks/'+thumbnail.name,
                                   width=width,height=height,has_alpha=has_alpha))
             except (OSError,ValueError) as exc:
-                files.append(dict(path=str(path.resolve()),name=label,kind=kind,url='',width=0,height=0,
+                files.append(dict(path=str(resolved),name=label,kind=kind,url='',width=0,height=0,
                                   has_alpha=False,error='图片无法读取：'+str(exc)))
         cached=sorted((p for p in cache.glob('*.png') if not p.is_symlink()),key=lambda p:p.stat().st_mtime,reverse=True)
         for path in cached[512:]:
             if path.resolve().parent==cache.resolve() and len(path.stem)==64:
                 path.unlink(missing_ok=True)
-        included=set(images)
-        excluded=[source_key(p,source) for p in self.input_images(source,[]) if p not in included]
-        return dict(folder=str(source.resolve()), total=len(filtered), total_all=len(images), skipped_count=skipped_count,
-                    offset=offset, files=files, excluded_count=len(excluded), excluded=excluded[:100])
+        return dict(folder=str(source),total=len(filtered),total_all=len(images),skipped_count=skipped_count,
+                    offset=offset,files=files,excluded_count=len(excluded_paths),
+                    excluded=[source_key(path,source) for path in excluded_paths[:100]])
 
     @staticmethod
     def output_directory(value, input_folder=''):
@@ -531,6 +536,70 @@ class Service:
                     shutil.rmtree(folder)
         return self.start('preview', work)
 
+    def preview_next_batch(self, data):
+        """Render one draft sample without borrowing the batch control or its preview session."""
+        from contextlib import ExitStack, closing
+        from tempfile import TemporaryDirectory
+        from overview import compose_sheet
+        from parallel_batch import batch_inputs
+
+        settings = engine.settings_checked(data['settings'])
+        mode = data['mode']
+        with self.lock:
+            template = copy.deepcopy(self.find(data['id']))
+        scenes = [s for s in template['scenes'] if s['mode'] != 'skip']
+        requested = data['scenes']
+        if not isinstance(requested, list) or not requested or not set(requested) <= {s['id'] for s in scenes}:
+            raise ValueError('请选择本批要预览的导出场景')
+        indices = [i for i, scene in enumerate(scenes) if scene['id'] in requested]
+        if mode not in ('single', 'overview') or len(indices) > 100 or (mode == 'single' and len(indices) != 1):
+            raise ValueError('单张预览请选择一个场景，总览最多支持 100 个场景')
+        if not self.next_preview_lock.acquire(blocking=False):
+            raise ValueError('正在生成下一批预览，请稍候')
+        try:
+            if data.get('source'):
+                source = Path(data['source']).resolve()
+            else:
+                if not data.get('input') or not Path(data['input']).is_dir():
+                    raise ValueError('请先选择印花文件夹或预览样图')
+                source = batch_inputs(engine, Path(data['input']).resolve(), settings, 1)[0][0]
+            compatibility.require(template)
+            identity = file_identity(template['path'])
+            if (catalog.fingerprint(template['path'])['sha256'] != template['digest']
+                    or file_identity(template['path']) != identity):
+                raise ValueError('PSD 已修改，请重新导入并核对场景设置')
+            output = self.root / 'previews' / 'next-batch'
+            output.mkdir(exist_ok=True)
+            name = uuid.uuid4().hex + ('.png' if mode == 'single' else '.jpg')
+            with ExitStack() as stack:
+                with self.cache.lock:
+                    manifest = self.cache.ensure(template, lambda folder: catalog.compile_template(template, folder))
+                    stack.enter_context(self.cache.use(manifest))
+                session = stack.enter_context(closing(PreviewSession(self.cache)))
+                renderer = stack.enter_context(session.use(manifest, draft=True))
+                edge = max(settings['width'], settings['height'])
+                if edge > 720:
+                    for axis in ('width', 'height'):
+                        settings[axis] = max(1, round(settings[axis] * 720 / edge))
+                folder = Path(stack.enter_context(TemporaryDirectory(dir=self.root / 'temp')))
+                rendered = stack.enter_context(closing(renderer.render(source, settings, scene_indices=indices)))
+                items = []
+                for index, (label, image) in enumerate(rendered):
+                    with image:
+                        sample = folder / f'{index}.png'
+                        image.save(sample)
+                    items.append((sample, label))
+                if mode == 'overview':
+                    compose_sheet(items, output / name, source.name)
+                else:
+                    items[0][0].replace(output / name)
+            for old in sorted(output.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)[12:]:
+                if old.is_file() and old.suffix in ('.jpg', '.png'):
+                    old.unlink(missing_ok=True)
+            return dict(url='/media/previews/next-batch/' + name, source=source.name, count=len(items))
+        finally:
+            self.next_preview_lock.release()
+
     def invert_overview_selection(self, folder, exclude, added, selected):
         if not isinstance(folder, str):
             raise ValueError('印花文件夹无效')
@@ -613,9 +682,12 @@ class Service:
                 if old.is_file() and old not in keep and not old.is_symlink():old.unlink()
         return self.start('overview',work)
 
-    def save_overview(self,folder):
+    def save_overview(self,folder,operation_id=None):
         with self.lock:
-            result=copy.deepcopy(self.task.get('overview'))
+            task = self.recent_operations.get(operation_id) if operation_id is not None else self.task
+            if task is None:
+                task = self.task if self.task.get('task_id') == operation_id else {}
+            result = copy.deepcopy(task.get('overview')) if operation_id is None or task.get('kind') == 'overview' and task.get('status') == 'done' else None
         if not result:raise ValueError('请先生成总览图')
         source=(self.root/result['url'].removeprefix('/media/')).resolve()
         if not source.is_relative_to((self.root/'previews').resolve()) or not source.is_file():raise ValueError('总览图已过期，请重新生成')
@@ -716,6 +788,9 @@ class Service:
         return plan
 
     def run_prepared_batch(self, plan, resume=None):
+        if 'explicit' in plan:
+            from batch_contract import verify_inputs
+            verify_inputs(plan)
         if 'cloud' in plan:
             return self.cloud.run(plan)
         if 'nas' in plan:
@@ -730,6 +805,9 @@ class Service:
         scene_selection, scene_numbers = plan['scene_selection'], plan['scene_numbers']
         flat_plans = plan['flat_plans']
         flat = flat_plans is not None
+        explicit = plan.get('explicit')
+        if explicit:
+            from batch_contract import render_options, template_files
         queue_id = self.task.get('queue_id')
         cloud_id = plan.get('cloud', {}).get('exportId')
         previous = {tuple(entry['template_ids']): entry['path'] for entry in self.history
@@ -760,6 +838,8 @@ class Service:
             return self.run_flat_batch(templates, scene_selection, input_folder, output, settings,
                                        files, flat_plans, hashes, scene_numbers, saved, history_id, cloud_id, on_product)
         count = len(files)
+        render_total = sum(map(len, explicit['products'])) if explicit else len(templates) * count
+        finished = 0
         image_pattern = settings.get('naming', {}).get('image', '')
         uses_template_name = any(field == 'template' for _, field, _, _ in Formatter().parse(image_pattern))
         results = []
@@ -769,24 +849,27 @@ class Service:
             self._verified_source = None
             manifest = self.manifest(template)
             template_output = output / engine.safe_name(template['name'])
+            selected_files = template_files(plan, index) if explicit else files
             self.update(message='正在套图：' + template['name'])
             batch_folder = None
             def progress(n, total, name, status, dest):
                 nonlocal batch_folder
                 if n == 0 and not name:
                     batch_folder = Path(dest)
-                    entry = {'path': str(dest), 'name': template['name'], 'template_ids': [template['id']],
+                    entry = {'path': str(dest), 'task_id': self.task['task_id'], 'name': template['name'], 'template_ids': [template['id']],
                              'template_names': [template['name']], 'status': '运行中',
                              'created_at': time.strftime('%Y-%m-%d %H:%M:%S'), 'settings': settings,
                              'input': str(input_folder), 'output': str(output), 'queue_id': history_id,
                              'counts': {'success': 0, 'failed': 0}}
                     if cloud_id:
                         entry['cloudId'] = cloud_id
+                    if explicit:
+                        entry['contract_batch_id'] = explicit['batch_id']
                     with self.lock:
                         self.history = [entry] + [h for h in self.history if h['path'] != str(dest)]
                         self.save('history.json', self.history)
                     self.update(results=results + [str(dest)])
-                self.update(progress=index * count + n, total=len(templates) * count,
+                self.update(progress=finished + n, total=render_total,
                             message=f'{template["name"]} · {name} · {status}')
             with self.cache.use(manifest):
                 batch_settings = dict(settings)
@@ -794,10 +877,14 @@ class Service:
                     batch_settings['batch_scene_ids'] = scene_selection[template['id']]
                 if uses_template_name:
                     batch_settings['batch_template_name'] = template['name']
+                explicit_arguments = ({'explicit_output': render_options(self, plan, index, lambda: batch_folder)}
+                                      if explicit else {})
                 dest, state = engine.batch(manifest, input_folder, template_output, batch_settings,
                     limit=limit, resume=previous.get((template['id'],), resume), control=self.control,
-                    progress=progress, input_files=files, **({'on_product': lambda key, record, **flags:
+                    progress=progress, input_files=selected_files, **explicit_arguments,
+                    **({'on_product': lambda key, record, **flags:
                         on_product(index, batch_folder, key, record, **flags)} if on_product else {}))
+            finished += len(selected_files)
             records = state['records']
             entry = {'path': str(dest), 'name': template['name'], 'template_ids': [template['id']],
                      'template_names': [template['name']], 'status': state['status'],
@@ -805,8 +892,11 @@ class Service:
                      'input': str(input_folder), 'output': str(output), 'queue_id': history_id, 'counts': {
                          'success': sum(r['status'] == '成功' for r in records.values()),
                          'failed': sum(r['status'] == '失败' for r in records.values())}}
+            entry['task_id'] = self.task['task_id']
             if cloud_id:
                 entry['cloudId'] = cloud_id
+            if explicit:
+                entry['contract_batch_id'] = explicit['batch_id']
             with self.lock:
                 self.history = [entry] + [h for h in self.history if h['path'] != str(dest)]
                 self.save('history.json', self.history)
@@ -831,7 +921,7 @@ class Service:
                         templates=[[t['id'], t['name'], digest] for t, digest in zip(templates, hashes)],
                         scene_numbers=[numbers for _, numbers in scene_numbers],
                         files=[[source_key(path, source), size, stamp] for path, size, stamp in files])
-        entry = dict(path=str(batch), output=str(output), input=str(source), kind='flat_batch', queue_id=history_id,
+        entry = dict(path=str(batch), task_id=self.task['task_id'], output=str(output), input=str(source), kind='flat_batch', queue_id=history_id,
                      name='、'.join(t['name'] for t in templates), template_ids=[t['id'] for t in templates],
                      template_names=[t['name'] for t in templates], settings=settings,
                      created_at=time.strftime('%Y-%m-%d %H:%M:%S'), status='运行中', counts={'success': 0, 'failed': 0})
@@ -893,6 +983,9 @@ class Service:
         entry = next((h for h in self.history if h['path'] == path), None)
         if not entry:
             raise ValueError('这个批次不在本机记录中')
+        if entry.get('contract_batch_id'):
+            from batch_contract import control_batch
+            return control_batch(self, entry['contract_batch_id'], 'retry')
         if entry.get('cloudId'):
             return self.cloud.command(entry['cloudId'], 'retry')
         if entry.get('kind') == 'nas_batch':

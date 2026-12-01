@@ -6,8 +6,8 @@ const {test}=require('node:test');
 // browser facilities; the queue, identities and response ordering are production code.
 function boot(){
   const events=new Map(),windowEvents=new Map(),timers=new Map(),requests=[];let timerId=0;
-  const element={addEventListener(type,fn){if(!events.has(type))events.set(type,[]);events.get(type).push(fn);},querySelectorAll(){return [];},classList:{toggle(){},add(){},remove(){}},dataset:{},style:{},matches(){return false;},hasAttribute(){return false;},setAttribute(){}};
-  const sandbox={console,structuredClone,JSON,Map,Set,Promise,Date,Number,Math,Boolean,String,Array,Uint8ClampedArray,
+  const element={addEventListener(type,fn){if(!events.has(type))events.set(type,[]);events.get(type).push(fn);},querySelectorAll(){return [];},classList:{toggle(){},add(){},remove(){}},dataset:{},style:{},matches(){return false;},hasAttribute(){return false;},setAttribute(){},focus(){}};
+  const sandbox={console,structuredClone,JSON,Map,Set,Promise,Date,Number,Math,Boolean,String,Array,Uint8ClampedArray,AbortController,AbortSignal,
     window:{addEventListener(type,fn){windowEvents.set(type,fn);}},document:{addEventListener(){},querySelector(){return element;},querySelectorAll(){return [];},activeElement:null},
     setTimeout(fn,delay){const id=++timerId;timers.set(id,{fn,delay});return id;},clearTimeout(id){timers.delete(id);},
     Image:class{set src(value){this.url=value;this.complete=true;this.naturalWidth=16;this.naturalHeight=16;queueMicrotask(()=>this.onload?.());}},
@@ -15,7 +15,9 @@ function boot(){
   const ctx=vm.createContext(sandbox),run=code=>vm.runInContext(code,ctx);
   const file=path.join(__dirname,'../web/app.js');
   const appSource=fs.readFileSync(file,'utf8').replace(/^import \{([\w, ]+)\} from '(\.\/[\w-]+\.js)';\r?$/gm,(_line,names,module)=>{
-    const source=fs.readFileSync(path.resolve(path.dirname(file),module),'utf8').replace(/^export function /gm,'function ');
+    const source=fs.readFileSync(path.resolve(path.dirname(file),module),'utf8')
+      .replace(/^import \{splitNotice\} from '\.\/nas-export\.js';\r?$/m,'')
+      .replace(/^export (?=function |const )/gm,'');
     return 'const {'+names+'}=(()=>{'+source+';return {'+names+'};})();';
   });
   run(appSource.replace(/\npoll\(\);\r?\n/,'\n'));
@@ -27,10 +29,38 @@ function boot(){
     connected=true; initialized=true; editorEnabled=true; selectedId='template'; source='A.png'; input='artworks';
     state={templates:[{id:'template',digest:'v1',scenes:[{id:'one',name:'One',mode:'replace',targets:['print'],artwork_roles:{}},{id:'two',name:'Two',mode:'replace',targets:['print'],artwork_roles:{}}]}],task:{status:'idle'},history:[],cache:{}};
     editorImage={complete:true,naturalWidth:16}; editorBase={url:'base',stage_width:100,stage_height:100}; editorBaseKey=editorKey();`);
-  sandbox.send=(url,body)=>{let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});requests.push({url,body,resolve,reject});return promise;};
-  run(`request=(url,body)=>send(url,body);`);
+  sandbox.send=(url,body,signal)=>{let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});requests.push({url,body,signal,resolve,reject});return promise;};
+  run(`request=(url,body,signal)=>send(url,body,signal);`);
   return {run,requests,timers,events,windowEvents,ctx,async drain(){for(let i=0;i<8;i++)await Promise.resolve();}};
 }
+
+test('progress refresh continues while the catalog request is still waiting',async()=>{
+  const b=boot();
+  b.run(`refresh=realRefresh; renderShell=()=>{};
+    Object.assign(document.querySelector('#page-content'), {
+      contains:()=>false, querySelector:()=>null, replaceChildren:()=>{}
+    });
+    document.createElement=()=>({content:{querySelector:()=>null}});`);
+  const catalog=b.run('poll()');
+  assert.equal(b.requests[0].url,'/api/state');
+  b.run("showProgress('batch')");
+  assert.equal(b.requests.length,2,'entering progress must start a request while the catalog is waiting');
+  assert.equal(b.requests[0].signal.aborted,true);
+  assert.equal(b.requests[1].url,'/api/progress');
+  const snapshot=(confirmed,id)=>({cloudTransfers:true,cloudJobs:[{exportId:'batch',created:1,product:'QA',
+    render:'complete',upload:'running',generated:23534,imageCount:23534,confirmed}],
+    cloudUploadQueue:{activeId:'batch',waitingIds:[]},queue:{jobs:[]},task:{status:'idle'},snapshot_id:id});
+  b.requests[1].resolve(snapshot(1,2));
+  await b.drain();
+  const next=[...b.timers.values()].find(timer=>timer.delay===1000).fn();
+  assert.equal(b.requests[2].url,'/api/progress');
+  b.requests[2].resolve(snapshot(23534,3));
+  await next;
+  b.requests[0].resolve({templates:[],task:{status:'idle'},snapshot_id:1});
+  await catalog;
+  assert.equal(b.run('state.cloudJobs[0].confirmed'),23534);
+  assert.equal(b.run('state.templates[0].id'),'template');
+});
 
 test('remembering the output controls startup fill and preserves a hidden last path',async()=>{
   const previous='C:/exports/previous';
@@ -270,7 +300,7 @@ test('preview settings and sample controls remain editable while an automatic ta
 
 test('next and previous cross the 40-item page without resetting global parameters',async()=>{
   const b=boot();b.run(`paintSampleNavigator=()=>{};updateSampleSelection=()=>{};
-    artworkTotal=43;sampleIndex=39;sampleTargetIndex=39;source='art39';settings.scale=135;settings.brightness=12;editorSceneIndex=1;
+    artworkTotal=43;artworkMatched=43;sampleIndex=39;sampleTargetIndex=39;source='art39';settings.scale=135;settings.brightness=12;editorSceneIndex=1;
     artworkPages.set(0,Array.from({length:40},(_,i)=>({path:'art'+i,name:'Art'+i})));`);
   const next=b.run('stepSample(1)');await b.drain();assert.equal(b.requests[0].url,'/api/artworks');assert.equal(b.requests[0].body.offset,40);
   b.requests[0].resolve({total:43,offset:40,files:[40,41,42].map(i=>({path:'art'+i,name:'Art'+i}))});await next;

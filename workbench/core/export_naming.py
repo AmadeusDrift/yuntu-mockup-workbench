@@ -4,6 +4,47 @@ from pathlib import Path
 from string import Formatter
 
 
+def plan_explicit_outputs(templates, artworks, file_format, safe_name, *, delivery=False):
+    """Keep renderer order and platform positions independent of each other."""
+    products, rows, positions, files = [{} for _ in templates], [], set(), set()
+    sku_spelling, main = {}, set()
+    for index, template in enumerate(templates):
+        for artwork in artworks:
+            if artwork['template_id'] != template['id']:
+                continue
+            sku, source = artwork['sku'], artwork['path']
+            folded = sku.casefold()
+            if not sku or safe_name(sku) != sku or sku in ('.', '..'):
+                raise ValueError(f'SKU 不能用于成品文件名：{sku!r}')
+            if sku_spelling.setdefault(folded, sku) != sku:
+                raise ValueError(f'SKU 大小写不一致：{sku_spelling[folded]}、{sku}')
+            if source in products[index]:
+                raise ValueError(f'同一模板的印花路径重复：{source}')
+            product = products[index][source] = dict(folder=sku, files=[], number=len(rows) + 1)
+            for scene in template['scenes']:
+                if scene['mode'] == 'skip':
+                    continue
+                slot = scene['platform_slot']
+                if (folded, slot) in positions:
+                    raise ValueError(f'SKU {sku} 的图位 {slot} 重复：{source}')
+                positions.add((folded, slot))
+                if slot == 1:
+                    main.add(folded)
+                filename = f'{sku}_{slot:02d}.{file_format}'
+                relative = f'{sku}/{filename}'
+                if safe_name(filename) != filename or relative.casefold() in files:
+                    raise ValueError(f'成品路径过长或重名：{relative}')
+                files.add(relative.casefold())
+                product['files'].append(filename)
+                rows.append(dict(template=index, template_id=template['id'], source=source,
+                                 scene_id=scene['id'], sku=sku, slot=slot, file=relative))
+        if not products[index]:
+            raise ValueError(f'模板 {template["id"]} 没有指定印花')
+    if delivery and (missing := sku_spelling.keys() - main):
+        raise ValueError(f'SKU {sku_spelling[min(missing)]} 缺少图位 1 主图')
+    return products, rows
+
+
 def checked_flat_naming(pattern, safe_name):
     if not isinstance(pattern, str) or not pattern or len(pattern) > 150:
         raise ValueError('图片命名规则不能为空或过长')

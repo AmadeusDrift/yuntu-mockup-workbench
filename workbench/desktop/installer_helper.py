@@ -125,10 +125,19 @@ def running_processes(target,data_root):
             candidates.add(str(executable).casefold())
             candidates.add(str(executable.parent/'resources/app/python/runtime/python.exe').casefold())
     except (OSError,ValueError,KeyError,TypeError):pass
-    return {pid:path for pid,path in paths.items() if path.casefold() in candidates}
+    try:
+        state=read_json(data_root/'server.json')
+        executable=Path(paths[state['pid']])
+        product=read_json(executable.parents[2]/'package.json')
+        if (Path(state['dataRoot']).resolve()==data_root.resolve() and executable.name.casefold()=='python.exe'
+                and product.get('name')==PRODUCT):
+            candidates.add(str(executable).casefold())
+    except (OSError,ValueError,KeyError,TypeError,IndexError):pass
+    return {pid:path for pid,path in paths.items() if pid!=os.getpid() and path.casefold() in candidates}
 
 
 def close_applications(target,data_root,timeout=300):
+    from backend_process import discover, stop_backend
     from ctypes import wintypes
     user=ctypes.WinDLL('user32',use_last_error=True)
     callback_type=ctypes.WINFUNCTYPE(wintypes.BOOL,wintypes.HWND,wintypes.LPARAM)
@@ -149,6 +158,9 @@ def close_applications(target,data_root,timeout=300):
                 user.PostMessageW(hwnd,0x0010,0,0);sent.add(hwnd)
             return True
         user.EnumWindows(close_window,0)
+        backend=discover(data_root)
+        if backend and backend['pid'] in running:
+            stop_backend(data_root,timeout=max(1,deadline-time.monotonic()))
         if time.monotonic()>=deadline:raise UpdateError('旧版仍在运行，尚未覆盖任何文件。请等待进度保存并关闭软件后重试。',20)
         time.sleep(.2)
 
@@ -311,14 +323,25 @@ class Updater:
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--payload',type=Path,required=True);parser.add_argument('--target',type=Path,required=True)
     parser.add_argument('--data-root',type=Path,required=True);parser.add_argument('--result',type=Path,required=True)
-    parser.add_argument('--action',choices=('check','install','extract'),default='install');parser.add_argument('--close-running',action='store_true')
+    parser.add_argument('--action',choices=('check','install','extract','stop'),default='install');parser.add_argument('--close-running',action='store_true')
     args=parser.parse_args();result={};code=0
+    scripts=Path(__file__).resolve().parent/'workbench'
+    sys.path.insert(0,str(scripts if scripts.is_dir() else Path(__file__).resolve().parents[1]))
+    from backend_process import hold_update, release_update
     try:
-        updater=Updater(args.payload,args.target,args.data_root)
-        result=updater.check()[0] if args.action=='check' else updater.extract() if args.action=='extract' else updater.install(close_running=args.close_running)
-        message='安装完成，已有模板、设置和批次记录保留。'
+        if args.action in ('install','stop'):hold_update(args.data_root,install_root=args.target)
+        if args.action=='stop':
+            close_applications(args.target,args.data_root)
+            message='后台已停止，批次进度已保存。'
+        else:
+            updater=Updater(args.payload,args.target,args.data_root)
+            result=updater.check()[0] if args.action=='check' else updater.extract() if args.action=='extract' else updater.install(close_running=args.close_running)
+            message='安装完成，已有模板、设置和批次记录保留。'
     except Exception as error:
         code=getattr(error,'code',10);message=str(error)
+    finally:
+        if args.action=='install' or args.action=='stop' and code:
+            release_update(args.data_root,install_root=args.target)
     ini=configparser.ConfigParser(interpolation=None);ini['update']={**{key:str(value) for key,value in result.items()},'message':message,'code':str(code)}
     with args.result.open('w',encoding='utf-16') as stream:ini.write(stream)
     print(message.encode('ascii','backslashreplace').decode(),flush=True)

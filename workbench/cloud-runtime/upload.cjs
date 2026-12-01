@@ -2570,7 +2570,7 @@ var require_mockup_progress = __commonJS({
   }
 });
 
-// D:/云图工作台/electron/mockup-worker.cjs
+// D:/云图工作台/electron/workbench/desktop/mockup-worker.cjs
 var fs = require("node:fs");
 var path = require("node:path");
 var { DatabaseSync } = require("node:sqlite");
@@ -2612,7 +2612,7 @@ async function uploadBatch(root, auth) {
     if (saved) saved.expectedCount = saved.savedCount;
     return saved;
   };
-  let engine;
+  let engine, reporter;
   try {
     let read = function() {
       const items = [];
@@ -2673,36 +2673,55 @@ async function uploadBatch(root, auth) {
           headers: uploadHeaders(file, target, headers),
           deadlineAt,
           slot,
-          onProgress: (loaded, total) => progress?.({ fileId, loaded, total })
+          onProgress: (loaded, total2) => progress?.({ fileId, loaded, total: total2 })
         });
         if (file.temporaryPack) await spool.release(file.packKey, fileId);
       })
     } };
-    const counts = require_mockup_progress().createCounts(batch.slots, batch.artworks);
-    if (counts.total !== batch.imageCount) throw Error("\u672C\u6279\u5957\u56FE\u6570\u91CF\u4E0E\u56FE\u4F4D\u8BBE\u7F6E\u4E0D\u4E00\u81F4");
-    let lastReport = 0;
+    const { createCounts } = require_mockup_progress();
+    let total = 0;
+    const groups = batch.slots.map((width, index) => {
+      const start = total;
+      const counts = createCounts([width], batch.groupArtworks?.[index] ?? batch.artworks);
+      total += counts.total;
+      return { start, end: total, counts };
+    });
+    if (total !== batch.imageCount) throw Error("\u672C\u6279\u5957\u56FE\u6570\u91CF\u4E0E\u56FE\u4F4D\u8BBE\u7F6E\u4E0D\u4E00\u81F4");
+    const confirm = (id) => {
+      const number = Number(id);
+      const group = groups.find((group2) => number <= group2.end);
+      if (!group) throw Error("\u56FE\u7247\u7F16\u53F7\u8D85\u51FA\u672C\u6279\u8303\u56F4");
+      group.counts.confirm(number - group.start);
+    };
+    const report = () => {
+      const groupConfirmed = groups.map((g) => g.counts.snapshot());
+      const counts = groupConfirmed.reduce((sum, group) => {
+        for (const key of Object.keys(sum)) sum[key] += group[key];
+        return sum;
+      }, { confirmed: 0, completeSets: 0, partialSets: 0 });
+      console.log(JSON.stringify({ ...counts, groupConfirmed, telemetry: engine.state.telemetry || null }));
+    };
     engine = new UploadEngine2(() => {
     }, {
       getToken: () => auth.token,
-      onMockupConfirmed: (id) => {
-        if (counts.confirm(Number(id)) && Date.now() - lastReport >= 250) {
-          lastReport = Date.now();
-          console.log(JSON.stringify(counts.snapshot()));
-        }
-      }
+      onMockupConfirmed: confirm
     });
     activeEngine = engine;
     await engine.bindUser(auth.owner);
     if (pausing) throw Error("\u4E0A\u4F20\u5DF2\u6682\u505C");
     engine.setOptions({ batchUpload: true, packedUpload: true, notify: false });
     const known = new Map(engine.state.items.map((i) => [i.id, i]));
+    for (const item of known.values()) if (item.status === "success") confirm(item.id);
+    reporter = setInterval(report, 750);
     let cursor = 0;
     await engine.streamMockup(batch.groupId, batch.batchId, batch.product, batch.imageCount, read);
-    console.log(JSON.stringify(counts.snapshot()));
     const rows = engine.state.items.map((i) => ({ number: Number(i.id), file: i.relativePath, sha256: i.sha256, url: i.url, fileId: i.fileId }));
+    for (const row of rows) confirm(row.number);
+    report();
     fs.writeFileSync(path.join(root, "urls.tmp"), JSON.stringify({ exportId: batch.exportId, rows }));
     fs.renameSync(path.join(root, "urls.tmp"), path.join(root, "urls.json"));
   } finally {
+    clearInterval(reporter);
     await spool.clear();
     render.close();
     checkpoint.close();

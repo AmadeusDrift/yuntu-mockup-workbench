@@ -30,6 +30,56 @@ class SelectionTests(unittest.TestCase):
             self.assertEqual((results['total'], results['total_all'], results['skipped_count']), (2, 3, 1))
             self.assertEqual([row['name'] for row in results['files']], ['Snow/sku-10.png'])
 
+    def test_cached_thumbnail_keeps_original_metadata_without_decoding_source(self):
+        from PIL import Image
+        from service import Service
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / 'input'
+            source.mkdir()
+            image_path = source / '印花.png'
+            with Image.new('RGBA', (380, 250), (10, 40, 80, 128)) as image:
+                image.save(image_path)
+            app = Service(root / 'data')
+            first = app.artworks(source)['files'][0]
+            restored = Service(root / 'data')
+            with patch('artwork_sources.thumbnail', side_effect=AssertionError('缓存命中时不应解码原图')):
+                self.assertEqual(restored.artworks(source)['files'][0], first)
+            self.assertEqual((first['width'], first['height'], first['has_alpha']), (380, 250, True))
+
+            cached = app.root / 'artworks' / Path(first['url']).name
+            cached.write_bytes(b'corrupt thumbnail')
+            self.assertEqual(restored.artworks(source)['files'][0], first)
+            with Image.open(cached) as thumbnail:
+                thumbnail.verify()
+
+            with Image.new('RGB', (440, 260), 'blue') as image:
+                image.save(image_path)
+            updated = restored.artworks(source)['files'][0]
+            self.assertNotEqual(updated['url'], first['url'])
+            self.assertEqual((updated['width'], updated['height'], updated['has_alpha']), (440, 260, False))
+
+    def test_artwork_list_uses_one_discovery_for_paging_and_exclusions(self):
+        from PIL import Image
+        from artwork_sources import discover
+        from service import Service
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            sources = root / 'input'
+            sources.mkdir()
+            with Image.new('RGB', (10, 10), 'white') as image:
+                for name in ('sku-2.png', 'sku-10.png', 'sku-11-参考.png'):
+                    image.save(sources / name)
+            app = Service(root / 'data')
+            with patch('artwork_sources.discover', wraps=discover) as scan:
+                result = app.artworks(sources, offset=1, limit=1)
+            self.assertEqual([entry['name'] for entry in result['files']], ['sku-10.png'])
+            self.assertEqual(result['excluded'], ['sku-11-参考.png'])
+            self.assertEqual(result['total_all'], 2)
+            self.assertEqual(scan.call_count, 1)
+
     def test_paused_batch_can_import_a_new_template_and_open_its_output(self):
         import threading
         import time

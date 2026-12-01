@@ -67,6 +67,8 @@ def batch_info(identity):
 
 
 def product_rows(plan, files, *, cloud=False, local_layout=False):
+    if 'explicit' in plan:
+        return plan['explicit']['rows']
     settings, root = plan['settings'], Path(plan['input'])
     rows = []
     occupied, paths = {}, set()
@@ -122,7 +124,8 @@ def prepare(value, share, plan, files, archive_date=None):
     settings = plan['settings']
     root = Path(plan['input'])
     destination = share / 'incoming' / '成品' / options['parentDirectory']
-    if destination.is_relative_to(root):
+    if ('explicit' in plan and any(path.is_relative_to(destination) for path, _, _ in files)
+            or 'explicit' not in plan and destination.is_relative_to(root)):
         raise ValueError('NAS 保存目录必须与印花输入目录分开')
     rows = product_rows(plan, files)
     batch_id = uuid.uuid4().hex
@@ -464,6 +467,8 @@ class NasExports:
                          name=nas['product'], created_at=time.strftime('%Y-%m-%d %H:%M:%S'),
                          template_ids=[t['id'] for t in plan['templates']], status='待处理', nas=public,
                          counts={'success': 0, 'failed': 0})
+            if 'explicit' in plan:
+                entry['contract_batch_id'] = plan['explicit']['batch_id']
             history = [entry, *self.service.history]
             self.service.save('history.json', history)
             self.service.history = history
@@ -583,12 +588,17 @@ class NasExports:
         staged.mkdir(exist_ok=True)
         source = Path(plan['input'])
         files = [(source / name, size, stamp) for name, size, stamp in plan['files']]
+        explicit = plan.get('explicit')
+        if explicit:
+            from batch_contract import render_options, template_files
         # The private spool has stable short names. Only the public paths follow the selected naming rules.
         by_template = [{} for _ in plan['templates']]
         for number, row in enumerate(nas['rows'], 1):
             by_template[row['template']].setdefault(row['source'], {'files': []})['files'].append(f'{number}.jpg')
         hashes = {}
         counts = dict(success=0, failed=0)
+        done = 0
+        total_products = sum(map(len, explicit['products'])) if explicit else len(files) * len(plan['templates'])
         for index, template in enumerate(plan['templates']):
             self._checkpoint()
             service.close()
@@ -596,9 +606,10 @@ class NasExports:
             state_dir = folder / f'state-{index + 1}'
             state_dir.mkdir(exist_ok=True)
             names = by_template[index]
+            selected_files = template_files(plan, index) if explicit else files
 
             def progress(n, total, name, status, dest):
-                service.update(progress=index * total + n, total=len(plan['templates']) * total,
+                service.update(progress=done + n, total=total_products,
                                message=f'{template["name"]} · {name} · {status}')
 
             def complete_product(key, record, *, reused=False):
@@ -606,11 +617,14 @@ class NasExports:
                 stream.product(entries)
 
             with service.cache.use(manifest):
+                explicit_arguments = ({'explicit_output': render_options(service, plan, index, lambda: staged, staged=True)}
+                                      if explicit else {})
                 _, state = engine.batch(manifest, source, state_dir, plan['settings'],
                                         resume=state_dir if (state_dir / '运行状态.json').is_file() else None,
                                         control=service.control, progress=progress,
-                                        flat_output=dict(root=staged, files=files, plans=names),
+                                        flat_output=dict(root=staged, files=selected_files, plans=names), **explicit_arguments,
                                         **({'on_product': complete_product} if stream is not None else {}))
+            done += len(selected_files)
             records = state['records']
             counts['success'] += sum(record['status'] == '成功' for record in records.values())
             counts['failed'] += sum(record['status'] == '失败' for record in records.values())
@@ -747,8 +761,9 @@ class NasExports:
                 stream.finish(wait=False)
             with self.service.lock:
                 holding = self.render_holds.pop(ident, None)
+                products = sum(map(len, plan['explicit']['products'])) if 'explicit' in plan else len(plan['files']) * len(plan['templates'])
                 self._set(ident, 'staged', localImageCount=len(nas['rows']), backgroundUpload=bool(queue_id or holding),
-                          counts=dict(success=len(plan['files']) * len(plan['templates']), failed=0))
+                          counts=dict(success=products, failed=0))
                 if queue_id and holding is None:
                     self._schedule(ident)
                     return

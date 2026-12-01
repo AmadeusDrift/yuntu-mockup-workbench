@@ -1,4 +1,6 @@
 """Durable FIFO of independent mockup batches sharing the service's single worker."""
+import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -11,7 +13,9 @@ class TaskQueue:
     def __init__(self, service):
         self.service = service
         self.jobs = service._read(self.filename, [])
+        self.contract_lock = threading.Lock()
         self.running = False
+        self.held = False
         if any(job['status'] == 'running' for job in self.jobs):
             self._commit([dict(job, status='interrupted', message='软件已关闭，可继续本组。')
                           if job['status'] == 'running' else job for job in self.jobs])
@@ -25,7 +29,9 @@ class TaskQueue:
         deliveries = {entry['nas']['exportId']: entry['nas'] for entry in self.service.history if 'nas' in entry}
         jobs = []
         for job in self.jobs:
-            row = {key: value for key, value in job.items() if key != 'plan'}
+            if job['status'] == 'removed':
+                continue
+            row = {key: value for key, value in job.items() if key not in ('plan', 'contract')}
             if 'exportId' in row:
                 nas = deliveries.get(row['exportId'])
                 if nas is None:
@@ -45,7 +51,7 @@ class TaskQueue:
             if row.get('cloudId'):
                 cloud = self.service.cloud.jobs.get(row['cloudId'])
                 if cloud and row['status'] == 'done' and cloud['upload'] != 'ready':
-                    row['status'] = 'uploading' if cloud['upload'] in ('waiting','running') else 'delivery_stopped'
+                    row['status'] = 'uploading' if cloud['upload'] in ('waiting','running','retrying','assembling') else 'delivery_stopped'
             jobs.append(row)
         return dict(running=self.running, jobs=jobs)
 
@@ -58,16 +64,25 @@ class TaskQueue:
                 return {key: existing[key] for key in ('id', 'exportId', 'partCount', 'cloudId') if key in existing}
         plan = service.prepare_batch(data['ids'], data['input'], data.get('output', ''), data['settings'],
                                      data.get('limit', 0), data.get('scene_selection'), nas=data.get('nas'), cloud=data.get('cloud'))
+        return self.add_prepared(plan, ident, auto_start=data.get('auto_start') is True)
+
+    def add_prepared(self, plan, ident, *, auto_start=False, contract=None):
+        service = self.service
         files = plan['files']
-        job = dict(id=ident, status='pending', templates=[t['name'] for t in plan['templates']],
+        job = dict(id=ident, status='pending', created=time.time(), templates=[t['name'] for t in plan['templates']],
                    input=plan['input'], output=plan['output'], count=len(files),
                    samples=[row[0] for row in files[:3]], format=plan['settings']['format'],
                    images=len(files) * sum(len(scenes) for _, scenes in plan['scene_numbers']),
                    plan=plan, results=[], message='')
+        if contract:
+            job.update(contract=contract, count=sum(map(len, plan['explicit']['products'])),
+                       images=len(plan['explicit']['rows']))
         with service.nas.admission_lock:
             with service.lock:
                 existing = next((j for j in self.jobs if j['id'] == ident), None)
                 if existing:
+                    if contract and existing.get('contract') != contract:
+                        raise ValueError('request_id 与队列中的既有任务冲突')
                     return {key: existing[key] for key in ('id', 'exportId', 'partCount', 'cloudId') if key in existing}
                 if service.shutting_down:
                     raise ValueError('工作台正在关闭，请重新打开后添加配对')
@@ -80,9 +95,12 @@ class TaskQueue:
                     if nas.get('partCount'):
                         job['partCount'] = nas['partCount']
                 if 'cloud' in plan:
-                    job.update(cloudId=plan['cloud']['exportId'],
+                    job.update(cloudId=plan['cloud']['exportId'], product=plan['cloud']['product'],
                                output=plan['cloud'].get('localOutput', plan['cloud']['groupLabel']))
                 self._commit([*self.jobs, job])
+                if auto_start and not self.held:
+                    self.running = True
+                    self._dispatch()
                 return {key: job[key] for key in ('id', 'exportId', 'partCount', 'cloudId') if key in job}
 
     def command(self, action, ident=None):
@@ -93,9 +111,11 @@ class TaskQueue:
                 if not self.running and not any(j['status'] == 'pending' for j in self.jobs):
                     raise ValueError('请先添加待运行的配对')
                 self.running = True
+                self.held = False
                 self._dispatch()
             elif action == 'hold':
                 self.running = False
+                self.held = True
             else:
                 self._change_job(action, ident)
         return {'ok': True}
@@ -106,6 +126,8 @@ class TaskQueue:
         if index is None:
             raise ValueError('这组任务已移除，请查看最新队列')
         job = jobs[index]
+        if job['status'] == 'removed':
+            raise ValueError('这组任务已移除，请查看最新队列')
         if job['status'] == 'running':
             raise ValueError('这组任务已经开始运行')
         if action == 'remove':
@@ -114,10 +136,17 @@ class TaskQueue:
             if job.get('exportId') and (job['exportId'] in self.service.nas.pending_uploads
                                         or job['exportId'] == self.service.nas.active_upload):
                 raise ValueError('请先停止或完成本批上传，再移除记录')
-            jobs.pop(index)
+            if 'contract' in job:
+                jobs[index] = {k: v for k, v in job.items() if k != 'plan'} | {'status': 'removed'}
+            else:
+                jobs.pop(index)
+        elif action == 'pause_pending' and job['status'] == 'pending' and job.get('contract'):
+            jobs[index] = dict(job, status='stopped', paused_pending=True, message='已暂停本组。')
         elif action == 'retry' and job['status'] in ('failed', 'partial', 'stopped', 'interrupted'):
             jobs.pop(index)
-            jobs.append(dict(job, status='pending', message=''))
+            job = dict(job, status='pending', message='')
+            job.pop('paused_pending', None)
+            jobs.append(job)
         elif action in ('up', 'down') and job['status'] == 'pending':
             pending = [i for i, item in enumerate(jobs) if item['status'] == 'pending']
             target = pending.index(index) + (-1 if action == 'up' else 1)
@@ -154,6 +183,7 @@ class TaskQueue:
         # Called under the worker lock before another request can take the renderer.
         if stopped:
             self.running = False
+            self.held = True
         if ident:
             task = self.service.task
             entries = [entry for entry in self.service.history if entry.get('queue_id') == ident]
@@ -172,6 +202,9 @@ class TaskQueue:
             job = dict(jobs[index], status=status, message=message,
                        results=list(dict.fromkeys(entry['output'] if entry.get('kind') == 'nas_batch' else entry['path']
                                                   for entry in reversed(entries))))
+            progress = task.get('contract_progress', {})
+            if job.get('contract') and progress.get('task_id') == task['task_id']:
+                job['contract_progress'] = progress.copy()
             if job.get('exportId') and job['results']:
                 job['output'] = job['results'][-1]
             if status == 'done':

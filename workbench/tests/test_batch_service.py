@@ -47,6 +47,34 @@ class BatchTests(unittest.TestCase):
 
 
 class ServiceTests(unittest.TestCase):
+    def test_progress_snapshot_skips_template_file_checks(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            app = Service(root / 'data')
+            template = root / 'unavailable.psd'
+            app.templates = [dict(id='a', path=str(template), signature={'bytes': 0, 'mtime': 0})]
+            ident = 'a' * 32
+            app.cloud.jobs[ident] = dict(exportId=ident, upload='running', confirmed=1)
+            app.cloud.active = ident
+            original_stat = Path.stat
+
+            def check_path(path, *args, **kwargs):
+                if path == template:
+                    raise AssertionError('Progress must not query the PSD path')
+                return original_stat(path, *args, **kwargs)
+
+            with patch.object(Path, 'stat', check_path):
+                first = app.progress_state()
+                app.cloud.jobs[ident]['confirmed'] = 23534
+                second = app.progress_state()
+            self.assertEqual(first['cloudJobs'][0]['confirmed'], 1)
+            self.assertEqual(second['cloudJobs'][0]['confirmed'], 23534)
+            self.assertEqual(second['cloudUploadQueue']['activeId'], ident)
+            self.assertTrue(second['cloudTransfers'])
+            self.assertGreater(second['snapshot_id'], first['snapshot_id'])
+            self.assertNotIn('templates', second)
+            self.assertTrue(app.state()['templates'][0]['stale'])
+
     def test_batch_rejects_template_with_no_replacement_before_output(self):
         from service import DEFAULTS
         with tempfile.TemporaryDirectory() as td:

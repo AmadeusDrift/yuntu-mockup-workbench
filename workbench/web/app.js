@@ -1,4 +1,5 @@
-import {exportProgress} from './export-progress.js';
+import {updateExportProgress} from './export-progress.js';
+import {createNextBatch} from './next-batch.js';
 import {createArtworkAdjust} from './artwork-adjust.js';
 import {createTaskQueue, queueDisplayStatus} from './task-queue.js';
 import {createNasExport, splitNotice} from './nas-export.js';
@@ -68,8 +69,36 @@ let previewView='scenes';
 let sceneSettingsOpen = false, advancedOpen = false, preferenceTimer, preferenceRequest=Promise.resolve();
 let customFolderRule = false, customImageRule = false, draggedScene = null, imageItems = [], imageIndex = 0;
 let progressSelection = '';
-function showProgress(id=''){progressSelection=id;page='progress';renderShell();}
-const titles = {progress:'导出进度',workbench:'套图工作台', queue:'任务队列', adjust:'印花调整', templates:'模板管理', history:'批次记录', cache:'缓存管理'};
+const pendingTransferActions=new Set();
+let pollTimer, pollController, latestStateSnapshot=-1;
+function navigate(nextPage){
+  const changedPoll=(page==='progress')!==(nextPage==='progress');
+  page=nextPage;
+  renderShell();
+  if(nextPage==='progress'){
+    const selected=$('[data-transfer-select]')?.value;
+    (progressSelection&&selected===progressSelection?$('[data-transfer-heading]'):$('.transfer-title h1'))?.focus({preventScroll:true});
+  }
+  if(changedPoll){
+    clearTimeout(pollTimer);
+    pollController?.abort();
+    void poll();
+  }
+}
+function showProgress(id=''){progressSelection=id;navigate('progress');}
+const transferActionKey=button=>button.dataset.id+':'+button.dataset.transferAction;
+function paintProgress(){
+  const host=$('#page-content');
+  updateExportProgress(host,state,progressSelection,escapeHTML);
+  for(const button of host.querySelectorAll('[data-transfer-action]')){
+    const pending=pendingTransferActions.has(transferActionKey(button));
+    if(button.disabled!==pending)button.disabled=pending;
+  }
+}
+const titles = {draft:'配置下一批',progress:'导出进度',workbench:'套图工作台', queue:'任务队列', adjust:'印花调整', templates:'模板管理', history:'批次记录', cache:'缓存管理'};
+const nextBatch=createNextBatch({snapshot:batchBody,templates:()=>state.templates,choose,request,refresh,esc:escapeHTML,
+  render:()=>{if(page==='draft')renderPage();},
+  submitted:job=>{notify('已加入套图队列');showProgress(job.cloudId||job.id);}});
 const nasExport = createNasExport({state:()=>state, request, renderPage, refresh, notify, escapeHTML, icon,
   sync:()=>page==='queue'?taskQueue.sync():updateLocks()});
 const taskQueue = createTaskQueue({state:()=>state, current:()=>({id:selectedId,output,settings}), nasExport, renderPage,
@@ -111,8 +140,8 @@ function notify(message, error = false) {
   $('#toast').textContent = message;
   toastTimer = setTimeout(() => { $('#toast').className = ''; $('#toast').textContent = ''; }, error ? 7000 : 3500);
 }
-async function request(path, body) {
-  const response = await fetch(path, body === undefined ? {cache:'no-store'} : {method:'POST',headers:{'Content-Type':'application/json','X-Workbench':'1'},body:JSON.stringify(body)});
+async function request(path, body, signal) {
+  const response = await fetch(path, body === undefined ? {cache:'no-store',signal} : {method:'POST',headers:{'Content-Type':'application/json','X-Workbench':'1'},body:JSON.stringify(body)});
   let data;
   try { data = await response.json(); } catch { throw new Error(`读取数据失败（${response.status}）`); }
   if (!response.ok || data.error) throw new Error(data.error || `请求失败（${response.status}）`);
@@ -145,6 +174,7 @@ function renderShell() {
 }
 function renderPage() {
   if (!$('#page-content')) return;
+  if(page==='progress'){paintProgress();return;}
   const sameStep=$('.workbench-page')?.dataset.workflowStep===String(workflowStep);
   const scrollSelectors=['.preview-gallery',...(sameStep?['.editor-panel','.batch-scenes-list']:[])];
   const scrollPositions=scrollSelectors.map(selector=>[selector,$(selector)?.scrollTop||0]);
@@ -155,7 +185,7 @@ function renderPage() {
   const focusPanel=active?.closest?.('[data-step-panel]')?.dataset.stepPanel;
   const focusValue=focusAttribute?active.getAttribute(focusAttribute):null;
   let replacement;
-  $('#page-content').innerHTML = ({workbench:renderWorkbench,queue:taskQueue.render,progress:()=>exportProgress(state,progressSelection,escapeHTML),adjust:artworkAdjust.render,templates:renderTemplates,history:renderHistory,cache:renderCache}[page])();
+  $('#page-content').innerHTML = ({draft:nextBatch.markup,workbench:renderWorkbench,queue:taskQueue.render,adjust:artworkAdjust.render,templates:renderTemplates,history:renderHistory,cache:renderCache}[page])();
   if(page==='adjust')artworkAdjust.mount();
   updateLocks(); filterTemplates(); updateQueueCount();
   paintEditor(); observeEditor();paintPreviewStatus();
@@ -496,7 +526,7 @@ app.addEventListener('keydown',event=>{if(event.target.id!=='placement-stage'||e
 function renderWorkbench() {
   const template=currentTemplate();
   const nasPreview=workflowStep===4&&nasExport.enabled;
-  return `<div class="workbench-page" data-workflow-step="${workflowStep}">${heading('批量套图','选好素材，确认效果，一次完成整批导出。',`<button data-page="queue">${icon('queue')} 任务队列 <small data-queue-count hidden></small></button><button data-action="import" data-edit>${icon('plus')} 导入 PSD</button>`)}
+  return `<div class="workbench-page" data-workflow-step="${workflowStep}">${heading('批量套图','选好素材，确认效果，一次完成整批导出。',`<button data-page="draft">${icon('plus')} 配置下一批</button><button data-page="queue">${icon('queue')} 任务队列 <small data-queue-count hidden></small></button><button data-action="import" data-edit>${icon('plus')} 导入 PSD</button>`)}
   <nav class="workflow-steps" aria-label="套图步骤">${[['选择模板','确定商品与场景'],['选择印花','导入待处理的图片'],['确认效果','调整方向与适配'],['批量导出','设置保存与命名']].map(([title,detail],i)=>`<button data-step-target="${i+1}" class="workflow-step ${workflowStep===i+1?'current':''}" ${workflowStep===i+1?'aria-current="step"':''}><span class="step-number">${i+1}</span><span><b>${title}</b><small>${detail}</small></span>${i<3?icon('chevron'):''}</button>`).join('')}</nav>
   <div class="studio-grid"><section class="editor-panel ${workflowStep===1?'template-editor':''}" aria-label="套图设置">
     <div class="step-panel" data-step-panel="1" ${workflowStep!==1?'hidden':''}>
@@ -643,7 +673,7 @@ function updateQueueCount() {
 }
 function renderTask() {
   const container = $('#task-panel'); if (!container) return;
-  container.hidden=page==='progress';if(container.hidden)return;
+  container.hidden=page==='progress'||page==='draft';if(container.hidden)return;
   const task = state.task || {status:'idle'}, active = activeStatuses.includes(task.status);
   if(task.queue_id){
     const job=state.queue?.jobs.find(j=>j.id===task.queue_id);
@@ -803,7 +833,7 @@ async function handleAction(name) {
     }catch(error){notify(error.message,true);}
     return;
   }
-  if (name==='go-templates') { page='templates'; renderShell(); return; }
+  if (name==='go-templates') { navigate('templates'); return; }
   if (name==='open-output') {
     try {
       const target=activeOutput()||output.trim();
@@ -904,15 +934,36 @@ app.addEventListener('submit',event=>{
   if(event.target.id==='queue-form'){event.preventDefault();if(!event.target.querySelector('[type="submit"]').disabled)taskQueue.act('add');}
 });
 app.addEventListener('click', async (event)=> {
+  const draftAction=event.target.closest('[data-draft-action]');
+  if(draftAction){if(!draftAction.matches(':disabled'))await nextBatch.act(draftAction.dataset.draftAction);return;}
   const transfer=event.target.closest('[data-transfer-id],[data-transfer-action]');
   if(transfer){
-    if(transfer.dataset.transferId){progressSelection=transfer.dataset.transferId;page='progress';renderShell();return;}
+    if(transfer.dataset.transferId){
+      if(page!=='progress'){showProgress(transfer.dataset.transferId);return;}
+      progressSelection=transfer.dataset.transferId;
+      paintProgress();
+      document.querySelector('[data-transfer-heading]')?.focus({preventScroll:true});
+      $('main[data-surface=progress]').scrollTop=0;
+      if(window.scrollY)window.scrollTo(0,0);
+      return;
+    }
+    const actionKey=transferActionKey(transfer);
+    if(transfer.disabled||pendingTransferActions.has(actionKey))return;
+    pendingTransferActions.add(actionKey);
+    transfer.disabled=true;
     try{
       const act=transfer.dataset.transferAction;
-      if(act.endsWith('-render'))await request('/api/control',{action:act.split('-')[0],task_id:state.task.task_id});
+      if(act.endsWith('-render')){
+        if((state.task.cloudExportId||state.task.queue_id||state.task.task_id)!==transfer.dataset.id)throw Error('当前套图批次已切换，请刷新后重试');
+        await request('/api/control',{action:act.split('-')[0],task_id:state.task.task_id});
+      }
       else await request('/api/cloud/control',{action:act,exportId:transfer.dataset.id});
       await refresh();
     }catch(error){notify(error.message,true);}
+    finally{
+      pendingTransferActions.delete(actionKey);
+      if(page==='progress')paintProgress();
+    }
     return;
   }
   if(event.target.closest('[data-nas-mode],[data-nas-tab],[data-nas-action],[data-example-url],[data-nas-page]')){
@@ -936,7 +987,7 @@ app.addEventListener('click', async (event)=> {
     showPreviewView(view);
     $(`[data-preview-view="${view}"]`)?.focus({preventScroll:true});
   }
-  else if(button.dataset.page) { page=button.dataset.page; renderShell(); }
+  else if(button.dataset.page) { navigate(button.dataset.page); }
   else if(button.dataset.action) await handleAction(button.dataset.action);
   else if(button.dataset.control) await action('/api/control',{action:button.dataset.control});
   else if(button.dataset.configureTemplate) { selectedId=button.dataset.configureTemplate; renderPage(); }
@@ -948,7 +999,7 @@ app.addEventListener('click', async (event)=> {
   else if(button.dataset.artwork) selectSample(button.dataset.artwork);
   else if(button.dataset.sampleArtwork) selectSample(button.dataset.sampleArtwork,Number(button.dataset.sampleIndex));
   else if(button.dataset.sampleStep) await stepSample(Number(button.dataset.sampleStep));
-  else if(button.dataset.openTemplate) { selectedId=button.dataset.openTemplate; workflowStep=1; sceneSettingsOpen=true; page='workbench'; renderShell(); }
+  else if(button.dataset.openTemplate) { selectedId=button.dataset.openTemplate; workflowStep=1; sceneSettingsOpen=true; navigate('workbench'); }
   else if(button.dataset.removeTemplate) {
     const template=state.templates.find(t=>t.id===button.dataset.removeTemplate);
     if(confirm(`从模板库移除“${template?.name||'此模板'}”？PSD 原文件会保留。`)) await action('/api/remove-template',{id:button.dataset.removeTemplate},'已从模板库移除');
@@ -962,6 +1013,7 @@ app.addEventListener('click', async (event)=> {
 });
 app.addEventListener('input',(event)=> {
   const field=event.target;
+  if(page==='draft'){if(field.hasAttribute('data-draft-field')&&field.tagName==='INPUT')nextBatch.edit(field);return;}
   if(field.dataset.nasProduct){nasExport.setProduct(field.dataset.nasProduct,field.value);return;}
   if(field.dataset.queueField){taskQueue.field(field.dataset.queueField,field.value);return;}
   if(field.dataset.placement){const key=field.dataset.placement,number=Number(field.value);if(field.value===''||!Number.isFinite(number))return;placement[key]=clampPlacement(key,number);paintEditor(field);savePreferences();queueEditorPreview();return;}
@@ -982,6 +1034,13 @@ app.addEventListener('input',(event)=> {
 });
 app.addEventListener('change',async (event)=> {
   const field=event.target;
+  if(page==='draft'){
+    if(field.matches('select[data-draft-field],[data-draft-template],[data-draft-scene]'))nextBatch.edit(field);
+    return;
+  }
+  if(field.hasAttribute('data-transfer-select')){
+    progressSelection=field.value;paintProgress();return;
+  }
   if(field.dataset.nasProduct)return;
   if(field.dataset.queueField){taskQueue.field(field.dataset.queueField,field.value);return;}
   if(field.hasAttribute('data-remember-output')){rememberOutput=field.checked;savePreferences();return;}
@@ -1123,14 +1182,33 @@ function scheduleTaskPoll(delay=150){
     finally{taskPolling=false;if(editorFlight||editorRecovering||activeStatuses.includes(state.task?.status)&&['editor','preview'].includes(state.task?.kind))scheduleTaskPoll(failed?1000:150);}
   },delay);
 }
-async function refresh() {
+async function refresh(signal) {
+  const progressOnly=page==='progress';
   try {
-    const next=await request('/api/state');
+    const deadline=progressOnly?AbortSignal.timeout(5000):undefined;
+    const requestSignal=deadline&&signal?AbortSignal.any([deadline,signal]):deadline||signal;
+    const next=await request(progressOnly?'/api/progress':'/api/state', undefined, requestSignal);
+    if(signal?.aborted || progressOnly!==(page==='progress'))return;
+    const snapshot=next.snapshot_id;
+    if(Number.isFinite(snapshot)&&snapshot<latestStateSnapshot)return;
+    if(Number.isFinite(snapshot))latestStateSnapshot=snapshot;
     const oldStatus=state.task?.status, wasConnected=connected;
-    if(!acceptTaskSnapshot(next))return;
-    state={...next,templates:next.templates||[],task:state.task,cache:next.cache||{},history:next.history||[]};
+    acceptTaskSnapshot(next);
+    state=progressOnly?{...state,...next,task:state.task}
+      :{...next,templates:next.templates||[],task:state.task,cache:next.cache||{},history:next.history||[]};
     connected=true;
     artworkAdjust.sync(state);
+    if(progressOnly){
+      paintProgress();
+      receiveEditor();
+      updateQueueCount();
+      $('#connection').innerHTML='';
+      if(!wasConnected){
+        const service=$('.sidebar .service');
+        if(service)service.innerHTML='<i class="green"></i><span>桌面版 · 离线可用</span>';
+      }
+      return;
+    }
     const firstLoad=!initialized;
     if(firstLoad) {
       const pref=state.preferences||{};
@@ -1154,13 +1232,9 @@ async function refresh() {
     else {
       renderTask();
       const editing=editorDrag||editorRangePointer!==null||editorFlight||draggedScene||document.activeElement?.matches('input,select,summary');
-      if(overviewFinished||(signature!==catalogSignature&&!editing)) { renderPage(); catalogSignature=signature; }
+      if(page!=='draft'&&(overviewFinished||(signature!==catalogSignature&&!editing))) { renderPage(); catalogSignature=signature; }
       else if(previews!==previewSignature&&$('#preview-content')){updatePreviewContent();updateWorkflow();}
       if(oldStatus!==state.task.status||page==='queue')updateLocks();
-    }
-    if(page==='progress'){
-      const content=$('#page-content'), markup=exportProgress(state,progressSelection,escapeHTML);
-      if(content.dataset.progress!==markup){content.innerHTML=markup;content.dataset.progress=markup;}
     }
     if(page==='workbench'&&workflowStep===4&&nasExport.enabled)updateWorkflow();
     receiveEditor(); observeEditor();paintPreviewStatus();updateQueueCount();
@@ -1168,6 +1242,7 @@ async function refresh() {
     $('#connection').innerHTML='';
     if(firstLoad && input.trim())loadArtworks();
   } catch(error) {
+    if(signal?.aborted || progressOnly!==(page==='progress'))return;
     connected=false;
     if(!$('#page-content')) renderShell();
     $('#connection').innerHTML=`<div class="notice danger connection-error" role="alert">暂时无法读取工作台：${escapeHTML(error.message)}。页面会自动重试。</div>`;
@@ -1175,7 +1250,13 @@ async function refresh() {
     updateLocks();
   }
 }
-async function poll() { await refresh(); setTimeout(poll, state.cloudTransfers||state.nasTransfers||state.nasCleanups||activeStatuses.includes(state.task?.status)&&!['editor','preview'].includes(state.task?.kind)?1000:5000); }
+async function poll() {
+  if(!$('#page-content'))renderShell();
+  const controller=pollController=new AbortController();
+  await refresh(controller.signal);
+  if(controller.signal.aborted)return;
+  pollTimer=setTimeout(poll, state.cloudTransfers||state.nasTransfers||state.nasCleanups||activeStatuses.includes(state.task?.status)&&!['editor','preview'].includes(state.task?.kind)?1000:5000);
+}
 poll();
 
 window.addEventListener('workbench-update-lock',updateLocks);

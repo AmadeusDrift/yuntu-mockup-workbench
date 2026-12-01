@@ -1,6 +1,7 @@
 """Offline Windows desktop distribution using the already cached official binaries."""
 import argparse
 import hashlib
+import importlib.metadata
 import json
 import os
 import shutil
@@ -31,10 +32,36 @@ def icon(destination):
     image.save(destination, sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])
 
 
-def build_portable():
+def mcp_dependencies(vendor):
+    locked = dict(line.split('==',1) for line in (project/'requirements-mcp.txt').read_text(encoding='utf-8').splitlines()
+                  if line and not line.startswith('#'))
+    distributions = list(importlib.metadata.distributions(path=[str(vendor)]))
+    found = {d.metadata['Name'].lower().replace('_','-'): d.version for d in distributions}
+    if locked != found or len(locked) != len(distributions):
+        raise ValueError('MCP 运行依赖目录须与 requirements-mcp.txt 一致，请使用 --mcp-vendor 指定。')
+
+
+def copy_electron(source):
+    source = source.resolve()
+    previous = source / 'resources/app/package.json'
+    distribution = source.parent / 'desktop-build.json'
+    if (not previous.is_file() or not distribution.is_file()
+            or json.loads(previous.read_text(encoding='utf-8')).get('name') != 'yuntu-mockup-workbench'
+            or json.loads(distribution.read_text(encoding='utf-8')).get('electron') != '45.1.0'
+            or not (source / '套图工作台.exe').is_file()):
+        raise ValueError('必须提供使用 Electron 45.1.0 的套图工作台构建目录。')
+    def ignore(folder, names):
+        relative = Path(folder).resolve().relative_to(source)
+        return set(names).intersection({'app'}) if relative == Path('resources') else set()
+    shutil.copytree(source, stage, ignore=ignore)
+
+
+def build_portable(mcp_vendor=None, electron_from=None):
     release.mkdir(exist_ok=True)
     if stage.resolve().parent != release.resolve():
         raise ValueError('发行目录范围无效')
+    if not stage.exists() and electron_from:
+        copy_electron(electron_from)
     if not stage.exists():
         archive = next((Path.home()/'AppData/Local/electron/Cache').glob('*/electron-v45.1.0-win32-x64.zip'))
         print('Extracting cached Electron 45.1.0...', flush=True)
@@ -53,6 +80,16 @@ def build_portable():
         target=app_root/'python'/name
         if not target.exists():
             shutil.copytree(bootstrap.PORTABLE/name,target,ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
+    target = app_root / 'mcp-vendor'
+    mcp_dependencies(mcp_vendor or target)
+    if mcp_vendor:
+        if target.exists() and target.resolve() != mcp_vendor.resolve():
+            if target.resolve().parent != app_root.resolve() or stage.resolve() not in target.resolve().parents:
+                raise ValueError('MCP 依赖构建目录范围无效')
+            shutil.rmtree(target)
+        if target.resolve() != mcp_vendor.resolve():
+            shutil.copytree(mcp_vendor, target, ignore=shutil.ignore_patterns('__pycache__','*.pyc','bin','Scripts'))
+        mcp_dependencies(target)
     server=app_root/'workbench';server.mkdir(exist_ok=True)
     for source in bootstrap.ROOT.glob('*.py'):
         if source.name not in ('acceptance.py',):
@@ -101,7 +138,10 @@ def build_installer():
         '${GetOptions} $0 "/EXTRACTONLY" $1','IfErrors normal_install',
         'StrCpy $ExtractOnly "1"','normal_install:','ClearErrors',
         '${GetOptions} $0 "/NOREGISTER" $1','IfErrors options_done','StrCpy $NoRegister "1"','options_done:','ClearErrors',
-        '${GetOptions} $0 "/AUTORESTART" $1','IfErrors auto_done','StrCpy $AutoRestart "1"','SetSilent silent','auto_done:', 'StrCpy $DataProfile "$APPDATA\\套图工作台"', 'ClearErrors', '${GetOptions} $0 "/PROFILE=" $1', 'IfErrors profile_done', 'StrCpy $DataProfile $1', 'profile_done:', 'FunctionEnd',
+        '${GetOptions} $0 "/AUTORESTART" $1','IfErrors auto_done','StrCpy $AutoRestart "1"','SetSilent silent','auto_done:', 'StrCpy $DataProfile "$APPDATA\\套图工作台"',
+        'ReadRegStr $1 HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\YuntuMockupWorkbench" "DataLocation"',
+        'StrCmp $1 "" profile_default','StrCpy $DataProfile $1','profile_default:',
+        'ClearErrors', '${GetOptions} $0 "/PROFILE=" $1', 'IfErrors profile_done', 'StrCpy $DataProfile $1', 'profile_done:', 'FunctionEnd',
         f'!define MUI_ICON "{quote(app_root/"app.ico")}"',
         '!define MUI_WELCOMEPAGE_TEXT "安装或更新套图工作台。已有模板、设置和批次记录会保留；更新前会备份设置。请勿在更新过程中启动软件。"',
         '!insertmacro MUI_PAGE_WELCOME','!insertmacro MUI_PAGE_DIRECTORY','!insertmacro MUI_PAGE_INSTFILES',
@@ -137,10 +177,22 @@ def build_installer():
         'error_message_ready:','DetailPrint "$ResultMessage"','StrCmp $AutoRestart "1" show_update_error','IfSilent skip_update_error','show_update_error:','MessageBox MB_OK|MB_ICONSTOP "$ResultMessage"','skip_update_error:',
         'SetErrorLevel 10','Abort','install_done:','StrCmp $AutoRestart "1" 0 restart_done','StrCmp $ExtractOnly "1" restart_done',
         'Exec \'"$INSTDIR\\套图工作台.exe" --data-dir="$DataProfile"\'','restart_done:','SectionEnd','Section "Uninstall"','SetShellVarContext current']
+    lines.extend([
+        'InitPluginsDir','StrCpy $DataProfile "$APPDATA\\套图工作台"',
+        'ReadRegStr $1 HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\YuntuMockupWorkbench" "DataLocation"',
+        'StrCmp $1 "" un_profile_default','StrCpy $DataProfile $1','un_profile_default:',
+        'IfFileExists "$INSTDIR\\resources\\app\\python\\runtime\\python.exe" 0 un_remove_files',
+        'DetailPrint "正在保存进度并停止后台…"',
+        'nsExec::ExecToLog \'"$INSTDIR\\resources\\app\\python\\runtime\\python.exe" -I -B "$INSTDIR\\resources\\app\\installer_helper.py" --payload "$INSTDIR" --target "$INSTDIR" --data-root "$DataProfile" --result "$PLUGINSDIR\\uninstall-stop.ini" --action stop\'',
+        'Pop $0','StrCmp $0 "0" un_remove_files',
+        'IfSilent +2','MessageBox MB_OK|MB_ICONSTOP "套图后台仍在运行。批次和安装文件已保留。"',
+        'SetErrorLevel 20','Abort','un_remove_files:',
+    ])
     # Delete only installed files, never recursively remove a user-selected directory.
     for entry in stage.rglob('*'):
         if entry.is_file():lines.append('Delete "$INSTDIR\\'+quote(entry.relative_to(stage))+'"')
     lines.extend(['Delete "$INSTDIR\\卸载套图工作台.exe"',
+        'Delete "$INSTDIR\\.workbench-mcp-update.json"','Delete "$DataProfile\\backend-update.json"',
         'Delete "$DESKTOP\\套图工作台.lnk"','Delete "$SMPROGRAMS\\套图工作台\\套图工作台.lnk"',
         'RMDir "$SMPROGRAMS\\套图工作台"',
         'DeleteRegKey HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\YuntuMockupWorkbench"'])
@@ -157,12 +209,14 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser()
     parser.add_argument('--portable-only',action='store_true')
     parser.add_argument('--candidate',action='store_true',help='Build in a separate versioned candidate directory')
+    parser.add_argument('--electron-from',type=Path,help='Reuse the Electron runtime from an existing compatible distribution')
+    parser.add_argument('--mcp-vendor',type=Path,help='Offline target populated from requirements-mcp.txt')
     args=parser.parse_args()
     if args.candidate:
         release=release/'candidates'/VERSION
         release.mkdir(parents=True,exist_ok=True)
         stage=release/('套图工作台-v'+VERSION)
         app_root=stage/'resources'/'app'
-    build_portable()
+    build_portable(args.mcp_vendor, args.electron_from)
     if not args.portable_only:build_installer()
 

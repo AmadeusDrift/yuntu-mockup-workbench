@@ -36,7 +36,7 @@ def input_snapshot(folder,extensions,limit,exclude=None,legacy=False):
     rows=[(path,*signature(path)) for path in paths]
     return rows[:limit] if limit else rows
 
-def prepare_product(renderer,source,local_dir,settings,expected_signature):
+def prepare_product(renderer,source,local_dir,settings,expected_signature, *, expected_digest=None):
     """Workers only write their own local input/output cache, never the batch."""
     source=Path(source)
     from artwork_selection import for_source
@@ -50,6 +50,8 @@ def prepare_product(renderer,source,local_dir,settings,expected_signature):
             local_input=job/'input';local_input.mkdir()
             for role,path in members.items():shutil.copyfile(path,local_input/(role+path.suffix))
         else:shutil.copyfile(source,local_input)
+        if expected_digest is not None and sha256(local_input) != expected_digest:
+            raise ValueError(f'印花 SHA-256 已变化：{source}')
         files=[]
         for index,(_,image) in enumerate(renderer.render(local_input,settings),1):
             path=job/f'render_{index:02d}.{settings["format"]}'
@@ -247,13 +249,14 @@ def completed_record(dest,record,expected):
         except OSError: return False
     return True
 
-def write_csv(path,files,records,root):
+def write_csv(path,files,records,root, *, explicit=False):
     temp=path.with_name(path.name+'.part')
     with open(temp,'w',encoding='utf-8-sig',newline='') as stream:
         writer=csv.writer(stream);writer.writerow(['输入文件','结果','输出张数','说明'])
         for source,_,_ in files:
-            row=records.get(source_key(source,root))
-            if row: writer.writerow([source_key(source,root),row['status'],row.get('count',0),row.get('error','')])
+            key = source.as_posix() if explicit else source_key(source,root)
+            row=records.get(key)
+            if row: writer.writerow([key,row['status'],row.get('count',0),row.get('error','')])
         stream.flush();os.fsync(stream.fileno())
     os.replace(temp,path)
 
@@ -262,7 +265,9 @@ def checkpoint(api,dest,state,files,journal=None):
     with open(temporary,'w',encoding='utf-8') as stream:
         json.dump(state,stream,ensure_ascii=False,indent=2);stream.flush();os.fsync(stream.fileno())
     os.replace(temporary,path)
-    write_csv(dest/'处理记录.csv',files,state['records'],state['identity']['input'])
+    identity = state['identity']
+    write_csv(dest/'处理记录.csv',files,state['records'],identity['input'],
+              explicit=identity.get('naming_schema') == 'explicit_sku_v1')
     if journal is not None:
         journal.seek(0);journal.truncate();journal.flush();os.fsync(journal.fileno())
 
@@ -282,7 +287,7 @@ def batch_inputs(api, source, settings, limit):
     return [(path, *signature(path)) for path in paths]
 
 
-def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=None,control=None,progress=lambda *args:None,workers=WORKERS,flat_output=None,input_files=None,on_product=None):
+def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=None,control=None,progress=lambda *args:None,workers=WORKERS,flat_output=None,input_files=None,on_product=None,explicit_output=None):
     start=time.perf_counter()
     if isinstance(workers,bool) or not isinstance(workers,int) or workers not in (1,2): raise ValueError('并行套数只能为1或2。')
     settings=api.settings_checked(settings);control=control or api.Control()
@@ -296,20 +301,28 @@ def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=No
         schema = 'flat_v1'
     else:
         files = input_files if input_files is not None else batch_inputs(api, source, settings, limit)
-        plans = plan_outputs(files, len(template_data['scenes']), settings, api.safe_name, source_root=source,
-                             template_name=settings.get('batch_template_name', Path(manifest).stem))
+        plans = (explicit_output['plans'] if explicit_output else
+                 plan_outputs(files, len(template_data['scenes']), settings, api.safe_name, source_root=source,
+                              template_name=settings.get('batch_template_name', Path(manifest).stem)))
         output = None
         schema = 'custom_patterns_v2' if 'naming' in settings else 'source_sequence_v1'
+    def input_key(path):
+        return path.as_posix() if explicit_output else source_key(path, source)
+
+    if explicit_output:
+        schema = 'explicit_sku_v1'
     identity={'template_hash':hashlib.sha256(Path(manifest).read_bytes()).hexdigest(),'input':str(source),
               'settings':settings,'naming_schema':schema,
-              'files':[[source_key(path,source),size,mtime] for path,size,mtime in files]}
+              'files':[[input_key(path),size,mtime] for path,size,mtime in files]}
+    if explicit_output:
+        identity.update(digests=explicit_output['digests'], output_names=plans)
     if any(path.is_dir() for path,_,_ in files):validate_roles(template_data)
     if flat_output is None:
         dest = Path(resume) if resume else api.unique_dir(output_folder,'高速套图')
     with batch_lock(dest):
         if resume:
             state=json.loads((dest/'运行状态.json').read_text(encoding='utf-8'))
-            if state['identity'].get('naming_schema') not in ('source_sequence_v1','custom_patterns_v2','flat_v1'): raise ValueError('这个旧批次的命名规则不同，请新建批次。')
+            if state['identity'].get('naming_schema') not in ('source_sequence_v1','custom_patterns_v2','flat_v1','explicit_sku_v1'): raise ValueError('这个旧批次的命名规则不同，请新建批次。')
             if state['identity']!=identity: raise ValueError('输入文件、模板或输出设置与原批次不同，不能继续该批次')
             replay_journal(dest,state)
         else: state={'identity':identity,'records':{},'template_path':str(Path(manifest).resolve())}
@@ -335,12 +348,16 @@ def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=No
                     while next_index<len(files) or pending:
                         while next_index<len(files) and len(pending)<workers and not control.stop.is_set() and not control.paused.is_set():
                             path,size,mtime=files[next_index];next_index+=1
-                            old=state['records'].get(source_key(path,source),{})
+                            key = input_key(path)
+                            old=state['records'].get(key,{})
                             if completed_record(output if output is not None else dest,old,expected):
+                                if explicit_output:
+                                    explicit_output['on_result'](key, old)
                                 if on_product:
-                                    on_product(source_key(path,source), old, reused=True)
-                                completed+=1;progress(completed,len(files),source_key(path,source),'已完成，跳过',str(dest));continue
-                            job=pool.submit(prepare_product,renderer,path,local_root,settings,(size,mtime))
+                                    on_product(key, old, reused=True)
+                                completed+=1;progress(completed,len(files),key,'已完成，跳过',str(dest));continue
+                            digest = {'expected_digest': explicit_output['digests'][key]} if explicit_output else {}
+                            job=pool.submit(prepare_product,renderer,path,local_root,settings,(size,mtime),**digest)
                             pending[job]=(path,old)
                         if not pending:
                             if control.stop.is_set(): break
@@ -350,9 +367,9 @@ def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=No
                         # local product can render while this coordinator uploads.
                         for job in list(ready)[:1]:
                             path,old=pending.pop(job);prepared=None
+                            key = input_key(path)
                             try:
                                 prepared=job.result()
-                                key = source_key(path, source)
                                 if output is not None:
                                     record = publish_flat_product(prepared, dest, output, key, old, journal, state, plans[key]['files'])
                                 else:
@@ -364,13 +381,15 @@ def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=No
                                     record = dict(old, status='失败', count=0, error=str(error))
                                     if old['status'] == '成功':
                                         record['owned'] = old['outputs']
-                                append_record(journal,source_key(path,source),record);state['records'][source_key(path,source)]=record
+                                append_record(journal,key,record);state['records'][key]=record
                             finally:
                                 if prepared is not None: remove_local_job(prepared['dir'],local_root)
+                            if explicit_output:
+                                explicit_output['on_result'](key, record)
                             if on_product and record['status'] == '成功':
-                                on_product(source_key(path,source), record)
-                            writer.writerow([source_key(path,source),record['status'],record.get('count',0),record.get('error','')]);csv_stream.flush()
-                            completed+=1;progress(completed,len(files),source_key(path,source),record['status'],str(dest))
+                                on_product(key, record)
+                            writer.writerow([key,record['status'],record.get('count',0),record.get('error','')]);csv_stream.flush()
+                            completed+=1;progress(completed,len(files),key,record['status'],str(dest))
             except BaseException:
                 failed=True;raise
             finally:

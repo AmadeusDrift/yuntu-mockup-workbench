@@ -72,6 +72,18 @@ class QueueTests(unittest.TestCase):
         self.assertEqual({p.name for p in self.output.rglob('*.png')},
                          {'Alpha_flower_1.png','Alpha_leaf_1.png','Beta_flower_2.png','Beta_leaf_2.png'})
 
+    def test_draft_submission_respects_hold_and_dispatches_in_fifo_order(self):
+        gate = threading.Event()
+        self.app.start('batch', lambda: gate.wait(6))
+        first = self.add(['a'], auto_start=True)
+        self.app.queue.command('hold')
+        second = self.add(['b'], auto_start=True)
+        gate.set()
+        self.assertEqual(self.wait(), ['pending', 'pending'])
+        self.app.queue.command('start')
+        self.assertEqual(self.wait(), ['done', 'done'])
+        self.assertEqual([j['id'] for j in self.app.queue.jobs], [first, second])
+
     def test_bad_input_is_reported_and_next_pair_still_exports(self):
         self.add(['a'], ['flower.png'])
         self.add(['b'], ['leaf.png'])
