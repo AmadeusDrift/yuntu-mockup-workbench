@@ -2,11 +2,12 @@
 import hashlib
 import json
 
-VERSION = 3
+VERSION = 4
 
 
 def key(template):
-    value = {'version': VERSION, 'digest': template['digest'], 'scenes': [
+    # This key also pins the scene revision in existing queue and MCP plans.
+    value = {'version': 3, 'digest': template['digest'], 'scenes': [
         {name: scene.get(name) for name in ('id','mode','targets','artwork_roles')}
         for scene in template['scenes']]}
     return hashlib.sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()
@@ -20,7 +21,7 @@ def report(template, issues, warnings=(), features=None):
 
 def current(template):
     value = template.get('compatibility')
-    return value if value and value.get('key') == key(template) else None
+    return value if value and value.get('version') == VERSION and value.get('key') == key(template) else None
 
 
 def require(template):

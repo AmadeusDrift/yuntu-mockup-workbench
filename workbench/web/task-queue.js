@@ -12,9 +12,22 @@ export function queueDisplayStatus(job) {
 }
 const filename = path => String(path).split(/[\\/]/).filter(Boolean).pop() || path;
 
-export function createTaskQueue({state, current, locked, request, choose, refresh, notify, escapeHTML:esc, icon, nasExport, renderPage, showProgress}) {
+export function preflightMarkup(report, esc) {
+  if (!report) return '';
+  const {counts, issues, errorCount, warningCount} = report;
+  const heading = errorCount ? `预检发现 ${errorCount} 个问题` : warningCount ? '预检完成，有待核对项' : '预检通过';
+  const line = (item) => `<li><b>${item.severity === 'error' ? '需修复' : '需核对'} · ${esc(item.subject)}</b>　${esc(item.message)} ${esc(item.action)}</li>`;
+  return `<div class="notice batch-preflight-report ${errorCount || warningCount ? 'warning' : ''}"><strong>${heading}</strong>
+    <p>${counts.templates} 个模板 · ${counts.artworks} 张印花 · 预计导出 ${counts.images} 张图片</p>
+    ${issues.length ? `<ul class="warning-list">${issues.slice(0,4).map(line).join('')}</ul>` : ''}
+    ${issues.length>4 ? `<details><summary>查看其余 ${issues.length-4} 条</summary><ul class="warning-list">${issues.slice(4).map(line).join('')}</ul></details>` : ''}
+    ${errorCount + warningCount > issues.length ? `<small>已列出前 ${issues.length} 条。</small>` : ''}</div>`;
+}
+
+export function createTaskQueue({state, current, locked, request, choose, refresh, notify, escapeHTML:esc, icon, nasExport, renderPage, showProgress, batchDeletion}) {
   const draft = {template:null, input:'', files:[], output:null};
   let busy = false, error = '', signature = '', lastRequest = null;
+  let checked = null;
   const queue = () => state().queue || {running:false, jobs:[]};
   const el = id => document.getElementById(id);
   const waiting = () => queue().jobs.filter(job => job.status === 'pending');
@@ -28,7 +41,7 @@ export function createTaskQueue({state, current, locked, request, choose, refres
     settings.export_scope=draft.files.length?'selected':'all';
     if(draft.files.length)settings.input_exclude=[];
     const destination=nasExport.selection('queue',templatesForDraft());
-    return {ids:[templateId()],input:draft.input.trim(),settings,limit:0,output:chosenOutput().trim(),...destination};
+    return {ids:templateId()?[templateId()]:[],input:draft.input.trim(),settings,limit:0,output:chosenOutput().trim(),...destination};
   }
 
   async function enqueue(body) {
@@ -62,12 +75,14 @@ export function createTaskQueue({state, current, locked, request, choose, refres
           <div class="queue-prefs"><span>${nasExport.enabled?'JPG':esc(settings.format.toUpperCase())} · ${esc(size)} · 全部可导出场景</span>
           <button type="button" data-page="workbench" class="text">在工作台调整参数</button></div>
           <p id="queue-error" role="alert" hidden></p>
+          <div id="queue-preflight" aria-live="polite"></div>
+          <button type="button" data-queue="preflight">导出预检</button>
           <button type="submit" class="queue-add" data-queue="add">${icon('plus')} 加入队列</button>
         </form>
       </section><section class="queue-board" aria-label="运行顺序"><div id="queue-list"></div></section></div></div>`;
   }
 
-  function row(job, rank, pending, task) {
+  function row(job, rank, pending, task, entry) {
     const active = job.status === 'running';
     const ordered = job.status === 'pending';
     const live = active && task.queue_id === job.id;
@@ -76,15 +91,19 @@ export function createTaskQueue({state, current, locked, request, choose, refres
     const names = job.templates.join('、');
     const samples = job.samples.join('、') + (job.count > job.samples.length ? ' 等' : '');
     const title = esc(names);
+    const cleanup = !active && !job.nas && !job.exportId ? batchDeletion.button(entry||{path:'queue:'+job.id}) : '';
     const button = (action, label, text, disabled=false) => `<button type="button" data-queue="${action}" data-job="${esc(job.id)}" title="${esc(label)}" aria-label="${esc(label+' · '+names)}" ${disabled?'data-unavailable disabled':''}>${text}</button>`;
     let actions = '';
     if (ordered) actions = button('up','上移','↑',job.id===pending[0]?.id) + button('down','下移','↓',job.id===pending.at(-1)?.id) + button('remove','移除配对','移除');
     else if (live) {
       if (task.status !== 'stopping') actions = button(task.status==='paused'?'resume-job':'pause-job',task.status==='paused'?'继续本组':'暂停本组',task.status==='paused'?'继续':'暂停') + button('stop-job','停止本组并保存进度','停止');
     } else {
-      if (!['done','uploading','delivery_stopped'].includes(job.status)) actions += button('retry','重新排队并继续本组','重新排队');
+      if (job.retryFailedCount) actions += button('retry_failed',`仅重跑 ${job.retryFailedCount} 个失败项`,'仅重跑失败项',
+        ['running','paused','stopping'].includes(task.status));
+      if (!['done','uploading','delivery_stopped'].includes(job.status) && (!job.retryFailedCount || ['stopped','interrupted'].includes(job.status)))
+        actions += button('retry','重新排队并继续本组','重新排队');
       if (!job.nas && job.results.length) actions += button('open','打开输出文件夹','打开结果');
-      if(job.status!=='uploading')actions += button('remove','移除队列记录','移除');
+      if(job.status!=='uploading')actions += button('remove','移除队列记录','移除记录');
     }
     if(job.cloudId)actions+='<button data-transfer-id="'+esc(job.cloudId)+'">查看进度</button>';
     if(job.nas)actions += nasExport.actions(job.nas);
@@ -94,9 +113,10 @@ export function createTaskQueue({state, current, locked, request, choose, refres
         <span title="${esc(samples)}">${icon('image')} ${esc(samples)}</span>
         <small title="${esc(job.input)}">${esc(filename(job.input))} · ${job.count} 张印花 · 导出 ${job.images} 张</small>
         ${job.nas?`<p class="queue-nas-path"><b>${job.nas.directoryReserved?'本批目录':'预计目录'}</b> ${esc(job.nas.sourceDirectory)}</p>`:''}
-        <details class="queue-details"><summary>文件位置</summary><p>印花　${esc(job.input)}</p><p>输出　${esc(job.output)}</p></details>
+        <details class="queue-details"><summary>${cleanup?'批次详情':'文件位置'}</summary><p>印花　${esc(job.input)}</p><p>输出　${esc(job.output)}</p>${cleanup}</details>
         ${live?`<div class="queue-progress"><progress max="${task.total||1}" ${task.total?`value="${task.progress}"`:''} aria-label="本组进度"></progress><small>${esc(task.message)}</small></div>`:''}
-        ${job.message?`<p class="queue-message">${esc(job.message)}</p>`:''}</div>
+        ${job.message?`<p class="queue-message">${esc(job.message)}</p>`:''}
+        ${job.failureSamples?.length?`<details class="queue-failures"><summary>失败原因 · ${job.retryFailedCount} 项</summary><ul>${job.failureSamples.map(f=>`<li>${esc([f.template,f.source].filter(Boolean).join(' / '))}　${esc(f.error)}</li>`).join('')}</ul>${job.retryFailedCount>job.failureSamples.length?'<small>完整清单见处理记录.csv。</small>':''}</details>`:''}</div>
       <div class="queue-row-tools"><span class="queue-status">${esc(status)}</span>${job.nas?`<small>${esc(nasExport.label(job.nas))}</small>`:''}<div>${actions}</div></div></article>`;
   }
 
@@ -108,20 +128,24 @@ export function createTaskQueue({state, current, locked, request, choose, refres
     if (key === signature) return;
     signature = key;
     const open = [...host.querySelectorAll('.queue-details[open]')].map(d=>d.closest('[data-job-row]').dataset.jobRow);
+    const shownFailures = [...host.querySelectorAll('.queue-failures[open]')].map(d=>d.closest('[data-job-row]').dataset.jobRow);
     const focus = host.contains(document.activeElement) ? document.activeElement : null;
     const focusedJob = focus?.closest('[data-job-row]')?.dataset.jobRow;
     const pending = waiting(), active = q.jobs.find(j=>j.status==='running');
+    const historyByJob = new Map((state().history||[]).filter(entry=>entry.queue_id).map(entry=>[entry.queue_id,entry]));
+    const drawRow = (job,rank=0)=>row(job,rank,pending,task,historyByJob.get(job.id));
     const delivering = q.jobs.filter(j=>['uploading','waiting_excel'].includes(queueDisplayStatus(j)));
     const finished = q.jobs.filter(j=>!['pending','running','uploading','waiting_excel'].includes(queueDisplayStatus(j))).reverse();
     const waitingOnOther = q.running && !active && pending.length;
     host.innerHTML = `<header class="queue-head"><div><h2>运行顺序</h2>
       <p aria-live="polite">${waitingOnOther?'当前任务结束后启动 · ':active&&!q.running?'本组结束后暂停 · ':active?'运行中 1 组 · ':''}待运行 ${pending.length} 组</p></div>
       ${q.running?`<button data-queue="hold">${active?'本组后暂停':'暂停队列'}</button>`:`<button class="primary" data-queue="start" ${pending.length?'':'data-unavailable disabled'}>${active?'继续队列':'开始队列'}</button>`}</header>
-      ${active?row(active,0,pending,task):''}${pending.map((j,i)=>row(j,i+1,pending,task)).join('')}
-      ${delivering.length?`<div class="queue-finished-title">待交付 · ${delivering.length} 组</div>${delivering.map(j=>row(j,0,pending,task)).join('')}`:''}
+      ${active?drawRow(active):''}${pending.map((j,i)=>drawRow(j,i+1)).join('')}
+      ${delivering.length?`<div class="queue-finished-title">待交付 · ${delivering.length} 组</div>${delivering.map(j=>drawRow(j)).join('')}`:''}
       ${!active&&!pending.length&&!delivering.length?`<div class="queue-empty">${icon('queue')}<strong>${finished.length?'待运行队列已空':'还没有待运行的配对'}</strong><p>${finished.length?'可以继续添加下一组配对。':'选好第一组模板和印花，点击「加入队列」。'}</p></div>`:''}
-      ${finished.length?`<div class="queue-finished-title">已结束 · ${finished.length} 组</div>${finished.map(j=>row(j,0,pending,task)).join('')}`:''}`;
+      ${finished.length?`<div class="queue-finished-title">已结束 · ${finished.length} 组</div>${finished.map(j=>drawRow(j)).join('')}`:''}`;
     for (const details of host.querySelectorAll('.queue-details')) details.open = open.includes(details.closest('[data-job-row]').dataset.jobRow);
+    for (const details of host.querySelectorAll('.queue-failures')) details.open = shownFailures.includes(details.closest('[data-job-row]').dataset.jobRow);
     if (focus) {
       const owner = [...host.querySelectorAll('[data-job-row]')].find(r=>r.dataset.jobRow===focusedJob) || host;
       const target = focus.tagName==='SUMMARY' ? owner.querySelector('summary') : [...owner.querySelectorAll('[data-queue]')].find(b=>b.dataset.queue===focus.dataset.queue && !b.disabled);
@@ -146,6 +170,12 @@ export function createTaskQueue({state, current, locked, request, choose, refres
     const add = document.querySelector('[data-queue="add"]');
     const sourceReady=el('queue-template').value && draft.input.trim();
     if (!sourceReady || !chosenOutput().trim()) add.disabled = true;
+    const region = el('queue-preflight');
+    if (checked && checked.key !== JSON.stringify(batchBody())) checked = null;
+    if (region.shownReport !== checked) {
+      region.innerHTML = checked ? preflightMarkup(checked.report, esc) : '';
+      region.shownReport = checked;
+    }
     if(nasExport.enabled)nasExport.preview(sourceReady&&chosenOutput().trim()?batchBody():null);
   }
 
@@ -174,6 +204,9 @@ export function createTaskQueue({state, current, locked, request, choose, refres
           draft.files = action==='images' ? paths : [];
           draft.input = action==='images' ? paths[0].slice(0, Math.max(paths[0].lastIndexOf('/'),paths[0].lastIndexOf('\\'))+1) : paths[0];
         }
+      } else if (action === 'preflight') {
+        const body = batchBody();
+        checked = {key:JSON.stringify(body), report:await request('/api/batch/preflight', body)};
       } else if (action === 'add') {
         const job=await enqueue(batchBody());
         draft.input = ''; draft.files = [];
@@ -191,6 +224,7 @@ export function createTaskQueue({state, current, locked, request, choose, refres
         await request('/api/queue/control',{action,id});
         await refresh();
         if(action==='start')showProgress(state().task.cloudExportId||state().task.queue_id);
+        if(action==='retry_failed')notify('正在原批次重跑失败项');
       }
     } catch (err) {
       error = err.message;

@@ -105,6 +105,27 @@ test('selected placement keeps other prints unchanged and follows preview source
   assert.equal(b.run('placement.scale'),80);
 });
 
+test('a single-scene edit follows its artwork and PSD scene and can inherit again',()=>{
+  const b=boot();
+  b.run(`source='A.png';placementScope='scene';editorSceneIndex=0;placement.scale=68;`);
+  assert.equal(b.run('placement.scale'),68);
+  b.run(`editorSceneIndex=1;`);assert.equal(b.run('placement.scale'),100);
+  b.run(`source='B.png';editorSceneIndex=0;`);assert.equal(b.run('placement.scale'),100);
+  b.run(`source='A.png';sceneEditing.clear(sceneEditing.positionKeys);`);assert.equal(b.run('placement.scale'),100);
+});
+
+test('broader controls show the editable value while preview keeps the current scene exception',()=>{
+  const b=boot();
+  b.run(`source='A.png';editorSceneIndex=0;placementScope='scene';placement.scale=68;sceneEditing.write('acrylic',true);`);
+  b.run(`placementScope='all';placement.scale=85;sceneEditing.write('acrylic',false);`);
+  assert.equal(b.run('placement.scale'),85);
+  assert.equal(b.run("sceneEditing.editingValue('acrylic')"),false);
+  assert.equal(b.run("sceneEditing.effective('scale')"),68);
+  b.run("placementScope='scene'");
+  assert.equal(b.run('placement.scale'),68);
+  assert.equal(b.run("sceneEditing.editingValue('acrylic')"),true);
+});
+
 test('export selection does not invalidate rendered pixels and current override does',()=>{
   const b=boot(),key=b.run('currentPreviewKey()');
   b.run(`settings.export_scope='selected';settings.selected_artworks=['B.png']`);

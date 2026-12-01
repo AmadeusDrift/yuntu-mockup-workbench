@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).parent / 'vendor'))
 import numpy as np
 from PIL import Image, ImageChops, ImageCms, ImageFilter, ImageOps
 
-VERSION = 4
+VERSION = 5
 PLACEMENT_VERSION = 2
 BATCH_WORKERS = 2
 EXTENSIONS = {'.jpg', '.jpeg', '.png', '.tif', '.tiff', '.webp', '.bmp'}
@@ -200,7 +200,7 @@ class Compiler:
             result=ImageChops.multiply(result,raster) if result is not None else raster
         return result
 
-    def color_overlays(self, image, layer, label):
+    def color_overlays(self, image, layer, label, *, replaced=False):
         from psd_tools.constants import BlendMode, Resource
         if not layer.has_effects():return image
         for effect in layer.effects:
@@ -226,7 +226,8 @@ class Compiler:
             paint=Image.new('RGB',image.size,tuple(rgb))
             image=Image.blend(image.convert('RGB'),paint,strength).convert('RGBA')
             image.putalpha(alpha)
-            self.warnings.append('固定层普通颜色叠加已在导入时合成；请先预览核对效果。')
+            self.warnings.append('产品层普通颜色叠加将沿用替换图的透明轮廓，请核对颜色。' if replaced else
+                                 '固定层普通颜色叠加已在导入时合成；请先预览核对效果。')
         return image
 
     def shadow(self, layer, label, ignore_color_overlay=False):
@@ -268,62 +269,68 @@ class Compiler:
         from psd_tools.constants import Tag
         if layer.kind != 'smartobject':
             raise ValueError(label + '：产品图层必须是智能对象')
-        for tag in (Tag.FILTER_EFFECTS1,Tag.FILTER_EFFECTS2,Tag.FILTER_EFFECTS3):
-            if tag in layer.tagged_blocks:
-                raise ValueError(label + '：暂不支持产品层智能滤镜')
         data = next((layer.tagged_blocks.get_data(k).data for k in
                      (Tag.SMART_OBJECT_LAYER_DATA1,Tag.SMART_OBJECT_LAYER_DATA2) if k in layer.tagged_blocks), None)
         if data is None or b'Sz  ' not in data:
             raise ValueError(label + '：缺少智能对象原始尺寸')
         sw, sh = (float(data[b'Sz  '][k]) for k in (b'Wdth',b'Hght'))
-        if min(sw,sh) <= 0 or max(sw,sh)>8192 or sw*sh>32_000_000:
+        if not math.isfinite(sw*sh) or min(sw,sh) < .5 or max(sw,sh)>8192 or sw*sh>32_000_000:
             raise ValueError(label + '：智能对象画布过大或尺寸无效（当前上限 8192 边长、3200 万像素）')
         quad_values = data.get(b'nonAffineTransform',data.get(b'Trnf'))
         if quad_values is None or len(quad_values)!=8:
             raise ValueError(label + '：无法读取产品四角变换')
         quad = [[float(quad_values[i]),float(quad_values[i+1])] for i in range(0,8,2)]
-        warp = data.get(b'warp')
-        if warp:
-            style = warp.get(b'warpStyle')
-            style = getattr(style,'enum',None)
-            if style not in (b'warpNone',b'warpCustom'):
-                raise ValueError(label + '：暂不支持弯曲/曲面变形')
-            for k in (b'warpValue',b'warpPerspective',b'warpPerspectiveOther'):
-                if abs(float(warp.get(k,0)))>1e-6:
-                    raise ValueError(label + '：暂不支持弯曲/曲面变形')
-            custom = warp.get(b'customEnvelopeWarp')
-            if custom:
-                points = custom.get(b'meshPoints')
-                if points is None or b'Hrzn' not in points or b'Vrtc' not in points:
-                    raise ValueError(label + '：网格数据无法识别')
-                xs,ys = list(points[b'Hrzn'].values),list(points[b'Vrtc'].values)
-                bounds=warp.get(b'bounds')
-                if not bounds:
-                    raise ValueError(label + '：缺少变形网格边界')
-                left,top,right,bottom=[float(bounds[k]) for k in (b'Left',b'Top ',b'Rght',b'Btom')]
-                ex=[left+(right-left)*c/3 for r in range(4) for c in range(4)]
-                ey=[top+(bottom-top)*r/3 for r in range(4) for c in range(4)]
-                if len(xs)!=16 or len(ys)!=16 or not np.allclose(xs,ex,atol=1e-3) or not np.allclose(ys,ey,atol=1e-3):
-                    raise ValueError(label + '：存在实际的网格弯曲，当前无法高速复现')
         native=(round(sw),round(sh))
-        coefficients(quad,native)
+        from smart_filters import FILTER_BLOCKS, parse as parse_filters
+        from quilt_warp import parse_custom, parse_quilt
+        legacy = getattr(self, 'legacy', False)
+        if legacy and any(tag in layer.tagged_blocks for tag in FILTER_BLOCKS):
+            raise ValueError(label+'：旧批次暂不支持产品层智能滤镜')
+        try:
+            coefficients(quad, native)
+            gaussian, panels = (None, None) if legacy else parse_filters(layer, data, size)
+            mesh = parse_custom(data, quad, native, size, legacy=legacy)
+            if b'quiltWarp' in data:
+                mesh = parse_quilt(data, size)
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+            raise ValueError(label+'：产品滤镜或变形参数无法处理：'+str(exc)) from exc
+        if panels and mesh is not None:
+            raise ValueError(label+'：暂不支持透视变形滤镜与网格变形组合')
         mask=self.mask(layer,size,label)
         slot={'kind':'slot','native_size':native,'quad':quad,'opacity':layer.opacity,'blend':self.blend_name(layer),
-              'mask':self.asset(mask) if mask and not validate_only else None,'shadow':self.shadow(layer,label)}
+              'mask':self.asset(mask) if mask and not validate_only else None,'shadow':self.shadow(layer,label,ignore_color_overlay=not legacy)}
+        if not legacy and layer.has_effects() and any(effect.enabled and effect.name == 'ColorOverlay' for effect in layer.effects):
+            # Normal overlays depend on each source RGB channel independently.
+            ramp = Image.frombytes('L', (256, 1), bytes(range(256))).convert('RGBA')
+            colored = self.color_overlays(ramp, layer, label, replaced=True)
+            slot['color_overlay_lut'] = [list(colored.getchannel(c).tobytes()) for c in 'RGB']
+        if gaussian:
+            slot['gaussian_filter'] = gaussian
+            self.warnings.append('产品层高斯模糊采用近似合成，请核对边缘。')
         role=getattr(self,'artwork_roles',{}).get(id(layer))
         if role:slot['artwork_role']=role
-        if b'quiltWarp' in data:
-            from quilt_warp import parse_quilt,build_uv_map
+        if mesh is not None or panels:
             self.index+=1;filename=f'warp_{self.index:04d}.npz'
-            self.progress(label+'：正在建立网格映射…')
-            try:
-                spec=parse_quilt(data,size)
-                if not validate_only:
-                    mapping=build_uv_map(spec,self.folder/filename,
-                        progress=lambda done,total:self.progress(label+f'：网格 {done}/{total}'))
-            except ValueError as exc:raise ValueError(label+'：该网格变形暂无法处理：'+str(exc)) from exc
+            if not validate_only:
+                self.progress(label+'：正在建立变形映射…')
+                try:
+                    if panels:
+                        from perspective_filter import build_map
+                        build_map(panels, quad, size, native, self.folder/filename)
+                    else:
+                        from quilt_warp import build_uv_map
+                        build_uv_map(mesh, self.folder/filename,
+                            progress=lambda done,total:self.progress(label+f'：网格 {done}/{total}'))
+                except (ValueError, np.linalg.LinAlgError) as exc:
+                    raise ValueError(label+'：无法建立变形映射：'+str(exc)) from exc
             slot['warp']=filename
-            self.warnings.append('网格变形使用缓存近似映射；请先核对图案位置、弯曲边缘和细节。')
+            if panels:
+                self.warnings.append('透视变形滤镜采用多面映射，请核对图案位置和面板接缝。')
+            else:
+                self.warnings.append('网格变形使用缓存近似映射；请先核对图案位置、弯曲边缘和细节。')
+        if not validate_only and not getattr(self,'legacy',False):
+            from accessory import attach_stake
+            attach_stake(self,slot,layer)
         return slot
 
     @staticmethod
@@ -343,19 +350,31 @@ class Compiler:
         static=Image.new('RGBA',size)
         clip_stack=None
         clip_hidden=False
+        from accessory_templates import ChainRun
+        run=ChainRun(self,size)
         def flush():
             nonlocal static
+            if run.fixed is not None:
+                ops.append(run.finish(static))
+                static=Image.new('RGBA',size)
+                return
             if static.getbbox():
                 ops.append({'kind':'static','asset':self.asset(static)})
                 static=Image.new('RGBA',size)
         layers=list(layers)
+        from scene_quality import dimension_groups, label_content
+        dynamic=getattr(self,'target_layer_ids',None)
+        axes=dimension_groups(layers) if dynamic and not getattr(self,'legacy',False) else {}
+        from accessory import chain_bindings, compile_chain
+        bindings=chain_bindings(layers,self) if dynamic and not getattr(self,'legacy',False) else {}
         for index,layer in enumerate(layers):
             # A print placeholder can have a valid replacement transform but
             # no saved pixels or effects to contribute to the original image.
             empty_print = (id(layer) in self.thumbnail_target_ids
                            and (layer.width, layer.height) == (0, 0)
                            and not layer.has_pixels() and not layer.has_effects())
-            if empty_print or (layer is not force_visible and not layer.visible):
+            axis=axes.get(id(layer))
+            if empty_print or (layer is not force_visible and not layer.visible and not axis):
                 if not layer.clipping:
                     clip_stack=None;clip_hidden=True
                 continue
@@ -371,7 +390,21 @@ class Compiler:
                     clip_hidden=True
                 continue
             blend_if=self.check_layer(layer,here)
-            if layer.kind in SUPPORTED_KINDS:
+            chain=compile_chain(self,layer,size,here,bindings[id(layer)],blend_if,with_original=True) if id(layer) in bindings else None
+            if chain is not None:
+                static=run.add_chain(static,*chain)
+            elif axis:
+                if (layer.clipping or layer.has_effects() or blend_if
+                        or layer.blend_mode not in (BlendMode.NORMAL,BlendMode.PASS_THROUGH)):
+                    raise ValueError(here+'：尺寸组须为普通或穿透组，请移除组级样式和剪贴')
+                children=self.compile_layers(list(layer),size,here)
+                if not children or not label_content(children):
+                    raise ValueError(here+'：尺寸组应包含可见的标注文字或线条，请核对组内混合模式和印花层')
+                mask=self.mask(layer,size,here)
+                flush()
+                ops.append({'kind':'group','ops':children,'dimension_axis':axis,'opacity':layer.opacity,
+                            'mask':self.asset(mask) if mask is not None else None})
+            elif layer.kind in SUPPORTED_KINDS:
                 if layer.blend_mode!=BlendMode.NORMAL or layer.has_effects():
                     raise ValueError(here+'：调整层目前只支持普通模式且无图层样式')
                 try:spec=compile_adjustment(layer)
@@ -441,9 +474,10 @@ class Compiler:
                     if ImageChops.difference(full.getchannel('A'),mask).getbbox() is None:
                         mask=None
                 if mask:full.putalpha(ImageChops.multiply(full.getchannel('A'),mask))
-                if not layer.clipping:
+                overlay_supported = not layer.clipping or id(layer) in self.thumbnail_target_ids
+                if overlay_supported:
                     full=self.color_overlays(full,layer,here)
-                shadow=self.shadow(layer,here,ignore_color_overlay=not layer.clipping)
+                shadow=self.shadow(layer,here,ignore_color_overlay=overlay_supported)
                 if shadow and not layer.clipping:shadow=dict(shadow,opacity=shadow['opacity']*layer.opacity/255)
                 if layer.clipping:
                     # The renderer draws the shadow inside the clipping group.
@@ -463,6 +497,8 @@ class Compiler:
                     ops.append({'kind':'static','asset':self.asset(apply_opacity(full,layer.opacity)),
                                 'blend':self.blend_name(layer),'blend_if':blend_if})
                 else:
+                    if run.fixed is not None:
+                        run.add_static(full,shadow,layer.opacity)
                     static=add_shadow(static,full,shadow)
                     full=apply_opacity(full,layer.opacity)
                     static=Image.alpha_composite(static,full)
@@ -586,14 +622,15 @@ def auto_fit_info(im,size,policy=2):
                 bounds=list(bounds) if has_alpha else None)
 
 
-def prepare_cover_artwork(im):
+def prepare_cover_artwork(im, *, return_box=False):
     """V7 semantics: trim transparent margins and near-neutral white outer padding."""
     im=im.convert('RGBA') if im.mode!='RGBA' else im
     bounds=im.getchannel('A').getbbox()
     if bounds is None:raise ValueError('印花图片完全透明，没有可放置的内容')
     if bounds!=(0,0,*im.size):im=im.crop(bounds)
     corner=im.getpixel((0,0))
-    if corner[3]<250 or min(corner[:3])<250 or max(corner[:3])-min(corner[:3])>2:return im
+    if corner[3]<250 or min(corner[:3])<250 or max(corner[:3])-min(corner[:3])>2:
+        return (im,bounds) if return_box else im
     left,top,right,bottom=im.width,im.height,0,0
     # Limit scratch buffers even for large source images; never turn white pixels transparent.
     for y in range(0,im.height,256):
@@ -604,8 +641,10 @@ def prepare_cover_artwork(im):
         if rows.size:
             top=min(top,y+int(rows[0]));bottom=max(bottom,y+int(rows[-1])+1)
             left=min(left,int(cols[0]));right=max(right,int(cols[-1])+1)
-    if right>left and bottom>top and (left,top,right,bottom)!=(0,0,*im.size):return im.crop((left,top,right,bottom))
-    return im
+    if right>left and bottom>top and (left,top,right,bottom)!=(0,0,*im.size):
+        im=im.crop((left,top,right,bottom))
+        bounds=(bounds[0]+left,bounds[1]+top,bounds[0]+right,bounds[1]+bottom)
+    return (im,bounds) if return_box else im
 
 
 def cover_with_bleed(im,size):
@@ -812,20 +851,22 @@ class Renderer:
     def __init__(self, manifest):
         self.path=Path(manifest)
         self.data=json.loads(self.path.read_text(encoding='utf-8'))
-        if self.data.get('version') not in (1,2,3,VERSION) or not self.data.get('scenes'):raise ValueError('模板版本无效或没有场景')
+        if self.data.get('version') not in (1,2,3,4,VERSION) or not self.data.get('scenes'):raise ValueError('模板版本无效或没有场景')
         self.assets={}
         self.warp_maps={}
         self._fixed_images={}
         self._fixed_settings=None
         self._static_layers={}
         self.allow_placement_overflow=bool(self.data.get('workbench'))
+        from accessory import accessory_asset_names
         def walk(ops):
             for op in ops:
-                for key in ('asset','mask','base'):
-                    if op.get(key) and op[key] not in self.assets:
-                        file=(self.path.parent/op[key]).resolve()
+                names=[op[key] for key in ('asset','mask','base') if op.get(key)]
+                for name in (*names,*accessory_asset_names(op)):
+                    if name not in self.assets:
+                        file=(self.path.parent/name).resolve()
                         if file.parent!=self.path.parent.resolve():raise ValueError('模板素材路径无效')
-                        with Image.open(file) as im:self.assets[op[key]]=im.copy()
+                        with Image.open(file) as im:self.assets[name]=im.copy()
                 if op['kind'] in ('group','clipstack'):walk(op['ops'])
                 if op.get('base_op'):walk([op['base_op']])
                 if op['kind']=='slot':op['coeff']=coefficients(op['quad'],op['native_size'])
@@ -849,13 +890,27 @@ class Renderer:
 
     def render_scene(self,scene,artwork,mode,prepared,fit_policy=2,orientation='original',rotation=0,placement=None):
         size=(scene['width'],scene['height'])
+        original_artwork=artwork
         placement_key=placement_values(placement)
         placed=placement_key!=(100,0,0)
+        from accessory import prepare_scene_artwork, render_chain, render_stake
+        options=dict(placement or {},fit=mode,fit_policy=fit_policy,orientation=orientation,rotation=rotation)
+        artwork,attachment=prepare_scene_artwork(scene,artwork,options,prepared)
+        if artwork is not original_artwork:
+            # Native fitted planes are shared across scenes of the same product.
+            # Keep each acrylic width separate from the unmodified print.
+            prepared=prepared.setdefault(('decorated',id(artwork)),{})
         def compose(ops,initial=None,region=None):
             from blend_modes import composite_rgba
             local_size=(region[2]-region[0],region[3]-region[1]) if region else size
             canvas=initial.copy() if initial is not None else Image.new('RGBA',local_size)
             for op in ops:
+                if op.get('dimension_axis'):
+                    from scene_quality import artwork_axis
+                    if 'dimension_axis' not in prepared:
+                        prepared['dimension_axis']=artwork_axis(original_artwork)
+                    if op['dimension_axis']!=prepared['dimension_axis']:
+                        continue
                 if op['kind']=='adjustment':
                     from tone_adjustments import apply_lut_rgba
                     mask=self.assets[op['mask']] if op.get('mask') else None
@@ -866,10 +921,14 @@ class Renderer:
                     else:
                         canvas=apply_lut_rgba(canvas,op['lut'],mask=mask,opacity=op.get('opacity',255))
                     continue
+                elif op['kind']=='hanging_chain':
+                    layer=render_chain(self,op,size,artwork,attachment,options,prepared)
                 elif op['kind']=='static':
                     layer=self._static_layers[id(op)][0]
                     if region:layer=layer.crop(region)
-                elif op['kind']=='group':layer=compose(op['ops'])
+                elif op['kind']=='group':
+                    layer=(self.assets[op['unmatched_asset']].copy() if op.get('unmatched_asset') and not attachment['match_chain']
+                           else compose(op['ops']))
                 elif op['kind']=='clipstack':
                     base=compose([op['base_op']]) if op.get('base_op') else self.assets[op['base']].convert('RGBA')
                     bounds=base.getchannel('A').getbbox()
@@ -896,8 +955,9 @@ class Renderer:
                     slot_artwork=artwork[role] if isinstance(artwork,dict) else artwork
                     slot_prepared=prepared.setdefault(('role',role),{}) if isinstance(artwork,dict) else prepared
                     stage_size=tuple(op['native_size'])
-                    layer=None
-                    if placed or op.get('preview_native_size'):
+                    layer=(render_stake(self,op,size,slot_artwork,attachment,options,slot_prepared)
+                           if op.get('stake') and attachment['match_stake'] else None)
+                    if layer is None and (placed or op.get('preview_native_size')):
                         original_size=tuple(op.get('preview_native_size',stage_size))
                         sample_key=('placement',original_size,stage_size,placement_key,mode,fit_policy,orientation,rotation)
                         if sample_key not in slot_prepared:
@@ -938,6 +998,12 @@ class Renderer:
                         if layer.size!=size:raise ValueError('网格映射尺寸与场景不一致，请重新导入 PSD')
                     elif layer is None:
                         layer=slot_prepared[stage_size].transform(size,Image.Transform.PERSPECTIVE,op['coeff'],Image.Resampling.BICUBIC)
+                    if op.get('gaussian_filter'):
+                        from smart_filters import gaussian_blur
+                        layer = gaussian_blur(layer, op['gaussian_filter'])
+                    if op.get('color_overlay_lut'):
+                        red, green, blue = op['color_overlay_lut']
+                        layer = layer.point(red + green + blue + list(range(256)))
                 else:raise ValueError('未知模板步骤')
                 if op['kind']=='static':
                     ink=self._static_layers[id(op)][1]
@@ -964,15 +1030,22 @@ class Renderer:
         if members:validate_roles(self.data)
         images={};prepared={}
         brightness = settings.get('brightness', 0)
+        keep_geometry = any(row.get('acrylic') or row.get('match_hanging')
+                            for row in (settings,*settings.get('_source_scenes',{}).values()))
         try:
             for role,item in (members or {'single':path}).items():
                 artwork=load_image(item,preserve_alpha=settings['fit'] in ('auto','cover_bleed'))
                 if settings.get('trim') and settings['fit']!='auto':
                     bounds=artwork.getchannel('A').getbbox()
                     if bounds:
-                        cropped=artwork.crop(bounds);artwork.close();artwork=cropped
+                        cropped=artwork.crop(bounds)
+                        if keep_geometry:
+                            from accessory import record_trim
+                            record_trim(cropped,artwork,bounds)
+                        artwork.close();artwork=cropped
                 if brightness:
                     adjusted = adjust_artwork_brightness(artwork, brightness)
+                    adjusted.info.update(artwork.info)
                     artwork.close()
                     artwork = adjusted
                 images[role]=artwork
@@ -981,6 +1054,7 @@ class Renderer:
             for image in images.values():image.close()
 
     def _render_images(self,artwork,settings,prepared,scene_indices=None):
+        from artwork_selection import for_scene
         fixed_settings=(settings['fit'],settings['width'],settings['height'],settings['format'])
         if fixed_settings!=self._fixed_settings:
             self._fixed_images.clear()
@@ -991,7 +1065,10 @@ class Renderer:
             if fixed and scene_index in self._fixed_images:
                 yield scene['name'],self._fixed_images[scene_index].copy()
                 continue
-            im=self.render_scene(scene,artwork,settings['fit'],prepared,fit_policy=settings.get('fit_policy',1),orientation=settings.get('orientation','original'),rotation=settings.get('rotation',0),placement=settings)
+            scene_settings=for_scene(settings,scene)
+            im=self.render_scene(scene,artwork,settings['fit'],prepared,fit_policy=settings.get('fit_policy',1),
+                                 orientation=settings.get('orientation','original'),rotation=settings.get('rotation',0),
+                                 placement=scene_settings)
             target=(settings['width'],settings['height'])
             if target!=(0,0):
                 from image_export import resize_canvas
@@ -1046,7 +1123,8 @@ class Control:
         return not self.stop.is_set()
 
 
-def batch(manifest,input_folder,output_folder,settings,limit=0,resume=None,control=None,progress=lambda *args:None,workers=BATCH_WORKERS,flat_output=None,input_files=None,on_product=None,explicit_output=None):
+def batch(manifest,input_folder,output_folder,settings,limit=0,resume=None,control=None,progress=lambda *args:None,workers=BATCH_WORKERS,flat_output=None,input_files=None,on_product=None,explicit_output=None,failed_only=False):
     from parallel_batch import run_batch
     return run_batch(sys.modules[__name__],manifest,input_folder,output_folder,settings,
-                     limit=limit,resume=resume,control=control,progress=progress,workers=workers,flat_output=flat_output,input_files=input_files,on_product=on_product,explicit_output=explicit_output)
+                     limit=limit,resume=resume,control=control,progress=progress,workers=workers,flat_output=flat_output,input_files=input_files,on_product=on_product,explicit_output=explicit_output,
+                     **({'failed_only':True} if failed_only else {}))

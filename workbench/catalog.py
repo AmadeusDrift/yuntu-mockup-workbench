@@ -210,7 +210,8 @@ def compile_template(template, folder, progress=lambda message: None, report=Non
     psd = PSDImage.open(path)
     compiler = engine.Compiler(folder, '__WORKBENCH_PRINT__')
     compiler.progress = progress
-    compiled, issues, features = [], [], {}
+    compiler.legacy = bool(template.get('_legacy_compiler'))
+    compiled, issues, features, quality = [], [], {}, {}
     for scene in template['scenes']:
         if scene['mode'] == 'skip':
             continue
@@ -222,14 +223,20 @@ def compile_template(template, folder, progress=lambda message: None, report=Non
             add_issue(issues, scene, str(exc))
             continue
         ops = freeze_static_prefixes(compiler, ops, psd.size)
-        compiled.append({'name': scene['name'], 'width': psd.width, 'height': psd.height,
-                         'slots': engine.slot_count(ops), 'ops': ops, 'fixed': scene['mode'] == 'fixed'})
+        entry = {'name': scene['name'], 'width': psd.width, 'height': psd.height,
+                 'slots': engine.slot_count(ops), 'ops': ops, 'fixed': scene['mode'] == 'fixed'}
+        if not compiler.legacy:
+            from accessory import scene_capabilities
+            entry['quality_key'] = f"{template['id']}/{template['digest']}/{scene['id']}"
+            quality[scene['id']] = scene_capabilities(entry)
+        compiled.append(entry)
     value = compatibility.report(template, issues, compiler.warnings, features)
+    value['scene_quality'] = quality
     if report: report(value)
     compatibility.require(dict(template, compatibility=value))
     if not compiled:
         raise ValueError('没有需要导出的场景')
-    engine.write_json(Path(folder) / 'template.json', {'version': 4, 'workbench': True,
+    engine.write_json(Path(folder) / 'template.json', {'version': 4 if compiler.legacy else engine.VERSION, 'workbench': True,
         'product_name': '__WORKBENCH_PRINT__', 'sources': [str(path)], 'scenes': compiled,
         'warnings': list(dict.fromkeys(compiler.warnings)), 'source_digest': template['digest']})
 
@@ -258,10 +265,11 @@ def scene_layout(psd, scene):
 
 def freeze_static_prefixes(compiler, ops, size):
     """Bake only prefixes with no artwork/backdrop dependency; keep slot ops live."""
+    from scene_quality import depends_on_artwork
     for op in ops:
         if op['kind'] == 'group':
             op['ops'] = freeze_static_prefixes(compiler, op['ops'], size)
-    end = next((i for i,op in enumerate(ops) if engine.slot_count([op])), len(ops))
+    end = next((i for i,op in enumerate(ops) if depends_on_artwork(op)), len(ops))
     if end and (end > 1 or ops[0]['kind'] != 'static'):
         image = render_static(compiler, ops[:end], size)
         return [{'kind':'static','asset':compiler.asset(image)}] + ops[end:]
@@ -341,17 +349,20 @@ def layer_issues(psd, scene, compiler, features):
 
 
 def audit(psd, template, progress=lambda message: None):
-    issues, warnings, features = [], [], {}
+    from accessory import scene_capabilities
+    issues, warnings, features, quality = [], [], {}, {}
     for scene in template['scenes']:
         if scene['mode'] == 'skip': continue
         progress(f'检查场景 {scene["name"]} 的套图兼容性')
         with tempfile.TemporaryDirectory(prefix='taotu-preflight-') as folder:
             compiler = engine.Compiler(folder,'__WORKBENCH_PRINT__');compiler.progress = progress
             issues.extend(layer_issues(psd,scene,compiler,features))
-            try: compile_scene(psd,scene,compiler)
+            try:
+                ops = compile_scene(psd,scene,compiler)
+                quality[scene['id']] = scene_capabilities({'ops': ops, 'fixed': scene['mode'] == 'fixed'})
             except ValueError as exc: add_issue(issues,scene,str(exc))
             warnings.extend(compiler.warnings)
-    return compatibility.report(template,issues,warnings,features)
+    return dict(compatibility.report(template,issues,warnings,features),scene_quality=quality)
 
 
 def preflight(psd, scenes, progress=lambda message: None):

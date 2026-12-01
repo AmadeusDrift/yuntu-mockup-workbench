@@ -44,12 +44,13 @@ class Ledger:
     def __exit__(self, *exc):
         self.db.close()
 
-    def product(self, record, names, rows, *, reused=False, local_root=None, numbers=None):
+    def product(self, record, names, rows, *, reused=False, local_root=None, numbers=None, published_ids=None):
         if record.get('status') != '成功' or record.get('outputs') != names or record.get('count') != len(names):
             raise ValueError('完整套图记录与计划不符')
         entries = []
         values = []
         sources = []
+        ownership = []
         for slot, name in enumerate(names):
             number = numbers[slot] if local_root is not None else int(Path(name).stem)
             if not 1 <= number <= len(rows) or (local_root is None and name != f'{number}.jpg'):
@@ -75,6 +76,10 @@ class Ledger:
                 previous = self.db.execute('SELECT number,file,sku,slot,sha,dev,ino,size,modified FROM files WHERE number=?', (number,)).fetchone()
                 if previous is not None and previous != value:
                     raise ValueError('已登记的本机成品被替换：' + name)
+                if published_ids is not None and (previous is None or name in published_ids):
+                    # A matching pre-existing file can be used for delivery without
+                    # granting permission to remove the user's original later.
+                    ownership.append((number, int(tuple(published_ids.get(name, ())) == fp)))
             values.append(value)
             entries.append((number-1, item))
         with self.db:
@@ -83,6 +88,8 @@ class Ledger:
             self.db.executemany('INSERT OR REPLACE INTO files(number,file,sku,slot,sha,dev,ino,size,modified) VALUES(?,?,?,?,?,?,?,?,?)', values)
             if sources:
                 self.db.executemany('INSERT OR REPLACE INTO cloud_sources(number,path) VALUES(?,?)', sources)
+            if ownership:
+                self.db.executemany('INSERT OR REPLACE INTO cloud_ownership(number,published) VALUES(?,?)', ownership)
         return entries
 
     def bind(self, raw):

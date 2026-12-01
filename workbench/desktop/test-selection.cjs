@@ -21,7 +21,7 @@ async function main(){
    await wait(()=>evaluate(()=>!document.querySelector('[data-pick-artwork]').disabled));
    await evaluate(i=>document.querySelectorAll('#sample-navigator [data-pick-artwork]')[i].click(),index);
  }
- await setValue('#sample-navigator [data-placement-scope]','selected');
+ await setValue('#scene-scope-fields [data-placement-scope]','selected');
  await setValue('input[type="number"][data-placement="scale"]',70);
  await setValue('input[type="number"][data-placement="offset_y"]',10);
  await task('preview',s=>Object.values(s.task.preview_settings.artwork_placements||{}).length===2);

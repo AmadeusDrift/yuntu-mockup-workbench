@@ -56,14 +56,14 @@ async function main(){
  sceneCount=(await api('/api/state')).templates[0].scenes.filter(s=>s.mode!=='skip').length;
  assert.equal(await evaluate(()=>document.querySelector('[data-setting="export_scope"]').value),'all');
  const baseline=await exportBatch('default_all',names);
- await pick([0]);await setValue('#sample-navigator [data-placement-scope]','selected');
+ await pick([0]);await setValue('#scene-scope-fields [data-placement-scope]','selected');
  await setValue('input[type="number"][data-placement="scale"]',78);
  await setValue('input[type="number"][data-placement="offset_y"]',9);
  await wait(()=>evaluate(()=>document.querySelector('.preview-grid')?.dataset.previewCurrent==='true'));
  const shot=await command('Page.captureScreenshot',{format:'png'});fs.writeFileSync(path.join(run,'single-adjustment.png'),Buffer.from(shot.data,'base64'));
  const single=await exportBatch('single_adjust_all',names);
  names.forEach((n,i)=>compare(baseline,single,n,i===0));
- await pick([1,3]);await setValue('#sample-navigator [data-placement-scope]','selected');
+ await pick([1,3]);await setValue('#scene-scope-fields [data-placement-scope]','selected');
  await setValue('input[type="number"][data-placement="scale"]',83);
  await setValue('input[type="number"][data-placement="offset_x"]',-7);
  const multi=await exportBatch('multi_adjust_all',names);

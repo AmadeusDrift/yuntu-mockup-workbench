@@ -49,12 +49,16 @@ def scaled_renderer(original, max_edge):
     renderer._static_layers = {}
 
     def walk(ops):
+        from accessory import scale_accessory
         for op in ops:
+            scale_accessory(op, factor)
             if op.get('shadow'):
                 for key in ('dx', 'dy', 'blur', 'spread'):
                     if key in op['shadow']:
                         op['shadow'][key] *= factor
             if op['kind'] == 'slot':
+                if op.get('gaussian_filter'):
+                    op['gaussian_filter']['radius'] *= factor
                 # Keep discrete fit/orientation decisions in the original print plane.
                 op['preview_native_size'] = list(op['native_size'])
                 op['native_size'] = list(_scaled_size(op['native_size'], factor))

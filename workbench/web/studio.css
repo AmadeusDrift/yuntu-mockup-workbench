@@ -303,3 +303,34 @@ main[data-surface=workbench]{padding-top:12px}
 .selection-controls select{min-height:32px;padding:5px 8px;font-size:11px}
 .sample-choice>label{margin:0;height:20px;line-height:20px;flex:0 0 20px}
 .artwork-choice>label{margin:3px 0;display:flex;gap:4px;align-items:center;font-size:10px}
+
+.quality-scope,.quality-actions,.quality-coords {display:flex;align-items:end;flex-wrap:wrap;gap:8px}
+.quality-context {display:grid;grid-template-columns:minmax(90px,.8fr) minmax(165px,1.25fr);align-items:start;gap:12px;margin:8px 0 14px}
+.quality-context label {margin:0}
+.quality-context select {width:100%}
+.quality-scope {margin:0}
+.quality-scope button {font-size:12px}
+.quality-options summary {min-height:28px}
+@media(max-width:700px){.quality-context{grid-template-columns:1fr}}
+.quality-scope label {flex:1 1 190px}
+.quality-scope small {width:100%;color:var(--muted)}
+.quality-options {border-top:1px solid var(--border);margin:8px 0;padding:7px 0}
+.quality-options summary {cursor:pointer;width:fit-content;font-weight:600;padding:3px 0}
+.quality-options-body {display:grid;gap:8px;margin:9px 0}
+.quality-options-body .check-label {display:flex;align-items:center;gap:8px}
+.quality-actions:empty,.batch-inspection [role=status]:empty {display:none}
+.quality-picker {border-left:2px solid var(--blue);padding-left:12px}
+.quality-picker p {color:var(--muted);margin:4px 0 8px}
+.quality-image {position:relative;display:table;width:fit-content;max-width:100%;cursor:crosshair;background:var(--surface)}
+.quality-image img {display:block;max-width:min(100%,260px);max-height:240px;width:auto;height:auto}
+.quality-marker {position:absolute;transform:translate(-50%,-50%);pointer-events:none;border:1px solid white;border-radius:50%;background:var(--blue);color:white;line-height:19px;text-align:center;width:21px;font-size:11px}
+.quality-coords {margin:6px 0}
+.quality-coords label {max-width:105px}
+.batch-inspection {margin-top:12px}
+.batch-inspection [role=status] {margin-top:8px}
+
+.cache-archive-actions {padding:12px 16px;border-top:1px solid var(--border)}
+.cache-archive-actions small {margin-left:8px}
+.cache-archive-list {padding:0;list-style:none}
+.cache-archive-list li {display:flex;align-items:center;gap:8px;margin-top:8px}
+.cache-archive-list li span {flex:1;overflow-wrap:anywhere}

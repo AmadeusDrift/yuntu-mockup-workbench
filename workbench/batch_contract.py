@@ -19,7 +19,8 @@ BATCH_NAMESPACE = uuid.UUID('fecae800-9310-49de-b887-d897dcdb01e4')
 EXPORT_MODES = {'cloud': '边套边传', 'local': '先套后传'}
 EXPORT_MODE_ERROR = '请选择边套边传（cloud）或先套后传（local）'
 RENDER_SETTINGS = {'width', 'height', 'ppi', 'quality', 'trim', 'fit_policy', 'brightness', 'fit',
-                   'orientation', 'rotation', 'scale', 'offset_x', 'offset_y', 'artwork_placements', 'format'}
+                   'orientation', 'rotation', 'scale', 'offset_x', 'offset_y', 'artwork_placements', 'format',
+                   'artwork_scene_placements', 'acrylic', 'acrylic_width', 'match_hanging', 'attachment_points', 'stake_point'}
 
 
 def _read(path):
@@ -239,8 +240,9 @@ def render_options(service, plan, index, directory, *, staged=False):
         if record['status'] == '成功':
             result['files'] = [dict(local_path=str(root / name) if not staged else None,
                                     sha256=record['sha256'][name]) for name in record['outputs']]
-        engine.write_json(folder / f'{products[key]["number"]}.json', result)
         with service.lock:
+            # Windows readers cannot open a result during its atomic replacement.
+            engine.write_json(folder / f'{products[key]["number"]}.json', result)
             task_id = service.task['task_id']
             progress = service.task.get('contract_progress', {})
             if progress.get('task_id') != task_id:
@@ -370,11 +372,16 @@ def get_batch(service, batch_id, offset=0, limit=50, summary_only=False):
         raise ValueError('offset 须为非负整数，limit 须为 1–200 的整数')
     if type(summary_only) is not bool:
         raise ValueError('summary_only 须为布尔值')
-    job = _job(service, batch_id)
-    if not job:
-        raise FileNotFoundError('找不到批次：' + str(batch_id))
-    if summary_only:
-        return _summary(service, job, offset, limit)
+    # The worker replaces the queue row on completion. Take its status and
+    # diagnostic from one instant before reading potentially slow result files.
+    with service.lock:
+        job = _job(service, batch_id)
+        if not job:
+            raise FileNotFoundError('找不到批次：' + str(batch_id))
+        if summary_only:
+            return _summary(service, job, offset, limit)
+        task = service.task if service.task.get('queue_id') == batch_id else None
+        render = _render_status(job, task)
     plan = _stored_plan(service, job['contract']['plan_id'])
     explicit = plan['explicit']
     rows = explicit['rows']
@@ -386,7 +393,8 @@ def get_batch(service, batch_id, offset=0, limit=50, summary_only=False):
         for product in group.values():
             first = product['number']
             try:
-                result = _read(folder / 'products' / f'{first}.json')
+                with service.lock:
+                    result = _read(folder / 'products' / f'{first}.json')
             except FileNotFoundError:
                 result = dict(error=job['message'] if job['status'] == 'failed' else '', files=[])
             product_items = []
@@ -407,8 +415,6 @@ def get_batch(service, batch_id, offset=0, limit=50, summary_only=False):
     rendered = sum(bool(item['sha256']) for item in items)
     complete = sum(bool(item['url']) for item in items) if upload is not None else rendered
     failed = sum(bool(item['error']) for item in items)
-    with service.lock:
-        render = _render_status(job, service.task if service.task.get('queue_id') == batch_id else None)
     status = _status(render, upload)
     details = dict(schema_version=1, batch_id=batch_id, status=status, render=render, upload=upload,
                    set_count=sum(map(len, explicit['products'])), image_count=len(rows), rendered_count=rendered,
