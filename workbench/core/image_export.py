@@ -36,6 +36,9 @@ def export_pixels(image, format):
 
 def save_image(image, path, settings):
     """PNG stays lossless; JPEG quality only controls JPEG encoding."""
+    if settings['format'] == 'jpg' and image.mode == 'RGB' and 'transparency' not in image.info:
+        image.save(path, format='JPEG', quality=settings['quality'], subsampling=0, dpi=(settings['ppi'],)*2)
+        return
     with export_pixels(image, settings['format']) as encoded:
         options = dict(dpi=(settings['ppi'],) * 2)
         if settings['format'] == 'jpg':

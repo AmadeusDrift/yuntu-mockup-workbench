@@ -40,6 +40,7 @@ def scaled_renderer(original, max_edge):
     largest = max(max(scene['width'], scene['height']) for scene in original.data['scenes'])
     factor = min(1, max_edge / largest)
     renderer = copy.copy(original)
+    renderer.mask_bounds = {}
     renderer.data = copy.deepcopy(original.data)
     renderer.assets = {name: image.resize(_scaled_size(image.size, factor), Image.Resampling.LANCZOS)
                        for name, image in original.assets.items()}

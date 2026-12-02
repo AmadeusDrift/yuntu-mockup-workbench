@@ -853,6 +853,7 @@ class Renderer:
         self.data=json.loads(self.path.read_text(encoding='utf-8'))
         if self.data.get('version') not in (1,2,3,4,VERSION) or not self.data.get('scenes'):raise ValueError('模板版本无效或没有场景')
         self.assets={}
+        self.mask_bounds={}
         self.warp_maps={}
         self._fixed_images={}
         self._fixed_settings=None
@@ -887,6 +888,30 @@ class Renderer:
     def scaled_preview(self, max_edge=720):
         from preview_renderer import scaled_renderer
         return scaled_renderer(self, max_edge)
+
+    def project_slot(self, image, size, op):
+        coeff = op['coeff']
+        mask = op.get('mask')
+        transform = Image.Transform.PERSPECTIVE
+        sample = Image.Resampling.BICUBIC
+        # Blur samples outside the mask before the mask is applied.
+        if not mask or op.get('gaussian_filter'):
+            return image.transform(size, transform, coeff, sample)
+        if mask not in self.mask_bounds:
+            self.mask_bounds[mask] = self.assets[mask].getbbox()
+        box = self.mask_bounds[mask]
+        if not box or box == (0, 0, *size):
+            return image.transform(size, transform, coeff, sample)
+        x, y, right, bottom = box
+        a,b,c,d,e,f,g,h = coeff
+        denominator = 1 + g*x + h*y
+        if abs(denominator) < 1e-6:
+            return image.transform(size, transform, coeff, sample)
+        shifted = (a,b,a*x+b*y+c,d,e,d*x+e*y+f,g,h)
+        result = Image.new('RGBA', size)
+        with image.transform((right-x,bottom-y), transform, tuple(v/denominator for v in shifted), sample) as region:
+            result.paste(region,(x,y))
+        return result
 
     def render_scene(self,scene,artwork,mode,prepared,fit_policy=2,orientation='original',rotation=0,placement=None):
         size=(scene['width'],scene['height'])
@@ -997,7 +1022,7 @@ class Renderer:
                         layer=render_rgba(slot_prepared[stage_size],self.warp_maps[op['warp']])
                         if layer.size!=size:raise ValueError('网格映射尺寸与场景不一致，请重新导入 PSD')
                     elif layer is None:
-                        layer=slot_prepared[stage_size].transform(size,Image.Transform.PERSPECTIVE,op['coeff'],Image.Resampling.BICUBIC)
+                        layer=self.project_slot(slot_prepared[stage_size],size,op)
                     if op.get('gaussian_filter'):
                         from smart_filters import gaussian_blur
                         layer = gaussian_blur(layer, op['gaussian_filter'])
