@@ -129,6 +129,8 @@ class CloudExports:
         self.device = service._read('cloud-device.json', '') or str(uuid.uuid4())
         service.save('cloud-device.json', self.device)
         for path in self.root.glob('*/status.json'):
+            if service.batch_cleanup.cloud_stopped(path.parent.name):
+                continue
             job = read_json(path)
             if job['exportId'] != path.parent.name or not re.fullmatch('[a-f0-9]{32}', path.parent.name):
                 continue
@@ -228,6 +230,8 @@ class CloudExports:
         batch = plan['cloud']
         ident = batch['exportId']
         with self.service.lock:
+            if self.service.batch_cleanup.cloud_stopped(ident):
+                raise ValueError('这批本地任务已移除')
             if ident in self.jobs:
                 return
             folder = self.root / ident
@@ -317,6 +321,7 @@ class CloudExports:
         rows = batch['rows']
         root = Path(batch['localOutput'])
         ledger.db.execute('CREATE TABLE IF NOT EXISTS cloud_sources(number INTEGER PRIMARY KEY,path TEXT NOT NULL UNIQUE)')
+        ledger.db.execute('CREATE TABLE IF NOT EXISTS cloud_ownership(number INTEGER PRIMARY KEY,published INTEGER NOT NULL)')
         first = {}
         for number, row in enumerate(rows, 1):
             first.setdefault((row['template'], row['source']), number)
@@ -335,7 +340,10 @@ class CloudExports:
                 if row['file'] != relative and not (len(plan['templates']) > 1 and
                         plan['flat_plans'] is None and row['file'].partition('/')[2] == relative):
                     raise ValueError('本地图片命名与云图记录不一致：' + name)
-            entries = ledger.product(record, names, rows, reused=reused, local_root=directory,
+            entry = next((e for e in self.service.history if e['path'] == str(directory)), {})
+            state_dir = directory if plan['flat_plans'] is None else directory / '.套图批次' / str(index + 1)
+            owned = self.service.batch_cleanup.owned_ids(entry, directory, state_dir, key, record)
+            entries = ledger.product(record, names, rows, reused=reused, local_root=directory, published_ids=owned,
                                      numbers=range(start, start + len(names)))
             stream.product(entries)
 
@@ -354,13 +362,16 @@ class CloudExports:
 
     def schedule(self, ident):
         with self.service.lock:
-            if self.closed or self.jobs[ident]['upload'] not in ('waiting','running') or ident == self.active:
+            if (self.closed or self.service.batch_cleanup.cloud_stopped(ident)
+                    or self.jobs[ident]['upload'] not in ('waiting','running') or ident == self.active):
                 return
             if ident not in self.waiting:
                 self.waiting.append(ident)
             self._dispatch()
 
     def _dispatch(self):
+        while self.waiting and self.service.batch_cleanup.cloud_stopped(self.waiting[0]):
+            self.waiting.pop(0)
         if self.closed or self.active or not self.waiting:
             return
         ident = self.active = self.waiting.pop(0)
@@ -396,7 +407,7 @@ class CloudExports:
 
         def requeue():
             with self.service.lock:
-                if self.retry_timers.get(ident) is not timer:
+                if self.retry_timers.get(ident) is not timer or self.service.batch_cleanup.cloud_stopped(ident):
                     return
                 self.retry_timers.pop(ident)
                 self.update(ident, upload='waiting', retryAt=None, message='')
@@ -559,6 +570,8 @@ class CloudExports:
 
     def command(self, ident, action):
         with self.service.lock:
+            if self.service.batch_cleanup.cloud_stopped(ident):
+                raise ValueError('这批本地任务已移除')
             job = self.jobs.get(ident)
             if not job:
                 raise ValueError('找不到本批云图导出记录')

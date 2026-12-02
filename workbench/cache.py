@@ -10,12 +10,16 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA = 4
+SCHEMA = 5
 
 
-def cache_key(template):
-    identity = {'schema': SCHEMA, 'digest': template['digest'], 'scenes': [
+def cache_key(template, schema=SCHEMA):
+    if template.get('_legacy_compiler'):
+        schema = 4
+    identity = {'schema': schema, 'digest': template['digest'], 'scenes': [
         {key: s.get(key) for key in ('id', 'mode', 'targets', 'artwork_roles')} for s in template['scenes']]}
+    if schema >= 5:
+        identity['template_id'] = template.get('id')
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
@@ -70,6 +74,51 @@ class DiskCache:
                 self._remove(self.root / entry['key'])
                 total -= entry['bytes']
         return self.summary()
+
+    def archived(self):
+        area = self.root / '.archived'
+        check_cache_directory(area)
+        if not area.is_dir():
+            return []
+        found = []
+        with self.lock:
+            for entry in area.iterdir():
+                if not re.fullmatch('[a-f0-9]{64}', entry.name):
+                    continue
+                check_cache_directory(entry)
+                try:
+                    meta = json.loads((entry / 'cache-meta.json').read_text(encoding='utf-8'))
+                    found.append({'key':entry.name, 'name':meta['name'],
+                                  'bytes':sum(p.stat().st_size for p in entry.iterdir() if p.is_file())})
+                except (OSError, ValueError, KeyError):
+                    continue
+        return sorted(found, key=lambda row: row['name'])
+
+    def change_archive(self, action, key):
+        if action not in ('archive','restore','purge') or not isinstance(key,str) or not re.fullmatch('[a-f0-9]{64}',key):
+            raise ValueError('请选择有效的缓存项目')
+        with self.lock:
+            area = self.root / '.archived'
+            check_cache_directory(area)
+            area.mkdir(exist_ok=True)
+            live, saved = self.root / key, area / key
+            check_cache_directory(live)
+            check_cache_directory(saved)
+            source, destination = (live,saved) if action == 'archive' else (saved,live)
+            if key in self.active or not (source / 'template.json').is_file():
+                raise ValueError('缓存使用中或已经移动，请刷新后重试')
+            if action == 'purge':
+                shutil.rmtree(saved)
+            else:
+                if destination.exists():
+                    raise ValueError('目标位置已有同一份缓存，可以继续使用现有副本')
+                if action == 'restore' and sum(p.stat().st_size for p in saved.iterdir() if p.is_file()) > self.limit_bytes:
+                    raise ValueError('这个归档超过缓存容量，请先提高上限')
+                source.rename(destination)
+                if action == 'restore':
+                    with self.use(live / 'template.json'):
+                        self.clean(all_unused=False)
+        return self.archived()
 
     def ensure(self, template, builder):
         key = cache_key(template)

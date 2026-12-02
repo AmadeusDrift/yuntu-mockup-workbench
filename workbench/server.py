@@ -133,6 +133,19 @@ def create_server(service, port=0, identity=None):
                 elif route == '/api/batch':
                     result = service.batch(data['ids'], data['input'], data.get('output', ''), data['settings'],
                                            data.get('limit', 0), scene_selection=data.get('scene_selection'), nas=data.get('nas'), cloud=data.get('cloud'))
+                elif route == '/api/batch/preflight':
+                    result = service.preflight(data)
+                elif route in ('/api/batch/delete-preview', '/api/batch/delete'):
+                    preview = route.endswith('-preview')
+                    fields = {'path'} if preview else {'path', 'token'}
+                    if not isinstance(data, dict) or set(data) != fields or any(not isinstance(data[k], str) for k in fields):
+                        raise ValueError('请从本机批次记录预览并确认清理范围')
+                    result = (service.batch_cleanup.preview(data['path']) if preview else
+                              service.batch_cleanup.delete(data['path'], data['token']))
+                elif route == '/api/batch/retry-failed':
+                    if not isinstance(data, dict) or set(data) != {'path'} or not isinstance(data['path'], str):
+                        raise ValueError('请从批次记录选择原批次重跑失败项')
+                    result = service.retry_failed(data['path'])
                 elif route == '/api/cloud/operators':
                     result = service.cloud.operators()
                 elif route == '/api/cloud/groups':
@@ -178,7 +191,7 @@ def create_server(service, port=0, identity=None):
                 elif route == '/api/resume':
                     result = service.resume(data['path'])
                 elif route == '/api/cache':
-                    result = service.cache_command(data['action'], data.get('limit_bytes'))
+                    result = service.cache_command(data['action'], data.get('limit_bytes'), data.get('key'))
                 elif route == '/api/remove-template':
                     result = service.remove(data['id'])
                 elif route == '/api/artworks':

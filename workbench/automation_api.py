@@ -215,7 +215,7 @@ OPERATIONS = {
     'resume_history': lambda s, a: s.resume(a['history_path']),
     'get_preferences': get_preferences,
     'save_preferences': save_preferences,
-    'maintain_cache': lambda s, a: s.cache_command(a['action'], a.get('limit_bytes')),
+    'maintain_cache': lambda s, a: s.cache_command(a['action'], a.get('limit_bytes'), a.get('key')),
     'get_delivery_destinations': get_delivery_destinations,
     'get_delivery_status': get_delivery_status,
     'control_delivery': control_delivery,

@@ -45,7 +45,7 @@ def _number(value):
 
 
 def _values(value):
-    return np.asarray(value.values, dtype=np.float64)
+    return np.asarray(getattr(value, 'values', value), dtype=np.float64)
 
 
 def _slices(value, axis, native_length, expected):
@@ -102,6 +102,51 @@ def parse_quilt(descriptor, canvas_size):
     if np.any(np.ptp(controls.reshape(-1,2),axis=0)<1e-7):raise ValueError('Degenerate quilt mesh')
     _homography(quad)
     return QuiltSpec(controls,source_u,source_v,quad,native,canvas,(ox,oy))
+
+
+def parse_custom(descriptor, quad, native, canvas, legacy=False):
+    """Return one bicubic patch, leaving regular meshes on the exact quad path."""
+    warp = descriptor.get(b'warp')
+    if not warp:
+        return None
+    style = warp.get(b'warpStyle')
+    style = getattr(style, 'enum', style)
+    if style not in (b'warpNone', b'warpCustom'):
+        raise ValueError('暂不支持此预设曲面变形')
+    for key in (b'warpValue', b'warpPerspective', b'warpPerspectiveOther'):
+        value = _number(warp.get(key, 0))
+        if (not legacy and not math.isfinite(value)) or abs(value) > 1e-6:
+            raise ValueError('暂不支持额外的弯曲或网格透视参数')
+    envelope = warp.get(b'customEnvelopeWarp')
+    if not envelope:
+        if not legacy and style == b'warpCustom' and b'quiltWarp' not in descriptor:
+            raise ValueError('自定义变形缺少网格控制点')
+        return None
+    points, bounds = envelope.get(b'meshPoints'), warp.get(b'bounds')
+    if points is None or b'Hrzn' not in points or b'Vrtc' not in points or not bounds:
+        raise ValueError('缺少变形网格控制点或边界')
+    xs, ys = _values(points[b'Hrzn']), _values(points[b'Vrtc'])
+    if xs.shape != (16,) or ys.shape != (16,):
+        raise ValueError('单片网格变形需要 4×4 个控制点')
+    left, top, right, bottom = [_number(bounds[k]) for k in (b'Left', b'Top ', b'Rght', b'Btom')]
+    if not legacy and (not np.isfinite([left, top, right, bottom]).all() or right <= left or bottom <= top):
+        raise ValueError('变形网格边界无效')
+    controls = np.stack([xs, ys], axis=-1).reshape(4, 4, 2)
+    regular = np.stack(np.meshgrid(np.linspace(left, right, 4), np.linspace(top, bottom, 4)), axis=-1)
+    if np.allclose(controls, regular, rtol=1e-5 if legacy else 0, atol=.001):
+        return None
+    if legacy:
+        raise ValueError('存在实际的网格弯曲，旧批次无法高速复现')
+    if style != b'warpCustom' or any(_number(warp.get(key, 0)) != 4 for key in (b'uOrder', b'vOrder')):
+        raise ValueError('目前仅支持双三次 4×4 自定义网格')
+    if not np.isfinite(controls).all() or np.any(np.ptp(controls.reshape(-1, 2), axis=0) < 1e-7):
+        raise ValueError('自定义网格控制点无效或退化')
+    placed = np.asarray(quad, dtype=np.float64)
+    _homography(placed)
+    # Saved mesh coordinates can use an earlier document's translated frame.
+    # The shared quilt mapper projects its control hull onto the placed quad.
+    return QuiltSpec(controls, np.array([0., 1.]), np.array([0., 1.]), placed,
+                     tuple(native), tuple(canvas), (left, top))
 
 
 def _homography(quad):

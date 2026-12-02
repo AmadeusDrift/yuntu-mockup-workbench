@@ -602,8 +602,8 @@ class NasExports:
         for index, template in enumerate(plan['templates']):
             self._checkpoint()
             service.close()
-            manifest = service.manifest(template)
             state_dir = folder / f'state-{index + 1}'
+            manifest = service.batch_manifest(template, service.saved_manifest_hash(state_dir))
             state_dir.mkdir(exist_ok=True)
             names = by_template[index]
             selected_files = template_files(plan, index) if explicit else files

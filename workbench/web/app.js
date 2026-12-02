@@ -1,7 +1,9 @@
 import {updateExportProgress} from './export-progress.js';
+import {createBatchDeletion} from './batch-delete.js';
+import {createSceneEditing} from './scene-quality.js';
 import {createNextBatch} from './next-batch.js';
 import {createArtworkAdjust} from './artwork-adjust.js';
-import {createTaskQueue, queueDisplayStatus} from './task-queue.js';
+import {createTaskQueue, queueDisplayStatus, preflightMarkup} from './task-queue.js';
 import {createNasExport, splitNotice} from './nas-export.js';
 const app = document.querySelector('#app');
 const $ = (selector) => document.querySelector(selector);
@@ -26,22 +28,26 @@ const isPicked=path=>pickedArtworks().some(p=>artworkKey(p)===artworkKey(path));
 const skippedArtworks=()=>settings.skipped_artworks||[];
 const skippedKeys=()=>new Set(skippedArtworks().map(artworkKey));
 const pickedForExport=()=>{const skipped=skippedKeys();return pickedArtworks().filter(path=>!skipped.has(artworkKey(path)));};
+const sceneEditing=createSceneEditing(()=>{
+  const template=currentTemplate(), scene=editorScenes()[editorSceneIndex];
+  return {settings,scope:placementScope,art:artworkKey(source),get selected(){return pickedArtworks().map(artworkKey);},
+    sceneKey:template&&scene?[template.id,template.digest,scene.id].join('/'):'',
+    fixed:scene?.mode==='fixed',get url(){return samplePage().files.find(item=>item.path===source)?.url;},capabilities:template?.compatibility?.scene_quality?.[scene?.id]};
+});
 const placement=new Proxy({}, {
-  get(_,key){return settings.artwork_placements?.[artworkKey(source)]?.[key]??settings[key];},
+  get(_,key){return sceneEditing.editingValue(key);},
   set(_,key,value){
-    if(placementScope==='selected'){
-      if(!pickedArtworks().length||!isPicked(source)){notify('请勾选印花，并点击其中一张预览后调整',true);return true;}
-      settings.artwork_placements??={};
-      for(const path of pickedArtworks()){
-        const id=artworkKey(path);settings.artwork_placements[id]??={};settings.artwork_placements[id][key]=value;
-      }
-    }else{
-      settings[key]=value;
-      for(const values of Object.values(settings.artwork_placements||{}))delete values[key];
-    }
+    if(!sceneEditing.write(key,value))notify('请先选择要调整的印花和可换图的场景',true);
     return true;
   }
 });
+function paintQualityFields(focusSelector){
+  const scope=$('#scene-scope-fields'),element=$('#scene-quality-fields');
+  if(!element||!scope)return;
+  scope.innerHTML=sceneEditing.scopeFields();
+  element.innerHTML=sceneEditing.fields(escapeHTML);
+  if(focusSelector)(scope.querySelector(focusSelector)||element.querySelector(focusSelector))?.focus({preventScroll:true});
+}
 function pickToolbar(){
   return `<div class="selection-toolbar"><strong>已勾选 ${pickedArtworks().length} 张</strong><button data-action="pick-page" data-edit>勾选当前页</button><button data-action="pick-clear" data-edit>清空勾选</button></div>`;
 }
@@ -49,7 +55,7 @@ function exportScope(){
   return `<label class="export-scope">套图范围<select data-setting="export_scope" data-edit>${options([['all','全部印花'],['selected',`仅勾选的印花（${pickedForExport().length} 张）`]],settings.export_scope||'all')}</select></label>`;
 }
 function selectionControls(){
-  return `<div class="selection-controls">${pickToolbar()}${renderOverviewQuickControls()}<label>位置调整范围<select data-placement-scope data-edit>${options([['all','全部印花'],['selected','仅选中印花']],placementScope)}</select></label></div>`;
+  return `<div class="selection-controls">${pickToolbar()}${renderOverviewQuickControls()}</div>`;
 }
 let customSize = {width:1254,height:1254}, lastTaskSignature = '';
 let initialized = false, busyRequest = false, connected = false, catalogSignature = '', previewSignature = '', toastTimer;
@@ -101,9 +107,10 @@ const nextBatch=createNextBatch({snapshot:batchBody,templates:()=>state.template
   submitted:job=>{notify('已加入套图队列');showProgress(job.cloudId||job.id);}});
 const nasExport = createNasExport({state:()=>state, request, renderPage, refresh, notify, escapeHTML, icon,
   sync:()=>page==='queue'?taskQueue.sync():updateLocks()});
+const batchDeletion = createBatchDeletion({request,refresh,notify,escapeHTML});
 const taskQueue = createTaskQueue({state:()=>state, current:()=>({id:selectedId,output,settings}), nasExport, renderPage,
   locked:()=>!connected||busyRequest||!!window.workbenchUpdateInstalling,
-  choose, request, refresh, notify, escapeHTML, icon, showProgress});
+  choose, request, refresh, notify, escapeHTML, icon, showProgress, batchDeletion});
 const artworkAdjust = createArtworkAdjust({request,choose,notify,refresh,state:()=>state,connected:()=>connected&&!busyRequest&&!editorFlight&&!editorRecovering});
 const blocked = () => !!window.workbenchUpdateInstalling || !connected || activeStatuses.includes(state.task?.status) || busyRequest || !!editorFlight || editorRecovering;
 const artworkBlocked = () => !!window.workbenchUpdateInstalling || !connected || busyRequest || (activeStatuses.includes(state.task?.status)&&!['editor','preview'].includes(state.task?.kind));
@@ -253,10 +260,11 @@ function revealSampleThumbnail(){
 function updateSampleSelection(){
   const label=$('.preview-selected strong');if(label){label.textContent=source.split(/[\\/]/).pop()||'还没有选择印花';label.title=source;}
   document.querySelectorAll('[data-artwork]').forEach(button=>{const selected=button.dataset.artwork===source;button.classList.toggle('selected',selected);button.setAttribute('aria-pressed',String(selected));const check=button.querySelector('.artwork-check');if(check&&!selected)check.remove();});
-  paintSampleNavigator();paintEditor();paintPreviewStatus();updateWorkflow();
+  paintSampleNavigator();paintQualityFields();paintEditor();paintPreviewStatus();updateWorkflow();
 }
 function selectSample(path,index=artworkIndices.get(path)??-1){
   const changed=source!==path;
+  if(changed)sceneEditing.closePicker();
   source=path;sampleIndex=index;sampleTargetIndex=index;sampleRequest++;sampleLoading=false;
   if(changed)showPreviewView('scenes');
   updateSampleSelection();observeEditor();
@@ -362,7 +370,13 @@ function editorKey(){
 function previewSceneSettings(){return currentTemplate()?scenesFor(currentTemplate()).map(({id,mode,targets,artwork_roles})=>({id,mode,targets,artwork_roles:artwork_roles||{}})):[];}
 function templateIdentity(){const template=currentTemplate();return [selectedId,template?.digest,template?.signature,previewSceneSettings()];}
 function previewSettings(){const {output_layout,flat_naming,...renderSettings}=settings;return renderSettings;}
-function pixelSettings(value=previewSettings()){value={...value,...value.artwork_placements?.[artworkKey(source)]};return Object.fromEntries(Object.keys(value).sort().filter(key=>!['naming','input_layout','input_exclude','artwork_placements','selected_artworks','export_scope'].includes(key)).map(key=>[key,value[key]]));}
+function pixelSettings(value=previewSettings()){
+  const art=artworkKey(source), scenes=value.artwork_scene_placements?.[art];
+  value={...value,...value.artwork_placements?.[art]};
+  delete value.artwork_scene_placements;
+  if(scenes&&Object.keys(scenes).length)value.artwork_scene_placements=scenes;
+  return Object.fromEntries(Object.keys(value).sort().filter(key=>!['naming','input_layout','input_exclude','artwork_placements','selected_artworks','export_scope'].includes(key)).map(key=>[key,value[key]]));
+}
 function currentPreviewKey(allScenes=false){return JSON.stringify([templateIdentity(),source.trim()||input.trim(),allScenes?null:editorSceneIndex,pixelSettings()]);}
 function makeEditorDesired(interactive=false,allScenes=false){
   const body={id:selectedId,source:source.trim()||input.trim(),settings:structuredClone(previewSettings()),draft:interactive};
@@ -371,7 +385,7 @@ function makeEditorDesired(interactive=false,allScenes=false){
 }
 function renderPlacementEditor(){
   const scenes=editorScenes();if(editorSceneIndex>=scenes.length)editorSceneIndex=0;
-  return `<section class="placement-editor" aria-label="印花位置编辑"><div class="placement-editor-heading"><h3>拖动与缩放印花</h3><button data-action="load-editor" data-edit>${editorEnabled?'重新加载母稿':'加载印花编辑'}</button></div><p class="field-help">左侧方框用于定位印花，成品构图以右侧场景预览为准。</p><label>编辑并预览场景<select id="editor-scene" data-edit>${scenes.map((scene,i)=>`<option value="${i}" ${i===editorSceneIndex?'selected':''}>${escapeHTML(scene.name)}${scene.mode==='fixed'?' · 固定场景':''}</option>`).join('')}</select></label><div id="placement-stage" class="placement-stage" tabindex="0" role="group" aria-label="拖动印花调整位置，方向键微调"><canvas id="placement-canvas"></canvas><span class="placement-center" aria-hidden="true"></span><div id="placement-bounds" class="placement-bounds" hidden></div><button type="button" class="placement-resize" data-resize-artwork aria-label="拖动等比缩放印花" title="拖动等比缩放" data-edit hidden></button><p id="placement-placeholder">${editorEnabled?'正在准备母稿…':'加载印花后，可直接拖动调整位置'}</p></div><p id="placement-status" class="field-help" role="status"></p><div class="placement-controls">${[['scale','缩放',10,300],['offset_x','水平位置',-100,100],['offset_y','垂直位置',-100,100]].map(([key,label,min,max])=>`<label>${label} · %<div><input type="range" min="${min}" max="${max}" step="0.1" value="${placement[key]}" data-placement="${key}" aria-label="${label}" data-edit><input type="number" min="${min}" max="${max}" step="0.1" value="${placement[key]}" data-placement="${key}" aria-label="${label}百分比" data-edit></div></label>`).join('')}</div><div class="placement-actions"><button data-action="placement-center" data-edit>居中</button><button data-action="placement-reset" data-edit>重置位置与缩放</button></div><p class="field-help">拖动图案移动，拖动右下角等比缩放。停止调整后，按所选预览模式更新右侧效果。位置与缩放按所选范围生效，适用于本批次所选模板。</p></section>`;
+  return `<section class="placement-editor" aria-label="印花位置编辑"><div class="placement-editor-heading"><h3>拖动与缩放印花</h3><button data-action="load-editor" data-edit>${editorEnabled?'重新加载母稿':'加载印花编辑'}</button></div><p class="field-help">左侧方框用于定位印花，成品构图以右侧场景预览为准。</p><div class="quality-context"><label>编辑场景<select id="editor-scene" data-edit>${scenes.map((scene,i)=>`<option value="${i}" ${i===editorSceneIndex?'selected':''}>${escapeHTML(scene.name)}${scene.mode==='fixed'?' · 固定场景':''}</option>`).join('')}</select></label><div id="scene-scope-fields">${sceneEditing.scopeFields()}</div></div><div id="placement-stage" class="placement-stage" tabindex="0" role="group" aria-label="拖动印花调整位置，方向键微调"><canvas id="placement-canvas"></canvas><span class="placement-center" aria-hidden="true"></span><div id="placement-bounds" class="placement-bounds" hidden></div><button type="button" class="placement-resize" data-resize-artwork aria-label="拖动等比缩放印花" title="拖动等比缩放" data-edit hidden></button><p id="placement-placeholder">${editorEnabled?'正在准备母稿…':'加载印花后，可直接拖动调整位置'}</p></div><p id="placement-status" class="field-help" role="status"></p><div class="placement-controls">${[['scale','缩放',10,300],['offset_x','水平位置',-100,100],['offset_y','垂直位置',-100,100]].map(([key,label,min,max])=>`<label>${label} · %<div><input type="range" min="${min}" max="${max}" step="0.1" value="${placement[key]}" data-placement="${key}" aria-label="${label}" data-edit><input type="number" min="${min}" max="${max}" step="0.1" value="${placement[key]}" data-placement="${key}" aria-label="${label}百分比" data-edit></div></label>`).join('')}</div><div class="placement-actions"><button data-action="placement-center" data-edit>居中</button><button data-action="placement-reset" data-edit>重置位置与缩放</button></div><p class="field-help">拖动图案移动，拖动右下角等比缩放。停止调整后，右侧会更新成品预览。</p><div id="scene-quality-fields">${sceneEditing.fields(escapeHTML)}</div></section>`;
 }
 function paintEditor(activeField=document.activeElement){
   document.querySelectorAll('[data-placement]').forEach(field=>{if(field!==activeField)field.value=placement[field.dataset.placement];});
@@ -383,7 +397,7 @@ function paintEditor(activeField=document.activeElement){
   const reload=$('[data-action="load-editor"]');if(reload)reload.textContent=editorEnabled?'重新加载母稿':'加载印花编辑';
   $('#placement-bounds').hidden=!ready;
   $('[data-resize-artwork]').hidden=!ready;
-  $('#placement-status').textContent=editorScenes()[editorSceneIndex]?.mode==='fixed'?'固定场景 · 没有可移动的印花层':editorPending||editorFlight?'正在更新效果 · 可继续拖动、缩放和切换印花':ready?'全批统一参数 · 拖动时快速预览，停止后自动精修':'';
+  $('#placement-status').textContent=editorScenes()[editorSceneIndex]?.mode==='fixed'?'固定场景 · 没有可移动的印花层':editorPending||editorFlight?'正在更新效果 · 可继续拖动、缩放和切换印花':ready?sceneEditing.scopeLabel()+' · 停止拖动后自动精修':'';
   if(!ready)return;
   const b=editorBase,w=b.stage_width,h=b.stage_height,s=placement.scale/100;
   stage.style.aspectRatio=`${w} / ${h}`;stage.style.width=`min(100%, ${400*w/h}px)`;
@@ -539,7 +553,7 @@ function renderWorkbench() {
         <p id="template-no-match" class="field-help" hidden>没有匹配的模板，换个关键词试试。</p>`:empty('先导入一个 PSD 模板','导入后会自动识别场景和可替换的印花图层。',`<button class="primary" data-action="import" data-edit>${icon('plus')} 选择 PSD 文件</button>`)}
     </div>
     <div class="step-panel" data-step-panel="2" ${workflowStep!==2?'hidden':''}><div class="panel-heading"><div><h2>选择印花素材</h2><p>选择印花文件夹，可勾选其中几张单独套图。</p></div></div>${pathPicker('input-path','input',input,'选择印花所在文件夹','choose-input')}<details class="import-options" id="import-options" ${importOptionsOpen?'open':''}><summary>印花读取规则 <small>${settings.input_layout==='folders'?'按文件夹分款':'每张图片单独一款'}</small></summary><div class="import-rules"><label>文件夹组织<select data-setting="input_layout" data-edit>${options([['folders','按子文件夹分款 · 每张印花独立一套'],['flat','每张图片单独一款']],settings.input_layout||'folders')}</select></label><label>排除文件名关键词 · 逗号分隔<input id="input-exclude" value="${attr((settings.input_exclude||[]).join('，'))}" placeholder="留空则读取所有图片" data-edit></label><small>分款模式：款式文件夹 / 印花名称 / 01、02…；根目录的散图仍各自一款。排除规则同时用于列表和批量导出。</small></div></details><label class="search-control artwork-search">${icon('search')}<input type="search" id="artwork-search" value="${attr(artworkSearch)}" placeholder="搜索印花名称或目录" aria-label="搜索印花" maxlength="500" data-edit></label><div id="artwork-browser" aria-busy="${artworkLoading}">${renderArtworks()}</div></div>
-    <div class="step-panel" data-step-panel="3" ${workflowStep!==3?'hidden':''}><div class="panel-heading"><div><h2>确认印花效果</h2><p>可勾选一个或多个印花单独调整位置；当前场景自动更新。</p></div></div>${renderSampleNavigator()}${renderPlacementEditor()}${fitControls()}<div class="placement-tip">完整放入会保留全部图案；铺满可能裁切。手动角度叠加在所选方向上，正值顺时针、负值逆时针。</div></div>
+    <div class="step-panel" data-step-panel="3" ${workflowStep!==3?'hidden':''}><div class="panel-heading"><div><h2>确认印花效果</h2><p>选一张印花查看成品，再按需要调整构图。</p></div></div>${renderSampleNavigator()}${renderPlacementEditor()}${fitControls()}<div class="placement-tip">完整放入会保留全部图案；铺满可能裁切。手动角度叠加在所选方向上，正值顺时针、负值逆时针。</div></div>
     <div class="step-panel" data-step-panel="4" ${workflowStep!==4?'hidden':''}>
       <div class="panel-heading"><h2>导出设置</h2></div>
       ${nasExport.controls('workbench',chosenTemplates(),`      <label class="field-label" for="output-path">保存到</label>
@@ -549,6 +563,7 @@ function renderWorkbench() {
       ${state.templates.filter(t=>selectedIds.has(t.id)&&batchCompatibilityBlocked(t)).map(t=>`<p class="notice warning">${escapeHTML(templateName(t))} 需要处理兼容问题；请返回第一步查看该模板。</p>`).join('')}
       ${renderNaming()}
       ${renderAdvanced()}
+      <div class="batch-inspection"><button type="button" data-action="batch-preflight" data-edit>检查本批素材</button><div id="batch-inspection" role="status" aria-live="polite"></div></div>
     </div>
   </section><aside class="preview-panel ${nasPreview&&nasExport.tab==='links'?'show-nas-links':''}" aria-label="效果预览"><div class="preview-header"><div><h2>${workflowStep===4?'本批预览':'效果预览'}</h2><small>${template?escapeHTML(templateName(template)):'先选择一个模板'}</small></div>${nasPreview?nasExport.previewTabs():`<span class="badge">${template?scenesFor(template).filter(s=>s.mode!=='skip').length:0} 个场景</span>`}</div>${nasPreview?'<section id="nas-links" aria-label="产品图片链接"></section>':''}<div class="preview-selected"><span class="field-label">当前印花</span><strong title="${attr(source)}">${source?escapeHTML(source.split(/[\\/]/).pop()):'还没有选择印花'}</strong><button data-action="choose-image" data-edit>${icon('image')} 另选图片</button></div>${template&&!selectedIds.has(template.id)?'<p class="preview-scope">当前预览的模板未加入本批导出，请返回第一步勾选。</p>':selectedIds.size>1?'<p class="preview-scope">这里预览当前模板。已选择多个模板，请分别点击模板检查效果。</p>':''}${renderCompatibility(template)}${renderOverviewControls()}<div id="preview-content">${renderPreviews()}</div><div class="preview-tools"><small>点击图片放大 · 左右方向键切换</small>${renderPreviewModes()}</div></aside></div>
   <footer class="workflow-footer"><div class="batch-summary" id="workflow-summary" aria-live="polite"></div><div class="workflow-actions">${workflowStep>1?`<button data-step-target="${workflowStep-1}">上一步</button>`:''}${workflowStep<4?`<button class="primary" data-next-step="${workflowStep+1}">下一步：${['','选择模板','选择印花','确认效果','批量导出'][workflowStep+1]} ${icon('arrow')}</button>`:`<button class="enqueue-button" data-action="enqueue" data-needs-artworks data-edit>${icon('plus')} 加入队列</button><button class="primary export-button" data-action="batch" data-needs-artworks data-edit>${icon('download')} 开始批量导出</button>`}</div></footer></div>`;
@@ -557,6 +572,17 @@ function filterTemplates() {
   let visible=0;document.querySelectorAll('[data-template-name]').forEach(card=>{card.hidden=!card.dataset.templateName.includes(templateSearch.trim().toLowerCase());if(!card.hidden)visible++;});
   if($('#template-no-match'))$('#template-no-match').hidden=visible>0;
 }
+let inspectedBatch=null, inspectingBatch=null, inspectionGeneration=0;
+function inspectionKey(){
+  return JSON.stringify([batchBody(),chosenTemplates().map(t=>[t.digest,t.compatibility?.key,batchScenes(t).map(s=>[s.id,s.mode,s.targets])])]);
+}
+function paintBatchInspection(){
+  const target=$('#batch-inspection');if(!target||workflowStep!==4)return;
+  const key=(inspectedBatch||inspectingBatch)?inspectionKey():null;
+  if(inspectedBatch&&inspectedBatch.key!==key)inspectedBatch=null;
+  const markup=inspectedBatch?preflightMarkup(inspectedBatch.report,escapeHTML):inspectingBatch===key&&key?'正在检查模板、印花和图位…':'';
+  if(target.innerHTML!==markup)target.innerHTML=markup;
+}
 function batchBody(){
   const templates=chosenTemplates();
   const scene_selection=Object.fromEntries(templates.filter(t=>batchSceneSelection.has(t.id)).map(t=>[t.id,batchScenes(t).map(scene=>scene.id)]));
@@ -564,6 +590,7 @@ function batchBody(){
 }
 function updateWorkflow() {
   if(page!=='workbench')return;
+  paintBatchInspection();
   const templates=chosenTemplates();
   const totalScenes=templates.reduce((sum,t)=>sum+batchScenes(t).length,0);
   const sceneSummary=$('#batch-scenes-summary');
@@ -654,13 +681,48 @@ function renderTemplates() {
   return heading('模板管理','将 PSD 作为模板导入，逐场景确认印花位置。', '<button class="primary" data-action="import" data-edit>＋ 导入 PSD</button>') + (state.templates.length ? `<div class="catalog-grid">${state.templates.map(t=>`<article class="card catalog-tile"><div class="catalog-cover">${t.scenes?.find(s=>s.thumbnail)?`<img src="${attr(t.scenes.find(s=>s.thumbnail).thumbnail)}" alt="${attr(t.name)} 场景缩略图" loading="lazy">`:'PSD 模板'}</div><h3>${escapeHTML(t.name)}</h3><p title="${attr(t.path)}">${escapeHTML(t.path)}</p><footer><span class="badge">${t.scenes?.length||0} 个场景 · ${t.compatibility?.status==='blocked'?'暂不能套图':t.compatibility?.status==='ready'?'检查通过':t.compatibility?.status==='review'?'需核对效果':'待检查'}</span><div class="actions"><button data-open-template="${attr(t.id)}">配置</button><button class="text error-text" data-remove-template="${attr(t.id)}" data-edit>移除</button></div></footer>${t.warnings?.length?`<p class="field-help error-text">有 ${t.warnings.length} 条扫描提示，打开配置查看。</p>`:''}</article>`).join('')}</div>` : `<section class="card">${empty('导入第一个模板','支持一次选择多个 PSD 文件，导入后会自动扫描场景和候选印花。','<button class="primary" data-action="import" data-edit>选择 PSD 文件</button>')}</section>`);
 }
 function historyPath(h) { return h.path || h.manifest || h.manifest_path || ''; }
+function failedRetryAction(h,index){
+  if(!h.counts?.failed || h.kind&&h.kind!=='flat_batch' || h.contract_batch_id || !historyPath(h))return '';
+  return '<button type="button" data-retry-failed="'+index+'" data-edit>仅重跑失败项</button>';
+}
+function failureDetails(h){
+  const rows=h.failure_samples||[];
+  if(!rows.length)return '';
+  return '<details><summary>查看失败原因</summary>'+rows.map(row=>'<p>'+escapeHTML(row.source)+' · '+escapeHTML(row.error)+'</p>').join('')+'</details>';
+}
+function renderHistoryRow(h,i) {
+  const path=historyPath(h);
+  const complete=['done','已完成'].includes(h.status);
+  const name=escapeHTML(h.name||h.id||`批次 ${i+1}`);
+  const directory=escapeHTML(h.nas?.sourceDirectory||h.output||path);
+  const date=h.created||h.created_at;
+  const status=escapeHTML(h.nas?nasExport.label(h.nas):statusLabel(h.status||'saved'));
+  const counts=h.counts?`成功 ${escapeHTML(h.counts.success||0)} · 失败 ${escapeHTML(h.counts.failed||0)}`:
+    `${escapeHTML(h.completed??h.progress??'—')} / ${escapeHTML(h.total??'—')}`;
+  const open=path?`<button data-result-path="${attr(path)}">打开结果</button>`:'';
+  const resume=`<button data-resume="${i}" data-edit ${path?'':'disabled'}>${complete?'检查并续跑':'继续批次'}</button>`;
+  const cleanup=batchDeletion.button(h);
+  const more=cleanup?`<details class="history-more"><summary>更多</summary>${cleanup}</details>`:'';
+  return `<tr><td><strong>${name}</strong><div class="path-text muted">${directory}</div>${date?`<small>${formatTime(date)}</small>`:''}</td>
+    <td><span class="badge ${complete?'success':''}">${status}</span></td><td>${counts}${failureDetails(h)}</td>
+    <td><div class="history-actions">${failedRetryAction(h,i)}${h.nas?nasExport.actions(h.nas):open+resume}${more}</div></td></tr>`;
+}
 function renderHistory() {
-  return heading('批次记录','查看已有批次，继续尚未完成的导出。') + `<section class="card">${state.history.length?`<div class="table-scroll"><table><thead><tr><th>批次 / 保存位置</th><th>状态</th><th>处理结果</th><th>操作</th></tr></thead><tbody>${state.history.map((h,i)=>`<tr><td><strong>${escapeHTML(h.name||h.id||`批次 ${i+1}`)}</strong><div class="path-text muted">${escapeHTML(h.nas?.sourceDirectory||h.output||historyPath(h))}</div>${h.created||h.created_at?`<small>${formatTime(h.created||h.created_at)}</small>`:''}</td><td><span class="badge ${['done','已完成'].includes(h.status)?'success':''}">${escapeHTML(h.nas?nasExport.label(h.nas):statusLabel(h.status||'saved'))}</span></td><td>${h.counts?`成功 ${escapeHTML(h.counts.success||0)} · 失败 ${escapeHTML(h.counts.failed||0)}`:`${escapeHTML(h.completed??h.progress??'—')} / ${escapeHTML(h.total??'—')}`}</td><td><div class="history-actions">${h.nas?nasExport.actions(h.nas):`${historyPath(h)?`<button data-result-path="${attr(historyPath(h))}">打开结果</button>`:''}<button data-resume="${i}" data-edit ${historyPath(h)?'':'disabled'}>${['done','已完成'].includes(h.status)?'检查并续跑':'继续批次'}</button>`}</div></td></tr>`).join('')}</tbody></table></div>`:empty('还没有批次记录','开始批量套图后，记录会显示在这里。中断的批次可以继续处理。')}</section>`;
+  const rows = state.history.map(renderHistoryRow).join('');
+  const table = '<div class="table-scroll"><table><thead><tr><th>批次 / 保存位置</th><th>状态</th><th>处理结果</th><th>操作</th></tr></thead><tbody>'+rows+'</tbody></table></div>';
+  return heading('批次记录','查看已有批次，继续尚未完成的导出。')+
+    '<section class="card">'+(rows?table:empty('还没有批次记录','开始批量套图后，记录会显示在这里。中断的批次可以继续处理。'))+'</section>';
+}
+let archivedCaches=null;
+function archiveControls(){
+  if(archivedCaches===null)return '<button data-cache-list>查看归档</button>';
+  const rows=archivedCaches.map(item=>'<li><span>'+escapeHTML(item.name)+' · '+bytes(item.bytes)+'</span><button data-cache-restore="'+attr(item.key)+'" data-edit>恢复</button><button data-cache-purge="'+attr(item.key)+'" data-edit>删除归档</button></li>').join('');
+  return '<button data-cache-collapse>收起归档</button>'+(rows?'<ul class="cache-archive-list">'+rows+'</ul>':'<small>暂无已归档的模板缓存</small>');
 }
 function renderCache() {
   const cache = state.cache || {}, used = Number(cache.bytes)||0, quota = Number(cache.limit_bytes)||0;
   const percent = quota ? Math.min(100, used/quota*100) : 0;
-  return heading('缓存管理','复用已处理的模板，加快下一次预览和导出。') + `<section class="card"><header><h2>本地缓存空间</h2><span class="badge">${cache.entries?.length||0} 项</span></header><div class="card-body"><div class="cache-overview"><div><div class="cache-amount">${bytes(used)} <small>/ ${bytes(quota)}</small></div><progress value="${percent}" max="100" aria-label="缓存使用比例"></progress><p>超过容量时，优先清理最近较少使用的缓存。</p></div><div><label for="cache-limit">缓存容量上限 · GB</label><div class="field-row"><input type="number" id="cache-limit" min="0.1" max="1000" step="0.1" value="${quota?(quota/1073741824).toFixed(1):'10'}" data-edit><button data-action="cache-limit" data-edit>保存上限</button></div></div></div><div class="cache-actions"><small>清理会保留正在使用的缓存。下次使用模板时可重新生成。</small><button class="danger-outline" data-action="cache-clean" data-edit>清理未使用缓存</button></div></div></section><section class="card cache-table"><header><h2>缓存项目</h2></header>${cache.entries?.length?`<div class="table-scroll"><table><thead><tr><th>模板</th><th>占用</th><th>最近使用</th><th>状态</th></tr></thead><tbody>${cache.entries.map(e=>`<tr><td>${escapeHTML(e.name||e.key)}</td><td>${bytes(e.bytes)}</td><td>${formatTime(e.last_used)}</td><td><span class="badge ${e.active?'active':''}">${e.active?'使用中':'可清理'}</span></td></tr>`).join('')}</tbody></table></div>`:empty('暂无缓存','预览或批量处理模板后，这里会显示缓存占用。')}</section>`;
+  return heading('缓存管理','复用已处理的模板，加快下一次预览和导出。') + `<section class="card"><header><h2>本地缓存空间</h2><span class="badge">${cache.entries?.length||0} 项</span></header><div class="card-body"><div class="cache-overview"><div><div class="cache-amount">${bytes(used)} <small>/ ${bytes(quota)}</small></div><progress value="${percent}" max="100" aria-label="缓存使用比例"></progress><p>超过容量时，优先清理最近较少使用的缓存。</p></div><div><label for="cache-limit">缓存容量上限 · GB</label><div class="field-row"><input type="number" id="cache-limit" min="0.1" max="1000" step="0.1" value="${quota?(quota/1073741824).toFixed(1):'10'}" data-edit><button data-action="cache-limit" data-edit>保存上限</button></div></div></div><div class="cache-actions"><small>清理会保留正在使用的缓存。下次使用模板时可重新生成。</small><button class="danger-outline" data-action="cache-clean" data-edit>清理未使用缓存</button></div></div></section><section class="card cache-table"><header><h2>缓存项目</h2></header>${cache.entries?.length?`<div class="table-scroll"><table><thead><tr><th>模板</th><th>占用</th><th>最近使用</th><th>状态</th><th>操作</th></tr></thead><tbody>${cache.entries.map(e=>`<tr><td>${escapeHTML(e.name||e.key)}</td><td>${bytes(e.bytes)}</td><td>${formatTime(e.last_used)}</td><td><span class="badge ${e.active?'active':''}">${e.active?'使用中':'可清理'}</span></td><td>${e.active?'—':'<button data-cache-archive="'+attr(e.key)+'" data-edit>归档</button>'}</td></tr>`).join('')}</tbody></table></div>`:empty('暂无缓存','预览或批量处理模板后，这里会显示缓存占用。')}<div class="cache-archive-actions">${archiveControls()}</div></section>`;
 }
 function formatTime(value) { if (!value) return '—'; const date = new Date(typeof value==='number'?value*1000:value); return Number.isNaN(date.getTime())?escapeHTML(value):escapeHTML(date.toLocaleString('zh-CN',{hour12:false})); }
 function statusLabel(status) { return {idle:'准备就绪',running:'处理中',paused:'已暂停',stopping:'正在停止',done:'已完成',failed:'处理失败',saved:'已保存',stopped:'已停止',interrupted:'已中断'}[status]||status; }
@@ -708,8 +770,12 @@ function updateLocks() {
   artworkAdjust.locks();
   if(page==='queue') taskQueue.sync();
   const batchBlocked=chosenTemplates().some(t=>!batchScenes(t).length||batchCompatibilityBlocked(t));
-  $('#placement-stage')?.classList.toggle('locked',editorBlocked());
+  const fixed=editorScenes()[editorSceneIndex]?.mode==='fixed';
+  $('#placement-stage')?.classList.toggle('locked',editorBlocked()||fixed);
   document.querySelectorAll('[data-edit]').forEach(element => {
+    if(fixed&&(element.dataset.placement||element.hasAttribute('data-resize-artwork')||['placement-center','placement-reset','load-editor'].includes(element.dataset.action))){
+      element.disabled=true;return;
+    }
     if(element.dataset.action==='import'){element.disabled=!canImportPSD();return;}
     if(element.hasAttribute('data-overview-current')||element.dataset.action==='overview-invert-page'){
       element.disabled=artworkBlocked()||(element.hasAttribute('data-overview-current')?!source:artworkLoading||sampleLoading||!samplePage().files.length);
@@ -772,10 +838,14 @@ async function choose(kind) {
 }
 function persistPreferences(snapshot=settings){
   clearTimeout(preferenceTimer);
-  const body={...nasExport.preferences(),input:input.trim(),remember_output:rememberOutput,settings:structuredClone(snapshot),limit:Number(limit)};
+  const body={...nasExport.preferences(),input:input.trim(),remember_output:rememberOutput,placement_scope:placementScope,settings:structuredClone(snapshot),limit:Number(limit)};
   if(output.trim()||outputPathEdited)body.output=output.trim();
   preferenceRequest=preferenceRequest.catch(()=>{}).then(()=>request('/api/preferences',body));
   return preferenceRequest;
+}
+function saveFinishedEdit(){
+  try{validateSettings();}catch(error){notify(error.message,true);return;}
+  persistPreferences().catch(error=>notify('设置未能保存：'+error.message,true));
 }
 function savePreferences() {
   clearTimeout(preferenceTimer);
@@ -898,7 +968,20 @@ async function handleAction(name) {
     if (name==='artworks-prev') await loadArtworks(Math.max(0,artworkOffset-artworkPageSize()),false,true);
     if (name==='artworks-next') await loadArtworks(artworkOffset+artworkPageSize(),false,true);
     if (name==='save-template') { busyRequest=true; updateLocks(); await saveTemplate(); await refresh(); renderPage(); notify('场景设置已保存'); }
-    if (name==='batch'||name==='enqueue') {
+    if (name==='batch'||name==='enqueue'||name==='batch-preflight') {
+      if(name==='batch-preflight'){
+        if([...selectedIds].some(id=>dirty.has(id)))throw new Error('请先保存所选模板的场景设置');
+        const body=batchBody(),key=inspectionKey(), generation=++inspectionGeneration;
+        inspectingBatch=key;inspectedBatch=null;paintBatchInspection();
+        try{
+          const report=await request('/api/batch/preflight',body);
+          if(generation===inspectionGeneration&&key===inspectionKey())inspectedBatch={key,report};
+        }finally{
+          if(generation===inspectionGeneration)inspectingBatch=null;
+          paintBatchInspection();
+        }
+        return;
+      }
       validateSettings(); if(!selectedIds.size) throw new Error('请至少勾选一个套图模板。');
       if(!input.trim())throw new Error('请选择印花文件夹。');
       if(!output.trim())throw new Error('请选择本地导出文件夹。');
@@ -933,7 +1016,17 @@ async function handleAction(name) {
 app.addEventListener('submit',event=>{
   if(event.target.id==='queue-form'){event.preventDefault();if(!event.target.querySelector('[type="submit"]').disabled)taskQueue.act('add');}
 });
+app.addEventListener('toggle',event=>{
+  if(event.target.hasAttribute?.('data-quality-details'))sceneEditing.setOpen(event.target.open);
+},true);
 app.addEventListener('click', async (event)=> {
+  const image=event.target.closest('[data-quality-image]');
+  if(image&&!editorBlocked()){
+    const rect=image.getBoundingClientRect();
+    sceneEditing.setPoint(0,(event.clientX-rect.left)/rect.width);
+    sceneEditing.setPoint(1,(event.clientY-rect.top)/rect.height);
+    paintQualityFields('[data-quality-next]');return;
+  }
   const draftAction=event.target.closest('[data-draft-action]');
   if(draftAction){if(!draftAction.matches(':disabled'))await nextBatch.act(draftAction.dataset.draftAction);return;}
   const transfer=event.target.closest('[data-transfer-id],[data-transfer-action]');
@@ -973,6 +1066,36 @@ app.addEventListener('click', async (event)=> {
     return;
   }
   const button=event.target.closest('button'); if(!button||button.disabled) return;
+  if(button.matches('[data-cache-list],[data-cache-collapse],[data-cache-archive],[data-cache-restore],[data-cache-purge]')){
+    try{
+      if(button.hasAttribute('data-cache-collapse'))archivedCaches=null;
+      else{
+        let action='archives',key;
+        for(const [field,operation] of [['cacheArchive','archive'],['cacheRestore','restore'],['cachePurge','purge']]){
+          if(button.dataset[field]){action=operation;key=button.dataset[field];break;}
+        }
+        if(action==='purge'&&!window.confirm('永久删除这份已归档的模板缓存？下次使用需要重新解析 PSD。'))return;
+        const result=await request('/api/cache',{action,key});archivedCaches=result.archives;
+        if(action!=='archives')await refresh();
+      }
+      if(page==='cache')renderPage();
+    }catch(error){notify(error.message,true);}
+    return;
+  }
+  if(button.closest('#scene-quality-fields,#scene-scope-fields')&&!editorBlocked()){
+    let refresh=false,focus='[data-placement-scope]';
+    if(button.dataset.qualityPick){sceneEditing.start(button.dataset.qualityPick);focus='[data-quality-coord]';}
+    else if(button.hasAttribute('data-quality-cancel'))sceneEditing.closePicker();
+    else if(button.hasAttribute('data-quality-next')){
+      try{refresh=sceneEditing.next();focus=refresh?'[data-quality-pick]':'[data-quality-coord]';}
+      catch(error){notify(error.message,true);return;}
+    }
+    else if(button.hasAttribute('data-quality-inherit')){sceneEditing.clear(sceneEditing.positionKeys);refresh=true;}
+    else if(button.hasAttribute('data-quality-auto')){sceneEditing.clear(['attachment_points','stake_point'],'scene');refresh=true;}
+    else if(button.hasAttribute('data-quality-reset')){sceneEditing.clear(['acrylic','acrylic_width','match_hanging']);refresh=true;}
+    if(refresh){saveFinishedEdit();queueEditorPreview(false);}
+    paintQualityFields(focus);paintEditor();return;
+  }
   if(button.dataset.queue){event.preventDefault();await taskQueue.act(button.dataset.queue,button.dataset.job);return;}
   if(button.dataset.resultPath){try{await request('/api/open-output',{path:button.dataset.resultPath});}catch(error){notify(error.message,true);}return;}
   if(button.dataset.stepTarget || button.dataset.nextStep) {
@@ -1003,6 +1126,11 @@ app.addEventListener('click', async (event)=> {
   else if(button.dataset.removeTemplate) {
     const template=state.templates.find(t=>t.id===button.dataset.removeTemplate);
     if(confirm(`从模板库移除“${template?.name||'此模板'}”？PSD 原文件会保留。`)) await action('/api/remove-template',{id:button.dataset.removeTemplate},'已从模板库移除');
+  }
+  else if(button.dataset.deleteBatch) await batchDeletion.open(button.dataset.deleteBatch);
+  else if(button.hasAttribute('data-retry-failed')){
+    const h=state.history[Number(button.dataset.retryFailed)];
+    await action('/api/batch/retry-failed',{path:historyPath(h)},'正在补跑失败项');
   }
   else if(button.dataset.resume!==undefined) { const history=state.history[Number(button.dataset.resume)]; await action('/api/resume',{path:historyPath(history)},'正在继续批次'); }
   else if(button.dataset.image) {
@@ -1061,8 +1189,8 @@ app.addEventListener('change',async (event)=> {
     else delete settings.flat_naming;
     renderPage();savePreferences();return;
   }
-  if(field.dataset.placement){field.value=placement[field.dataset.placement];queueEditorPreview(false);return;}
-  if(field.id==='editor-scene'){editorSceneIndex=Number(field.value);observeEditor();return;}
+  if(field.dataset.placement){field.value=placement[field.dataset.placement];saveFinishedEdit();paintQualityFields();queueEditorPreview(false);return;}
+  if(field.id==='editor-scene'){editorSceneIndex=Number(field.value);sceneEditing.closePicker();paintQualityFields();paintEditor();updateLocks();observeEditor();return;}
   if(field.dataset.setting&&!['input_layout','input_exclude','export_scope'].includes(field.dataset.setting))queueEditorPreview(false);
   if(field.dataset.namingMode) {
     const key=field.dataset.namingMode,custom=field.value==='custom';
@@ -1086,7 +1214,24 @@ app.addEventListener('change',async (event)=> {
     renderPage();savePreferences();return;
   }
   if(field.dataset.pickArtwork){const paths=pickedArtworks().filter(p=>artworkKey(p)!==artworkKey(field.dataset.pickArtwork));if(field.checked)paths.push(field.dataset.pickArtwork);settings.selected_artworks=paths;renderPage();savePreferences();return;}
-  if(field.hasAttribute('data-placement-scope')){placementScope=field.value;if(placementScope==='selected'&&pickedArtworks().length&&!isPicked(source))selectSample(pickedArtworks()[0]);renderPage();paintEditor();savePreferences();return;}
+  if(field.hasAttribute('data-placement-scope')){
+    placementScope=field.value;sceneEditing.closePicker();
+    if(placementScope==='selected'&&pickedArtworks().length&&!isPicked(source))selectSample(pickedArtworks()[0]);
+    saveFinishedEdit();paintQualityFields('[data-placement-scope]');paintEditor();return;
+  }
+  if(field.dataset.qualityField){
+    const key=field.dataset.qualityField;
+    if(!field.reportValidity()||field.type==='number'&&field.value==='')return;
+    if(!sceneEditing.write(key,field.type==='checkbox'?field.checked:Number(field.value))){
+      notify('请先勾选要调整的印花，再选择其中一张预览',true);
+    }else{saveFinishedEdit();queueEditorPreview(false);}
+    paintQualityFields('[data-quality-field="'+key+'"]');return;
+  }
+  if(field.hasAttribute('data-quality-coord')){
+    if(!field.reportValidity()||field.value==='')return;
+    sceneEditing.setPoint(Number(field.dataset.qualityCoord),Number(field.value)/100);
+    paintQualityFields('[data-quality-coord="'+field.dataset.qualityCoord+'"]');return;
+  }
   if(field.dataset.setting==='export_scope'){renderPage();savePreferences();return;}
   const currentOverview=field.hasAttribute('data-overview-current');
   const overviewArtwork=currentOverview?source:field.dataset.overviewArtwork;
@@ -1217,6 +1362,8 @@ async function refresh(signal) {
       rememberOutput=pref.remember_output!==false;
       output=rememberOutput?(pref.output||''):'';
       settings={...settings,...pref.settings,fit_policy:2};
+      placementScope=pref.placement_scope==='scene'?'scene':
+        pref.placement_scope==='selected'&&pickedArtworks().length?'selected':'all';
       limit=pref.limit||0;
       if(settings.width&&settings.height)customSize={width:settings.width,height:settings.height};
       initialized=true;

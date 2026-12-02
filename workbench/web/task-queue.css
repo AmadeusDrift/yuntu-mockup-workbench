@@ -5,7 +5,12 @@
 .queue-composer, .queue-board { min-width: 0; background: white; border: 1px solid var(--border); border-radius: var(--radius); }
 .queue-composer > header, .queue-head { padding: 18px 20px; border-bottom: 1px solid var(--border); }
 .queue-layout h2 { margin: 0; font-size: 16px; color: var(--ink); }
-.queue-composer form { display: grid; gap: 19px; padding: 20px; }
+.queue-composer form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 19px; padding: 20px; }
+#queue-preflight:empty { display: none; }
+.notice.batch-preflight-report { display: block; min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.batch-preflight-report p { margin: 3px 0; }
+.queue-failures { min-width: 0; font-size: 12px; overflow-wrap: anywhere; }
+.queue-failures summary, .batch-preflight-report summary { cursor: pointer; }
 .queue-field { display: grid; gap: 7px; min-width: 0; }
 .queue-field > label, .export-range label, .artwork-select-tools > label { margin: 0; font-weight: 600; font-size: 12px; color: var(--ink); }
 .queue-field-label { display: flex; align-items: center; justify-content: space-between; }
@@ -52,7 +57,22 @@
 .queue-notice { display: flex; align-items: center; gap: 10px; padding: 4px 12px; margin-bottom: 8px; border: 1px solid #c7d7f8; border-radius: 7px; background: #f4f8ff; }
 .queue-notice span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .queue-notice button { flex: none; }
-.history-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.history-actions { display: flex; flex-wrap: wrap; align-items: start; gap: 6px; }
+.history-more { align-self: center; }
+.history-more summary { padding: 4px 6px; cursor: pointer; font-size: 12px; color: var(--muted); }
+.history-more[open] { align-self: start; }
+.history-more button, .queue-details [data-delete-batch] { display: block; width: max-content; margin-top: 3px; }
+#batch-cleanup-dialog { box-sizing: border-box; width: min(490px,92vw); max-height: 84vh; padding: 22px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius); color: var(--ink); }
+#batch-cleanup-dialog::backdrop { background: #15274460; }
+#batch-cleanup-dialog h2 { margin: 0 0 12px; font-size: 19px; }
+#batch-cleanup-dialog h3 { margin: 12px 0 4px; font-size: 13px; }
+#batch-cleanup-dialog p, #batch-cleanup-dialog ul, #batch-cleanup-dialog details { margin: 6px 0; overflow-wrap: anywhere; font-size: 13px; line-height: 1.6; }
+#batch-cleanup-dialog ul { padding-left: 19px; }
+#batch-cleanup-dialog .cleanup-paths { padding-left: 0; list-style: none; color: var(--muted); user-select: text; }
+#batch-cleanup-dialog summary { cursor: pointer; }
+#batch-cleanup-dialog footer { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 20px; }
+#batch-cleanup-dialog .cleanup-confirm { border-color: #9e382e; color: white; background: #9e382e; }
+#batch-cleanup-dialog button:disabled { opacity: .6; }
 [data-queue-count] { font-size: 11px; font-weight: 600; border-radius: 5px; padding: 1px 5px; background: #e4edff; color: var(--blue-dark); }
 .import-options { margin: 12px 0; border-block: 1px solid var(--border); }
 .import-options summary { padding: 9px 0; cursor: pointer; font-weight: 600; font-size: 12px; }

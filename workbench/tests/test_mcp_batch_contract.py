@@ -139,6 +139,44 @@ class BatchContractTests(unittest.TestCase):
         self.assertIn('frame.psd', result['message'])
         self.assertFalse((self.root / 'finished').exists())
 
+    def test_poll_during_failure_keeps_status_and_reason_together(self):
+        import batch_contract
+
+        plan = self.plan()
+        self.service.queue.command('hold')
+        batch_id = self.submit_batch(self.service, plan['plan_id'], 'failure-during-poll')['batch_id']
+        (self.root / 'frame.psd').write_bytes(b'changed')
+        release = threading.Event()
+        execute = self.service.run_prepared_batch
+        read_plan = batch_contract._stored_plan
+
+        def wait_for_poll(prepared):
+            if not release.wait(10):
+                raise RuntimeError('poll did not arrive')
+            return execute(prepared)
+
+        def finish_during_poll(service, plan_id):
+            release.set()
+            deadline = time.monotonic() + 10
+            while self.get_batch(service, batch_id, summary_only=True)['status'] != 'failed':
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+            return read_plan(service, plan_id)
+
+        with patch.object(self.service, 'run_prepared_batch', side_effect=wait_for_poll):
+            try:
+                self.service.queue.command('start')
+                with patch.object(batch_contract, '_stored_plan', side_effect=finish_during_poll):
+                    overlapping = self.get_batch(self.service, batch_id)
+            finally:
+                release.set()
+        if overlapping['status'] == 'failed':
+            self.assertIn('frame.psd', overlapping['message'])
+        terminal = self.get_batch(self.service, batch_id)
+        self.assertEqual(terminal['status'], 'failed')
+        self.assertIn('frame.psd', terminal['message'])
+        self.assertEqual(terminal['failed_count'], terminal['image_count'])
+
     def test_public_batch_preflight_rejects_legacy_nas(self):
         self.document['export'].update(mode='nas', format='jpg', operatorId='tester')
         with self.assertRaisesRegex(ValueError, '边套边传.*先套后传|先套后传.*边套边传'):

@@ -11,7 +11,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import time
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 from image_export import save_image
 
 WORKERS=2
@@ -41,7 +41,11 @@ def prepare_product(renderer,source,local_dir,settings,expected_signature, *, ex
     source=Path(source)
     from artwork_selection import for_source
     settings=for_source(settings,source)
-    if signature(source)!=tuple(expected_signature): raise ValueError('原图在批次准备后发生变化，请新建批次。')
+    if expected_signature is None and source.resolve() != source.absolute():
+        raise ValueError('原印花路径已变成链接，请将修复后的文件放回原位置。')
+    initial = signature(source)
+    if expected_signature is not None and initial != tuple(expected_signature):
+        raise ValueError('原图在批次准备后发生变化，请新建批次。')
     job=Path(tempfile.mkdtemp(prefix='sku_',dir=str(local_dir)))
     try:
         local_input=job/('input'+source.suffix)
@@ -66,22 +70,30 @@ def prepare_product(renderer,source,local_dir,settings,expected_signature, *, ex
                         if not fixed.exists():encode(fixed)
                     shutil.copyfile(fixed,path)
                 else:encode(path)
-                with Image.open(path) as check:
-                    check.load()
-                    if check.size!=size: raise ValueError('本地成品尺寸校验失败')
-                    if settings['format']=='png' and 'A' in image.getbands() and 'A' not in check.getbands():
-                        raise ValueError('本地成品透明通道校验失败')
+                try:
+                    with Image.open(path) as check:
+                        check.load()
+                        if check.size!=size: raise ValueError('本地成品尺寸校验失败')
+                        if settings['format']=='png' and 'A' in image.getbands() and 'A' not in check.getbands():
+                            raise ValueError('本地成品透明通道校验失败')
+                except UnidentifiedImageError as exc:
+                    raise ValueError('刚生成的场景图片无法解码，未发布本套成品。') from exc
                 files.append({'index':index,'path':path,'bytes':path.stat().st_size,'sha256':sha256(path)})
             finally: image.close()
         if len(files)!=len(renderer.data['scenes']): raise ValueError('生成的场景张数不完整')
-        if signature(source)!=tuple(expected_signature): raise ValueError('处理期间原图发生变化，请新建批次。')
+        if signature(source) != initial: raise ValueError('处理期间原图发生变化，请新建批次。')
         if local_input.is_dir():
             for child in local_input.iterdir():child.unlink()
             local_input.rmdir()
         else:local_input.unlink()
-        return {'dir':job,'files':files,'format':settings['format']}
-    except BaseException:
+        prepared = {'dir':job,'files':files,'format':settings['format']}
+        if expected_signature is None:
+            prepared['repaired_input'] = list(initial)
+        return prepared
+    except BaseException as error:
         remove_local_job(job,Path(local_dir))
+        if isinstance(error, UnidentifiedImageError):
+            raise ValueError('无法识别印花的图片格式。请将原图另存为 sRGB PNG 或 JPG 后重跑。') from error
         raise
 
 def remove_local_job(path,root):
@@ -111,8 +123,29 @@ def copy_validated(file,target):
         for block in iter(lambda:source.read(1024*1024),b''):
             out.write(block);digest.update(block);size+=len(block)
         out.flush()
-    if size!=file['bytes'] or digest.hexdigest()!=file['sha256'] or target.stat().st_size!=size:
+    info = target.stat()
+    if size!=file['bytes'] or digest.hexdigest()!=file['sha256'] or info.st_size!=size:
         raise ValueError('缓存或写入校验失败，未发布这一套结果。')
+    file['local_id'] = [str(info.st_dev), str(info.st_ino), size, info.st_mtime_ns]
+
+def seal_product(prepared, output, directory, source, record):
+    signer = prepared.get('sign_local_product')
+    if signer:
+        # The stage identity survives publication. An identical pre-existing file
+        # retained during a failed-only repair never acquires this ownership proof.
+        record['local_ids'] = {name: file['local_id'] for name, file in zip(record['outputs'], prepared['files'])}
+        record['local_proof'] = signer(output, directory, source, record)
+
+def publish_missing(stage_file, target, file):
+    """A retry can fill a missing path or reuse identical bytes, never replace an existing file."""
+    if target.exists() or target.is_symlink():
+        if target.is_symlink() or not target.is_file() or sha256(target) != file['sha256']:
+            raise ValueError(f'已有同名成品，已保留原文件：{target.name}。请先核对该文件。')
+        return
+    if os.name == 'nt':
+        os.rename(stage_file, target)
+    else:
+        os.link(stage_file, target)
 
 def publish_product(prepared,dest,source_name,record_before,journal,state,safe_name,naming=None):
     """Upload a complete local set; atomically expose a new SKU directory."""
@@ -142,15 +175,30 @@ def publish_product(prepared,dest,source_name,record_before,journal,state,safe_n
         record={'status':'成功','count':len(names),'outputs':outputs,
                 'sizes':{rel:file['bytes'] for rel,file in zip(outputs,prepared['files'])},
                 'sha256':{rel:file['sha256'] for rel,file in zip(outputs,prepared['files'])}}
+        seal_product(prepared, dest, dest, source_name, record)
+        if 'repaired_input' in prepared:
+            record['input_signature'] = prepared['repaired_input']
+        elif record_before.get('input_signature'):
+            record['input_signature'] = record_before['input_signature']
         # The expected final content is durable before directory/file publication.
         # After a crash, a complete published set can be recognized on resume.
-        append_record(journal,source_name,record)
+        if 'repaired_input' in prepared:
+            pending = dict(record, status='失败', count=0, error='上次发布未完成，请在原批次继续重跑失败项。')
+            append_record(journal, source_name, pending)
+            state['records'][source_name] = pending
+        else:
+            append_record(journal,source_name,record)
         if not product.exists():
             os.rename(stage,product)
+        elif 'repaired_input' in prepared:
+            for name, file in zip(names, prepared['files']):
+                publish_missing(stage / name, product / name, file)
         else:
             # Regenerate only the expected files of an incomplete prior SKU.
             for name in names: os.replace(stage/name,product/name)
             stage.rmdir()
+        if 'repaired_input' in prepared:
+            append_record(journal, source_name, record)
         state['records'][source_name]=record
         return record
     finally:
@@ -165,7 +213,7 @@ def publish_flat_product(prepared, dest, output, source_name, previous, journal,
         target = output / name
         if target.is_symlink() or target.exists() and not target.is_file():
             raise ValueError(f'已有同名文件，未覆盖：{name}')
-        if target.is_file() and name not in owned:
+        if target.is_file() and name not in owned and 'repaired_input' not in prepared:
             expected = previous.get('sha256', {}).get(name)
             if not expected or sha256(target) != expected:
                 raise ValueError(f'已有同名文件，未覆盖：{name}')
@@ -178,13 +226,22 @@ def publish_flat_product(prepared, dest, output, source_name, previous, journal,
         record = {'status': '成功', 'count': len(names), 'outputs': names,
                   'sizes': {name: file['bytes'] for name, file in zip(names, files)},
                   'sha256': {name: file['sha256'] for name, file in zip(names, files)}}
+        seal_product(prepared, output, dest, source_name, record)
+        if 'repaired_input' in prepared:
+            record['input_signature'] = prepared['repaired_input']
+        elif previous.get('input_signature'):
+            record['input_signature'] = previous['input_signature']
         pending = dict(record, status='发布中', owned=sorted(owned))
+        if 'repaired_input' in prepared:
+            pending.update(status='失败', count=0, error='上次发布未完成，请在原批次继续重跑失败项。')
         append_record(journal, source_name, pending)
         state['records'][source_name] = pending
         try:
-            for name in names:
+            for name, file in zip(names, files):
                 target = output / name
-                if name in owned:
+                if 'repaired_input' in prepared:
+                    publish_missing(stage / name, target, file)
+                elif name in owned:
                     os.replace(stage / name, target)
                 elif os.name == 'nt':
                     os.rename(stage / name, target)
@@ -200,9 +257,15 @@ def publish_flat_product(prepared, dest, output, source_name, previous, journal,
 
 
 @contextmanager
-def batch_lock(dest):
-    with open(dest/LOCK,'a+b') as stream:
+def batch_lock(dest, *, existing=False):
+    path = dest / LOCK
+    with open(path, 'r+b' if existing else 'a+b') as stream:
         stream.seek(0,os.SEEK_END)
+        if existing:
+            info = path.lstat()
+            if (not stream.tell() or info.st_nlink != 1 or not info.st_ino or
+                    getattr(info, 'st_file_attributes', 0) & 0x400 or not os.path.samestat(info, os.fstat(stream.fileno()))):
+                raise ValueError('批次运行锁已改变，请重新预览')
         if not stream.tell(): stream.write(b'0');stream.flush()
         stream.seek(0)
         try:
@@ -220,15 +283,17 @@ def batch_lock(dest):
             if os.name=='nt': msvcrt.locking(stream.fileno(),msvcrt.LK_UNLCK,1)
             else: fcntl.flock(stream.fileno(),fcntl.LOCK_UN)
 
-def replay_journal(dest,state):
+def replay_journal(dest,state,*,repair=True):
     path=dest/JOURNAL
     if not path.exists(): return
-    with open(path,'r+b') as stream:
+    with open(path,'r+b' if repair else 'rb') as stream:
         while True:
             offset=stream.tell();line=stream.readline()
             if not line: break
             if not line.endswith(b'\n'):
-                stream.seek(offset);stream.truncate();stream.flush();os.fsync(stream.fileno());break
+                if repair:
+                    stream.seek(offset);stream.truncate();stream.flush();os.fsync(stream.fileno())
+                break
             try:
                 entry=json.loads(line)
                 if not isinstance(entry['name'],str) or not isinstance(entry['record'],dict): raise ValueError()
@@ -287,10 +352,23 @@ def batch_inputs(api, source, settings, limit):
     return [(path, *signature(path)) for path in paths]
 
 
-def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=None,control=None,progress=lambda *args:None,workers=WORKERS,flat_output=None,input_files=None,on_product=None,explicit_output=None):
+def matches_identity(saved, current, records):
+    if saved == current:
+        return True
+    if {k:v for k,v in saved.items() if k != 'files'} != {k:v for k,v in current.items() if k != 'files'}:
+        return False
+    original, latest = saved['files'], current['files']
+    return len(original) == len(latest) and all(
+        before[0] == after[0] and (before == after or records.get(before[0], {}).get('input_signature') == after[1:])
+        for before, after in zip(original, latest))
+
+
+def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=None,control=None,progress=lambda *args:None,workers=WORKERS,flat_output=None,input_files=None,on_product=None,explicit_output=None,failed_only=False):
     start=time.perf_counter()
     if isinstance(workers,bool) or not isinstance(workers,int) or workers not in (1,2): raise ValueError('并行套数只能为1或2。')
     settings=api.settings_checked(settings);control=control or api.Control()
+    if failed_only and not resume:
+        raise ValueError('重跑失败项需要原批次记录')
     source=Path(input_folder).resolve()
     from export_naming import plan_outputs
     template_data = json.loads(Path(manifest).read_text(encoding='utf-8'))
@@ -300,7 +378,16 @@ def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=No
         dest = Path(output_folder)
         schema = 'flat_v1'
     else:
-        files = input_files if input_files is not None else batch_inputs(api, source, settings, limit)
+        if failed_only and input_files is None:
+            recorded = json.loads((Path(resume) / '运行状态.json').read_bytes())['identity']['files']
+            files = []
+            for key, size, stamp in recorded:
+                path = Path(key)
+                if not explicit_output and (path.is_absolute() or path.drive or '..' in path.parts):
+                    raise ValueError('批次记录中的印花路径无效')
+                files.append((source / path, size, stamp))
+        else:
+            files = input_files if input_files is not None else batch_inputs(api, source, settings, limit)
         plans = (explicit_output['plans'] if explicit_output else
                  plan_outputs(files, len(template_data['scenes']), settings, api.safe_name, source_root=source,
                               template_name=settings.get('batch_template_name', Path(manifest).stem)))
@@ -323,9 +410,14 @@ def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=No
         if resume:
             state=json.loads((dest/'运行状态.json').read_text(encoding='utf-8'))
             if state['identity'].get('naming_schema') not in ('source_sequence_v1','custom_patterns_v2','flat_v1','explicit_sku_v1'): raise ValueError('这个旧批次的命名规则不同，请新建批次。')
-            if state['identity']!=identity: raise ValueError('输入文件、模板或输出设置与原批次不同，不能继续该批次')
             replay_journal(dest,state)
+            if not matches_identity(state['identity'], identity, state['records']):
+                raise ValueError('输入文件、模板或输出设置与原批次不同，不能继续该批次')
         else: state={'identity':identity,'records':{},'template_path':str(Path(manifest).resolve())}
+        work_files = ([row for row in files if state['records'].get(input_key(row[0]), {}).get('status') == '失败']
+                      if failed_only else files)
+        if failed_only and not work_files:
+            return dest, state
         renderer=api.Renderer(manifest)  # Fully initialized shared, read-only assets/maps.
         # Continue earlier batches with their original clipping behavior.
         state.setdefault('placement_version',1 if resume else api.PLACEMENT_VERSION)
@@ -335,7 +427,7 @@ def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=No
         expected=len(renderer.data['scenes']);state['status']='运行中'
         state['batch_mode']='two_product_local_pipeline_v1'
         checkpoint(api,dest,state,files)
-        progress(0,len(files),'','运行中',str(dest))
+        progress(0,len(work_files),'','运行中',str(dest))
         completed=0;next_index=0;pending={};failed=False
         with open(dest/JOURNAL,'a+',encoding='utf-8',newline='\n') as journal, \
              open(dest/'处理记录.csv','a',encoding='utf-8-sig',newline='') as csv_stream:
@@ -345,19 +437,20 @@ def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=No
                     local_root=Path(local).resolve()
                     if local_root.parent!=Path(tempfile.gettempdir()).resolve() or not local_root.name.startswith('carousel_batch_'):
                         raise ValueError('本地临时目录范围无效')
-                    while next_index<len(files) or pending:
-                        while next_index<len(files) and len(pending)<workers and not control.stop.is_set() and not control.paused.is_set():
-                            path,size,mtime=files[next_index];next_index+=1
+                    while next_index<len(work_files) or pending:
+                        while next_index<len(work_files) and len(pending)<workers and not control.stop.is_set() and not control.paused.is_set():
+                            path,size,mtime=work_files[next_index];next_index+=1
                             key = input_key(path)
                             old=state['records'].get(key,{})
-                            if completed_record(output if output is not None else dest,old,expected):
+                            if not failed_only and completed_record(output if output is not None else dest,old,expected):
                                 if explicit_output:
                                     explicit_output['on_result'](key, old)
                                 if on_product:
                                     on_product(key, old, reused=True)
-                                completed+=1;progress(completed,len(files),key,'已完成，跳过',str(dest));continue
+                                completed+=1;progress(completed,len(work_files),key,'已完成，跳过',str(dest));continue
                             digest = {'expected_digest': explicit_output['digests'][key]} if explicit_output else {}
-                            job=pool.submit(prepare_product,renderer,path,local_root,settings,(size,mtime),**digest)
+                            expected_signature = None if failed_only else old.get('input_signature', (size, mtime))
+                            job=pool.submit(prepare_product,renderer,path,local_root,settings,expected_signature,**digest)
                             pending[job]=(path,old)
                         if not pending:
                             if control.stop.is_set(): break
@@ -370,6 +463,7 @@ def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=No
                             key = input_key(path)
                             try:
                                 prepared=job.result()
+                                prepared['sign_local_product'] = getattr(control, 'sign_local_product', None)
                                 if output is not None:
                                     record = publish_flat_product(prepared, dest, output, key, old, journal, state, plans[key]['files'])
                                 else:
@@ -389,11 +483,13 @@ def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=No
                             if on_product and record['status'] == '成功':
                                 on_product(key, record)
                             writer.writerow([key,record['status'],record.get('count',0),record.get('error','')]);csv_stream.flush()
-                            completed+=1;progress(completed,len(files),key,record['status'],str(dest))
+                            completed+=1;progress(completed,len(work_files),key,record['status'],str(dest))
             except BaseException:
                 failed=True;raise
             finally:
-                state['status']='处理中断' if failed else ('已停止' if control.stop.is_set() else '已完成')
+                unfinished = failed_only and any(state['records'].get(input_key(row[0]), {}).get('status')
+                                                 not in ('成功', '失败') for row in files)
+                state['status']='处理中断' if failed else ('已停止' if control.stop.is_set() or unfinished else '已完成')
                 state['last_run_seconds']=round(time.perf_counter()-start,3)
                 csv_stream.flush();csv_stream.close()
                 checkpoint(api,dest,state,files,journal)

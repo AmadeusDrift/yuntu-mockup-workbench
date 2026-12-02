@@ -14,6 +14,8 @@ import engine
 import catalog
 import compatibility
 import artwork_adjust_service
+import batch_delete
+import batch_recovery
 import nas_export
 from cloud_export import CloudExports
 from cache import DiskCache
@@ -63,9 +65,13 @@ class Service:
         self.control = None
         self.template_import_active = False
         self.shutting_down = False
+        self.batch_cleanup = batch_delete.LocalBatchDeletion(self)
         self.nas = nas_export.NasExports(self, nas_root)
         self.cloud = CloudExports(self)
         self.queue = TaskQueue(self)
+        self.batch_cleanup.restore_stops()
+        if any(e.get('status') == '运行中' and e.get('kind') != 'nas_batch' for e in self.history):
+            self.finish_history()
         self.nas.recover()
         self.adjust_preferences = artwork_adjust_service.load_preferences(self)
         self.cloud.recover()
@@ -124,15 +130,20 @@ class Service:
         if self.task['status'] in ('running', 'paused', 'stopping'):
             raise ValueError('请先等待当前任务完成，或停止并保存进度')
 
-    def start(self, kind, fn, *, queue_id=None, nas_id=None, cloud_id=None, output_directory=None):
+    def start(self, kind, fn, *, queue_id=None, nas_id=None, cloud_id=None, output_directory=None, resume_path=None):
         with self.lock:
             self.idle_required()
+            if resume_path:
+                self.batch_cleanup.require_live(str(resume_path))
             self.control = engine.Control()
             task_id=uuid.uuid4().hex
             self.task.update(task_id=task_id,queue_id=queue_id,status='running', kind=kind, message='正在准备…', progress=0, total=0,
                              error='', results=[])
             self.task.pop('nasExportId', None)
             self.task.pop('outputDirectory', None)
+            self.task.pop('resumePath', None)
+            if resume_path:
+                self.task['resumePath'] = str(resume_path)
             self.task.pop('cloudExportId', None)
             if cloud_id:
                 self.task['cloudExportId'] = cloud_id
@@ -200,13 +211,16 @@ class Service:
             if entry.get('status') != '运行中' or entry.get('kind') == 'nas_batch':
                 continue
             try:
-                saved = json.loads((Path(entry['path']) / '运行状态.json').read_text(encoding='utf-8'))
-                entry['status'] = saved.get('status', '处理中断')
-                if entry['status'] == '运行中':
-                    entry['status'] = '处理中断'
-                records = list(saved.get('records', {}).values())
-                entry['counts'] = {'success': sum(r['status'] == '成功' for r in records),
-                                   'failed': sum(r['status'] == '失败' for r in records)}
+                directory = Path(entry['path'])
+                if entry.get('kind') == 'flat_batch':
+                    counts, samples = batch_recovery.flat_summary(directory / FLAT_BATCH_METADATA, entry['template_names'], {})
+                    status = '处理中断'
+                else:
+                    saved = batch_recovery.stored_state(directory)
+                    counts, samples = batch_recovery.record_summary(saved.get('records', {}))
+                    status = saved.get('status', '处理中断')
+                entry.update(counts=counts, failure_samples=samples,
+                             status=batch_recovery.result_status('处理中断' if status == '运行中' else status, counts))
             except (OSError, ValueError, KeyError, TypeError):
                 entry['status'] = '处理中断'
         if self.history:
@@ -301,7 +315,42 @@ class Service:
                     current['compatibility'] = value
                     self.save('templates.json', self.templates)
         return self.cache.ensure(template, lambda folder: catalog.compile_template(
-            template, folder, lambda message: self.update(message=message), report=save_report))
+            template, folder, lambda message: self.update(message=message),
+            report=None if template.get('_legacy_compiler') else save_report))
+
+    def batch_manifest(self, template, expected_hash):
+        """Continue previously started output using exactly its pinned compositor manifest."""
+        if not expected_hash:
+            return self.manifest(template)
+        from cache import cache_key
+        legacy = dict(template, _legacy_compiler=True, compatibility=None)
+        # Prefer the existing pinned cache before building a newer one that could evict it.
+        candidates = [template, legacy]
+        for candidate in candidates:
+            cached = self.cache.root / cache_key(candidate) / 'template.json'
+            if cached.is_file() and hashlib.sha256(cached.read_bytes()).hexdigest() == expected_hash:
+                candidates = [candidate]
+                break
+        reasons = []
+        for candidate in candidates:
+            try:
+                manifest = self.manifest(candidate)
+            except ValueError as exc:
+                reasons.append(str(exc))
+                continue
+            if hashlib.sha256(manifest.read_bytes()).hexdigest() == expected_hash:
+                return manifest
+        detail = '\n' + '\n'.join(dict.fromkeys(reasons)) if reasons else ''
+        raise ValueError('模板或场景与原批次不一致，无法沿用原来的出图设置' + detail)
+
+    @staticmethod
+    def saved_manifest_hash(directory):
+        if not directory:
+            return None
+        state = Path(directory) / '运行状态.json'
+        if state.is_file():
+            return json.loads(state.read_text(encoding='utf-8'))['identity']['template_hash']
+        return None
 
     @staticmethod
     def input_images(folder, exclude=None, *, excluded_paths=None):
@@ -365,6 +414,9 @@ class Service:
             settings=engine.settings_checked(payload.get('settings',self.preferences['settings']))
             input_folder=str(payload.get('input',self.preferences.get('input',''))).strip()
             output_folder=str(payload.get('output',self.preferences.get('output',''))).strip()
+            scope = payload.get('placement_scope', self.preferences.get('placement_scope', 'all'))
+            if scope not in ('all', 'selected', 'scene'):
+                raise ValueError('请选择有效的构图调整范围')
             remember_output=payload.get('remember_output',self.preferences['remember_output'])
             if not isinstance(remember_output,bool):raise ValueError('沿用输出文件夹设置无效')
             destination = payload.get('export_destination', self.preferences.get('export_destination', 'nas'))
@@ -377,7 +429,7 @@ class Service:
             if output_folder and 'output' in payload:
                 output_folder=str(self.output_directory(output_folder,input_folder))
             self.preferences=dict(input=input_folder,output=output_folder,remember_output=remember_output,
-                                  export_destination=destination,export_operator=operator,
+                                  export_destination=destination,export_operator=operator,placement_scope=scope,
                                   cloud_group=str(payload.get('cloud_group',self.preferences.get('cloud_group','')))[:128],
                                   settings=settings,limit=limit,preferences_version=PREFERENCES_VERSION)
             self.save('preferences.json',self.preferences)
@@ -716,9 +768,15 @@ class Service:
                     ident = plan['nas']['exportId']
                     return self.start('batch', lambda: self.run_prepared_batch(plan), nas_id=ident) | {
                         'exportId': ident, 'partCount': plan['nas'].get('partCount', 1)}
-        return self.start('batch', lambda: self.run_prepared_batch(plan, resume), output_directory=plan['output'])
+        return self.start('batch', lambda: self.run_prepared_batch(plan, resume), output_directory=plan['output'],
+                          resume_path=resume)
 
-    def prepare_batch(self, ids, input_folder, output_folder, settings, limit=0, scene_selection=None, resume=None, *, nas=None, cloud=None):
+    def preflight(self, data):
+        from batch_preflight import run
+        return run(self, data, DEFAULT_PLACEMENT)
+
+    def prepare_batch(self, ids, input_folder, output_folder, settings, limit=0, scene_selection=None, resume=None, *, nas=None, cloud=None, recorded_files=None):
+        from batch_preflight import select_scenes
         if nas is not None and cloud is not None:
             raise ValueError('每批只能选择一个导出位置')
         archive_date = nas_export.admission_date() if nas is not None else None
@@ -732,23 +790,9 @@ class Service:
             raise ValueError('本次套图场景选择无效，请重新选择')
         scene_numbers = []
         for template in templates:
-            if not any(scene['mode'] == 'replace' and scene['targets'] for scene in template['scenes']):
-                raise ValueError(f'「{template["name"]}」没有换图场景。请重新识别模板，或在「场景与导出顺序」中选择换图和印花图层。')
-            catalog.updated_scenes(template, template['scenes'])
-            available = [s for s in template['scenes'] if s['mode'] != 'skip']
-            chosen = scene_selection.get(template['id'], [s['id'] for s in available])
-            if not isinstance(chosen, list) or any(not isinstance(s, str) for s in chosen):
-                raise ValueError('本次套图场景选择无效，请重新选择')
-            if not chosen:
-                raise ValueError(f'「{template["name"]}」请至少选择一个本次套图场景')
-            selected = set(chosen)
-            if not selected <= {s['id'] for s in available}:
-                raise ValueError(f'「{template["name"]}」的可导出场景已变化，请重新选择')
-            scene_numbers.append((template['name'], [i for i, s in enumerate(available, 1) if s['id'] in selected]))
-            for scene in available:
-                if scene['id'] not in selected:
-                    scene['mode'] = 'skip'
-            compatibility.require(template)
+            scene_numbers.append(select_scenes(template, scene_selection))
+            if not resume:
+                compatibility.require(template)
         settings = engine.settings_checked(copy.deepcopy(settings))
         if nas is not None or cloud is not None:
             settings['format'] = 'jpg'
@@ -762,6 +806,7 @@ class Service:
             raise ValueError('请选择存在的印花文件夹')
         source = Path(input_folder).resolve()
         persistent = cloud is not None and 'operatorId' not in cloud
+        self.batch_cleanup.require_input_available(source)
         output = (self.nas.root if nas is not None else self.cloud.root if cloud is not None and not persistent
                   else self.output_directory(output_folder, source))
         if persistent and (output == self.root or self.root in output.parents):
@@ -769,7 +814,15 @@ class Service:
         if (nas is not None or cloud is not None and not persistent) and (source == output or source in output.parents or output in source.parents):
             raise ValueError('印花目录必须与 NAS 本机工作目录分开')
         limit = int(limit)
-        files = batch_inputs(engine, source, settings, limit)
+        if recorded_files is None:
+            files = batch_inputs(engine, source, settings, limit)
+        else:
+            files = []
+            for name, size, stamp in recorded_files:
+                relative = Path(name)
+                if relative.is_absolute() or relative.drive or '..' in relative.parts:
+                    raise ValueError('批次记录中的印花路径无效')
+                files.append((source / relative, size, stamp))
         flat_plans = None
         if settings.get('output_layout') == 'flat':
             from export_naming import plan_flat_outputs
@@ -800,33 +853,82 @@ class Service:
     def run_local_batch(self, plan, resume=None, *, on_product=None):
         templates, settings = copy.deepcopy(plan['templates']), plan['settings']
         input_folder = Path(plan['input'])
+        with self.lock:
+            self.batch_cleanup.require_input_available(input_folder)
+            sources = [str(input_folder)]
+            if plan.get('explicit'):
+                for name, _, _ in plan['files']:
+                    self.batch_cleanup.require_input_available(Path(name))
+                    sources.append(name)
+            self.control.batch_sources = tuple(sources)
         output, limit = Path(plan['output']), plan['limit']
         files = [(input_folder / name, size, stamp) for name, size, stamp in plan['files']]
         scene_selection, scene_numbers = plan['scene_selection'], plan['scene_numbers']
         flat_plans = plan['flat_plans']
         flat = flat_plans is not None
+        failed_only = plan.get('failed_only') is True
         explicit = plan.get('explicit')
         if explicit:
             from batch_contract import render_options, template_files
         queue_id = self.task.get('queue_id')
         cloud_id = plan.get('cloud', {}).get('exportId')
+        if resume:
+            self.batch_cleanup.require_live(str(resume))
+        prior = next((entry for entry in self.history if (resume and entry['path'] == str(resume))
+                      or (cloud_id and entry.get('cloudId') == cloud_id) or (queue_id and entry.get('queue_id') == queue_id)), {})
+        run_id = prior.get('batch_run_id') or prior.get('task_id') or cloud_id or queue_id or self.task['task_id']
+        self.control.sign_local_product = self.batch_cleanup.signer(run_id)
         previous = {tuple(entry['template_ids']): entry['path'] for entry in self.history
                     if (queue_id and entry.get('queue_id') == queue_id or cloud_id and entry.get('cloudId') == cloud_id)}
+        saved_paths = set(previous.values())
+        if resume:
+            saved_paths.add(str(resume))
+        saved_entries = {entry['path']: entry for entry in self.history if entry['path'] in saved_paths}
+        retry_count = sum(entry.get('counts', {}).get('failed', 0) for entry in saved_entries.values())
+        if failed_only:
+            if not retry_count:
+                raise ValueError('本批没有可重跑的失败项')
+            for entry in saved_entries.values():
+                batch_recovery.checked_directory(entry)
         history_id = queue_id or next((e.get('queue_id') for e in self.history if resume and e.get('path') == resume), None)
         # Verify every template before creating any batch output. An invalid
         # second template must not leave the first half of a batch exported.
         self.close()
         hashes = []
-        for template in templates:
+        prior_flat = previous.get(tuple(t['id'] for t in templates), resume) if flat else None
+        frozen_flat = {}
+        flat_summaries = {}
+        if prior_flat:
+            metadata = Path(prior_flat) / FLAT_BATCH_METADATA
+            metadata_path = metadata / '批次设置.json'
+            frozen_flat = {ident: digest for ident, _, digest in json.loads(metadata_path.read_text(encoding='utf-8'))['templates']}
+            if failed_only:
+                for index, template in enumerate(templates, 1):
+                    directory = metadata / str(index)
+                    records = (batch_recovery.stored_state(directory)['records']
+                               if (directory / '运行状态.json').is_file() else {})
+                    flat_summaries[index] = batch_recovery.record_summary(records, template['name'])
+        for index, template in enumerate(templates, 1):
             if self.control.stop.is_set():return
+            if failed_only and flat and not flat_summaries[index][0]['failed']:
+                hashes.append(frozen_flat[template['id']])
+                continue
+            if failed_only and not flat:
+                path = previous.get((template['id'],), resume)
+                if not saved_entries.get(path, {}).get('counts', {}).get('failed'):
+                    hashes.append(None)
+                    continue
             self._verified_source = None
             self.update(message='检查模板兼容性：' + template['name'])
-            manifest = self.manifest(template)
+            expected = frozen_flat.get(template['id']) if flat else self.saved_manifest_hash(previous.get((template['id'],), resume))
+            manifest = self.batch_manifest(template, expected)
+            if not flat:
+                hashes.append(expected)
             if flat:
                 with self.cache.use(manifest):
                     hashes.append(hashlib.sha256(manifest.read_bytes()).hexdigest())
         if self.control.stop.is_set():return
-        if not queue_id:
+        if not queue_id and not failed_only:
             with self.lock:
                 self.preferences.update(input=str(input_folder), output=str(output), settings=settings, limit=limit,
                                         preferences_version=PREFERENCES_VERSION)
@@ -836,9 +938,12 @@ class Service:
         if flat:
             saved = previous.get(tuple(t['id'] for t in templates), resume)
             return self.run_flat_batch(templates, scene_selection, input_folder, output, settings,
-                                       files, flat_plans, hashes, scene_numbers, saved, history_id, cloud_id, on_product)
+                                       files, flat_plans, hashes, scene_numbers, saved, history_id, cloud_id, on_product,
+                                       retry_count=retry_count if failed_only else None, summaries=flat_summaries)
         count = len(files)
         render_total = sum(map(len, explicit['products'])) if explicit else len(templates) * count
+        if failed_only:
+            render_total = retry_count
         finished = 0
         image_pattern = settings.get('naming', {}).get('image', '')
         uses_template_name = any(field == 'template' for _, field, _, _ in Formatter().parse(image_pattern))
@@ -846,8 +951,15 @@ class Service:
         for index, template in enumerate(templates):
             if self.control.stop.is_set():
                 break
+            saved = previous.get((template['id'],), resume)
+            original = saved_entries.get(saved, {})
+            if failed_only and not original.get('counts', {}).get('failed'):
+                if saved:
+                    results.append(str(saved))
+                    self.update(results=list(results))
+                continue
             self._verified_source = None
-            manifest = self.manifest(template)
+            manifest = self.batch_manifest(template, hashes[index])
             template_output = output / engine.safe_name(template['name'])
             selected_files = template_files(plan, index) if explicit else files
             self.update(message='正在套图：' + template['name'])
@@ -857,10 +969,11 @@ class Service:
                 if n == 0 and not name:
                     batch_folder = Path(dest)
                     entry = {'path': str(dest), 'task_id': self.task['task_id'], 'name': template['name'], 'template_ids': [template['id']],
+                             'batch_run_id': run_id,
                              'template_names': [template['name']], 'status': '运行中',
-                             'created_at': time.strftime('%Y-%m-%d %H:%M:%S'), 'settings': settings,
+                             'created_at': original.get('created_at') or time.strftime('%Y-%m-%d %H:%M:%S'), 'settings': settings,
                              'input': str(input_folder), 'output': str(output), 'queue_id': history_id,
-                             'counts': {'success': 0, 'failed': 0}}
+                             'counts': original.get('counts', {'success': 0, 'failed': 0})}
                     if cloud_id:
                         entry['cloudId'] = cloud_id
                     if explicit:
@@ -880,19 +993,21 @@ class Service:
                 explicit_arguments = ({'explicit_output': render_options(self, plan, index, lambda: batch_folder)}
                                       if explicit else {})
                 dest, state = engine.batch(manifest, input_folder, template_output, batch_settings,
-                    limit=limit, resume=previous.get((template['id'],), resume), control=self.control,
+                    limit=limit, resume=saved, control=self.control,
                     progress=progress, input_files=selected_files, **explicit_arguments,
+                    **({'failed_only': True} if failed_only else {}),
                     **({'on_product': lambda key, record, **flags:
                         on_product(index, batch_folder, key, record, **flags)} if on_product else {}))
-            finished += len(selected_files)
+            finished += original['counts']['failed'] if failed_only else len(selected_files)
             records = state['records']
+            counts, samples = batch_recovery.record_summary(records)
             entry = {'path': str(dest), 'name': template['name'], 'template_ids': [template['id']],
-                     'template_names': [template['name']], 'status': state['status'],
-                     'created_at': time.strftime('%Y-%m-%d %H:%M:%S'), 'settings': settings,
-                     'input': str(input_folder), 'output': str(output), 'queue_id': history_id, 'counts': {
-                         'success': sum(r['status'] == '成功' for r in records.values()),
-                         'failed': sum(r['status'] == '失败' for r in records.values())}}
+                     'template_names': [template['name']], 'status': batch_recovery.result_status(state['status'], counts),
+                     'created_at': original.get('created_at') or time.strftime('%Y-%m-%d %H:%M:%S'), 'settings': settings,
+                     'input': str(input_folder), 'output': str(output), 'queue_id': history_id,
+                     'counts': counts, 'failure_samples': samples}
             entry['task_id'] = self.task['task_id']
+            entry['batch_run_id'] = run_id
             if cloud_id:
                 entry['cloudId'] = cloud_id
             if explicit:
@@ -905,9 +1020,11 @@ class Service:
             gc.collect()
 
     def run_flat_batch(self, templates, selection, source, output, settings, files, plans, hashes, scene_numbers, resume,
-                       history_id=None, cloud_id=None, on_product=None):
+                       history_id=None, cloud_id=None, on_product=None, *, retry_count=None, summaries=None):
         from artwork_sources import source_key
         from parallel_batch import batch_lock
+        if summaries is None:
+            summaries = {}
 
         batch = Path(resume) if resume else engine.unique_dir(output, '高速套图')
         if batch.resolve().parent != output or batch.is_symlink() or batch.is_junction():
@@ -921,10 +1038,13 @@ class Service:
                         templates=[[t['id'], t['name'], digest] for t, digest in zip(templates, hashes)],
                         scene_numbers=[numbers for _, numbers in scene_numbers],
                         files=[[source_key(path, source), size, stamp] for path, size, stamp in files])
+        original = next((h for h in self.history if h['path'] == str(batch)), {})
         entry = dict(path=str(batch), task_id=self.task['task_id'], output=str(output), input=str(source), kind='flat_batch', queue_id=history_id,
+                     batch_run_id=original.get('batch_run_id') or original.get('task_id') or cloud_id or history_id or self.task['task_id'],
                      name='、'.join(t['name'] for t in templates), template_ids=[t['id'] for t in templates],
                      template_names=[t['name'] for t in templates], settings=settings,
-                     created_at=time.strftime('%Y-%m-%d %H:%M:%S'), status='运行中', counts={'success': 0, 'failed': 0})
+                     created_at=original.get('created_at') or time.strftime('%Y-%m-%d %H:%M:%S'), status='运行中',
+                     counts=original.get('counts', {'success': 0, 'failed': 0}), failure_samples=original.get('failure_samples', []))
 
         if cloud_id:
             entry['cloudId'] = cloud_id
@@ -936,25 +1056,44 @@ class Service:
 
         with batch_lock(metadata):
             if resume:
-                if json.loads(job_path.read_text(encoding='utf-8')) != identity:
-                    raise ValueError('输入文件、模板或输出设置与原批次不同，不能继续该批次')
+                saved = json.loads(job_path.read_bytes())
+                if saved != identity:
+                    from parallel_batch import matches_identity
+                    repaired = {}
+                    for index in range(len(templates)):
+                        state_path = metadata / str(index + 1) / '运行状态.json'
+                        if state_path.is_file() and state_path.resolve() == state_path:
+                            repaired.update({key:row for key, row in json.loads(state_path.read_bytes())['records'].items()
+                                             if row.get('input_signature')})
+                    if not matches_identity(saved, identity, repaired):
+                        raise ValueError('输入文件、模板或输出设置与原批次不同，不能继续该批次')
             else:
                 engine.write_json(job_path, identity)
             save_entry()
             self.update(results=[str(batch)])
+            completed_attempts = 0
             try:
                 for index, template in enumerate(templates):
                     if self.control.stop.is_set():
                         break
+                    if retry_count is not None and not summaries[index + 1][0]['failed']:
+                        continue
+                    summaries.pop(index + 1, None)
                     self._verified_source = None
-                    manifest = self.manifest(template)
+                    manifest = self.batch_manifest(template, hashes[index])
                     state_dir = metadata / str(index + 1)
                     if state_dir.resolve().parent != metadata.resolve() or state_dir.is_symlink() or state_dir.is_junction():
                         raise ValueError('模板批次记录目录无效')
+                    saved_state = (state_dir / '运行状态.json').is_file()
+                    if retry_count is not None and not saved_state:
+                        continue
                     state_dir.mkdir(exist_ok=True)
+                    attempted = 0
 
                     def progress(n, total, name, status, dest):
-                        self.update(progress=index * total + n, total=len(templates) * total,
+                        nonlocal attempted
+                        attempted = n
+                        self.update(progress=completed_attempts + n, total=retry_count if retry_count is not None else len(templates) * total,
                                     message=f'{template["name"]} · {name} · {status}')
 
                     with self.cache.use(manifest):
@@ -962,22 +1101,34 @@ class Service:
                             raise ValueError('模板在批次准备后发生变化，请新建批次')
                         _, state = engine.batch(
                             manifest, source, state_dir, settings,
-                            resume=state_dir if (state_dir / '运行状态.json').is_file() else None,
+                            resume=state_dir if saved_state else None,
                             control=self.control, progress=progress,
                             flat_output=dict(root=batch, files=files, plans=plans[index]),
+                            **({'failed_only': True} if retry_count is not None else {}),
                             **({'on_product': lambda key, record, **flags:
                                 on_product(index, batch, key, record, **flags)} if on_product else {}))
-                    records = state['records'].values()
-                    entry['counts']['success'] += sum(r['status'] == '成功' for r in records)
-                    entry['counts']['failed'] += sum(r['status'] == '失败' for r in records)
+                    completed_attempts += attempted
+                    summaries[index + 1] = batch_recovery.record_summary(state['records'], template['name'])
                 entry['status'] = '已停止' if self.control.stop.is_set() else '已完成'
             except BaseException:
                 entry['status'] = '处理中断'
                 raise
             finally:
+                # Include untouched templates after a stop as well as this run's attempts.
+                entry['counts'], entry['failure_samples'] = batch_recovery.flat_summary(metadata, entry['template_names'], summaries)
+                if entry['status'] == '已完成' and sum(entry['counts'].values()) < len(templates) * len(files):
+                    entry['status'] = '已停止'
+                entry['status'] = batch_recovery.result_status(entry['status'], entry['counts'])
                 save_entry()
 
+    def retry_failed(self, path):
+        with self.lock:
+            self.batch_cleanup.require_live(path)
+            return batch_recovery.retry(self, path, FLAT_BATCH_METADATA)
+
     def resume(self, path):
+        with self.lock:
+            self.batch_cleanup.require_live(path)
         if any(h.get('path') == path and h.get('kind') == 'adjust_batch' for h in self.history):
             return artwork_adjust_service.resume(self, path)
         entry = next((h for h in self.history if h['path'] == path), None)
@@ -1035,9 +1186,13 @@ class Service:
                 raise ValueError('任务操作无效')
         return {'ok': True}
 
-    def cache_command(self, action, limit_bytes=None):
+    def cache_command(self, action, limit_bytes=None, key=None):
+        if action == 'archives':
+            return {'archives': self.cache.archived()}
         with self.lock:
             self.idle_required()
+            if action in ('archive','restore','purge'):
+                return {'ok':True, 'archives': self.cache.change_archive(action,key)}
             if action == 'limit':
                 limit_bytes = int(limit_bytes)
                 if not 64 * 1024**2 <= limit_bytes <= 1024**4:
