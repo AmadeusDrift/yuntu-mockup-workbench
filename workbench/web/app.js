@@ -375,6 +375,8 @@ function pixelSettings(value=previewSettings()){
   value={...value,...value.artwork_placements?.[art]};
   delete value.artwork_scene_placements;
   if(scenes&&Object.keys(scenes).length)value.artwork_scene_placements=scenes;
+  // The renderer enforces this policy independently of the preview request.
+  delete value.normal_print_blend;
   return Object.fromEntries(Object.keys(value).sort().filter(key=>!['naming','input_layout','input_exclude','artwork_placements','selected_artworks','export_scope'].includes(key)).map(key=>[key,value[key]]));
 }
 function currentPreviewKey(allScenes=false){return JSON.stringify([templateIdentity(),source.trim()||input.trim(),allScenes?null:editorSceneIndex,pixelSettings()]);}

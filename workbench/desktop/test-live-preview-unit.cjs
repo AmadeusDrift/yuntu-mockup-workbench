@@ -349,6 +349,24 @@ test('result adoption checks task identity, scene, settings and desired quality'
   b.run('queueEditorPreview(true)');assert.equal(b.run('previewMatchesFlight(result,flight)'),false,'full result is not relabeled as a requested draft');
 });
 
+test('backend print blend policy does not block draft, single or full-set previews',async()=>{
+  for(const [draft,allScenes] of [[true,false],[false,false],[false,true]]){
+    const b=boot();
+    b.run(`previewAllScenes=${allScenes};queueEditorPreview(${draft});`);
+    const pending=b.run('flushEditor()');await b.drain();
+    assert.equal(b.requests[0].url,'/api/preview');
+    assert.equal(Object.hasOwn(b.requests[0].body.settings,'normal_print_blend'),false);
+    b.requests[0].resolve({task_id:'preview'});await pending;
+    b.run(`state.task={task_id:'preview',kind:'preview',status:'done',preview_quality:editorFlight.quality,
+      preview_template_id:selectedId,preview_source:source,preview_scenes:previewSceneSettings(),
+      preview_settings:{...editorFlight.body.settings,normal_print_blend:true},
+      preview:editorScenes().slice(0,${allScenes}?2:1).map((scene,i)=>({name:scene.name,url:'result-'+i,scene_index:i}))};
+      receiveEditor();`);
+    await b.drain();
+    assert.equal(b.run('displayedPreview?.preview.length'),allScenes?2:1);
+  }
+});
+
 test('brightness lookup preserves black, highlights and expected midtones',()=>{
   const b=boot();assert.deepEqual(JSON.parse(b.run('JSON.stringify([0,64,128,249,255].map(v=>brightnessLUT(12)[v]))')),[0,73,140,249,255]);
   assert.equal(b.run('brightnessLUT(-30)[0]'),0);assert.equal(b.run('brightnessLUT(30)[255]'),255);

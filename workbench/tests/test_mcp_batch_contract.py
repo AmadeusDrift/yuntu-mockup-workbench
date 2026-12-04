@@ -59,12 +59,16 @@ class BatchContractTests(unittest.TestCase):
     def compiled_for(self, template):
         path = self.service.cache.root / (template['id'] * 64)[:64] / 'template.json'
         path.parent.mkdir(exist_ok=True)
+        Image.new('RGBA', (20, 20), 'gray').save(path.parent / 'lid.png')
         pages = []
         for scene in template['scenes']:
             if scene['mode'] == 'skip':
                 continue
-            pages.append(dict(name=scene['id'], width=20, height=20, slots=1, ops=[dict(
-                kind='slot', native_size=[20, 20], quad=[[0, 0], [20, 0], [20, 20], [0, 20]], opacity=255)]))
+            slot = dict(kind='slot', native_size=[20, 20], quad=[[0, 0], [20, 0], [20, 20], [0, 20]], opacity=255)
+            print_op = (dict(kind='clipstack', base_op=slot, ops=[], blend='multiply')
+                        if scene['id'] == 'details' else dict(slot, blend='multiply'))
+            pages.append(dict(name=scene['id'], width=20, height=20, slots=1,
+                              ops=[dict(kind='static', asset='lid.png'), print_op]))
         path.write_text(json.dumps(dict(version=4, workbench=True, scenes=pages)), encoding='utf-8')
         return path
 

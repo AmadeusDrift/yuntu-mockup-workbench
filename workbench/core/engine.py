@@ -1043,13 +1043,19 @@ class Renderer:
                 if op.get('blend_if'):
                     from blend_if import apply_blend_if
                     layer=apply_blend_if(canvas,layer,op['blend_if'])
-                canvas=composite_rgba(canvas,layer,op.get('blend','normal'))
+                blend=op.get('blend','normal')
+                if options.get('normal_print_blend'):
+                    # Clipped print layers carry their backdrop blend on the stack.
+                    if op['kind']=='slot' or (op['kind']=='clipstack' and op.get('base_op',{}).get('kind')=='slot'):
+                        blend='normal'
+                canvas=composite_rgba(canvas,layer,blend)
             return canvas
         return compose(scene['ops'])
 
     def render(self,path,settings,scene_indices=None):
         from artwork_selection import for_source
         settings=for_source(settings,path)
+        settings=dict(settings, normal_print_blend=True)
         from artwork_sources import group_members,validate_roles
         members=group_members(path)
         if members:validate_roles(self.data)
@@ -1112,6 +1118,8 @@ class Renderer:
 def settings_checked(settings):
     from artwork_selection import checked
     s=checked(settings)
+    # Include the print policy in persisted plans and preview cache keys.
+    s['normal_print_blend']=True
     placement_values(s)
     for key in ('width','height','ppi','quality'):s[key]=int(s[key])
     if (s['width'],s['height'])!=(0,0) and (min(s['width'],s['height'])<16 or max(s['width'],s['height'])>8192 or s['width']*s['height']>32_000_000):
