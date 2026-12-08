@@ -100,3 +100,58 @@ def composite_rgba(backdrop, source, mode='normal', chunk_rows=128):
         output.paste((0, 0, 0, 0), mask=backdrop_channel.point([255] + [0] * 255))
     output.paste(blended, bounds)
     return output
+
+
+def blend_pass_through(backdrop, after, mask=None, opacity=255, chunk_rows=128):
+    """Interpolate non-isolated pass-through group output back onto backdrop in premultiplied RGBA."""
+    if backdrop.size != after.size:
+        raise ValueError('Backdrop and group dimensions differ')
+    if chunk_rows < 1:
+        raise ValueError('chunk_rows must be positive')
+    if backdrop.mode != 'RGBA':
+        backdrop = backdrop.convert('RGBA')
+    if after.mode != 'RGBA':
+        after = after.convert('RGBA')
+    if opacity <= 0:
+        return backdrop.copy()
+    if mask is None and opacity >= 255:
+        return after.copy()
+    if mask is not None:
+        mask = mask.convert('L')
+        if mask.size != backdrop.size:
+            raise ValueError('Mask and canvas dimensions differ')
+        bounds = mask.getbbox()
+        if bounds is None:
+            return backdrop.copy()
+    else:
+        bounds = (0, 0, backdrop.width, backdrop.height)
+    whole = bounds == (0, 0, backdrop.width, backdrop.height)
+    back_region = backdrop if whole else backdrop.crop(bounds)
+    after_region = after if whole else after.crop(bounds)
+    mask_region = None if mask is None else (mask if whole else mask.crop(bounds))
+    b = np.asarray(back_region, dtype=np.uint8)
+    a = np.asarray(after_region, dtype=np.uint8)
+    m = None if mask_region is None else np.asarray(mask_region, dtype=np.uint8)
+    height, width = b.shape[:2]
+    result = np.empty((height, width, 4), dtype=np.uint8)
+    op_scale = np.float32(opacity / 255.0)
+    for top in range(0, height, chunk_rows):
+        bottom = min(height, top + chunk_rows)
+        bc = b[top:bottom].astype(np.float32) / np.float32(255.0)
+        ac = a[top:bottom].astype(np.float32) / np.float32(255.0)
+        if m is None:
+            w = op_scale
+        else:
+            w = (m[top:bottom, :, None].astype(np.float32) / np.float32(255.0)) * op_scale
+        ab, aa = bc[:, :, 3:4], ac[:, :, 3:4]
+        alpha = (np.float32(1.0) - w) * ab + w * aa
+        premult = (np.float32(1.0) - w) * (bc[:, :, :3] * ab) + w * (ac[:, :, :3] * aa)
+        rgb = np.divide(premult, alpha, out=np.zeros_like(premult), where=alpha > 0)
+        result[top:bottom, :, :3] = np.rint(np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+        result[top:bottom, :, 3] = np.rint(np.clip(alpha[:, :, 0], 0.0, 1.0) * 255.0).astype(np.uint8)
+    blended = Image.fromarray(result, 'RGBA')
+    if whole:
+        return blended
+    output = backdrop.copy()
+    output.paste(blended, bounds)
+    return output

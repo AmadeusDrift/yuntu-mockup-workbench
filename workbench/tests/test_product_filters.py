@@ -10,7 +10,7 @@ from psd_tools.compression import compress
 from psd_tools.constants import BlendMode, Compression, Tag
 
 import engine
-from smart_filters import GAUSSIAN_BLUR, PERSPECTIVE_WARP
+from smart_filters import CURVES, GAUSSIAN_BLUR, PERSPECTIVE_WARP
 from test_effects import Blocks, Layer
 
 
@@ -41,6 +41,21 @@ def slot_layer(*effects):
 
 def gaussian(radius=4, opacity=100):
     return {b'filterID': GAUSSIAN_BLUR, b'Fltr': {b'Rds ': radius}, b'blendOptions': {b'Opct': opacity}}
+
+
+def curves_filter(adjustments, opacity=100, mode=b'Nrml', preset=b'presetKindCustom'):
+    adjs = []
+    for channel, points in adjustments:
+        entry = {b'Chnl': [SimpleNamespace(enum=channel)]}
+        if isinstance(points, bytes):
+            entry[b'Mp  '] = points
+        elif points is not None:
+            entry[b'Crv '] = [{b'Hrzn': x, b'Vrtc': y} for x, y in points]
+        adjs.append(entry)
+    fltr = {b'presetKind': SimpleNamespace(enum=preset)}
+    if adjustments is not None:
+        fltr[b'Adjs'] = adjs
+    return {b'filterID': CURVES, b'Fltr': fltr, b'blendOptions': {b'Opct': opacity, b'Md  ': SimpleNamespace(enum=mode)}}
 
 
 def normal_overlay(layer):
@@ -235,6 +250,74 @@ class ProductFilterTests(unittest.TestCase):
         self.assertEqual(result.getpixel((24, 48)), (255, 255, 255, 255))
         self.assertLess(result.getpixel((26, 48))[1], 130)
         self.assertEqual(result.getpixel((55, 48))[3], 0)
+
+    def test_curves_smart_filter_applies_composite_channels_opacity_stacked_and_preview(self):
+        # Composite darken curve (0,0) -> (127,102) -> (255,255) matching real PSD
+        layer, _ = slot_layer(curves_filter([(b'Cmps', [(0, 0), (127, 102), (255, 255)])]))
+        op = self.compile(layer)
+        self.assertIn('curves_lut', op)
+        self.assertEqual(op['curves_lut'][0][127], 102)
+        self.assertEqual(op['curves_lut'][1][127], 102)
+        self.assertEqual(op['curves_lut'][2][127], 102)
+        self.assertTrue(any('曲线智能滤镜' in w for w in self.compiler.warnings))
+
+        renderer = self.renderer([op])
+        solid = Image.new('RGBA', (64, 64), (127, 127, 127, 180))
+        out = renderer.render_scene(renderer.data['scenes'][0], solid, 'stretch', {})
+        self.assertEqual(out.getpixel((40, 40)), (102, 102, 102, 180))
+        draft = renderer.scaled_preview(48)
+        small = draft.render_scene(draft.data['scenes'][0], solid, 'stretch', {})
+        self.assertEqual(small.getpixel((20, 20)), (102, 102, 102, 180))
+
+        # Per-channel + master + 50% filter opacity
+        layer2, _ = slot_layer(curves_filter([
+            (b'Rd  ', [(0, 0), (128, 200), (255, 255)]),
+            (b'Cmps', [(0, 0), (200, 100), (255, 255)]),
+        ], opacity=50))
+        op2 = self.compile(layer2)
+        # Red: 128 -> channel 200 -> master 100 -> 50% blend with 128 = 114
+        self.assertEqual(op2['curves_lut'][0][128], 114)
+        # Green: 200 -> master 100 -> 50% blend with 200 = 150
+        self.assertEqual(op2['curves_lut'][1][200], 150)
+
+        # Stacked two Curves smart filters compose in order
+        layer3, _ = slot_layer(
+            curves_filter([(b'Cmps', [(0, 0), (128, 64), (255, 255)])]),
+            curves_filter([(b'Cmps', [(0, 0), (64, 32), (255, 255)])]),
+        )
+        op3 = self.compile(layer3)
+        self.assertEqual(op3['curves_lut'][0][128], 32)
+
+    def test_curves_smart_filter_map_default_and_invalid_inputs(self):
+        # 256-byte map and presetKindDefault identity
+        inv_map = bytes(255 - i for i in range(256))
+        layer, _ = slot_layer(curves_filter([(b'Bl  ', inv_map)]))
+        op = self.compile(layer)
+        self.assertEqual(op['curves_lut'][2][20], 235)
+        self.assertEqual(op['curves_lut'][0][20], 20)
+
+        default_layer, _ = slot_layer({
+            b'filterID': CURVES,
+            b'Fltr': {b'presetKind': SimpleNamespace(enum=b'presetKindDefault')},
+            b'blendOptions': {b'Opct': 100},
+        })
+        default_op = self.compile(default_layer)
+        self.assertEqual(default_op['curves_lut'][0], list(range(256)))
+
+        bad_cases = (
+            ([curves_filter([(b'Cyn ', [(0, 0), (255, 255)])])], 'RGB'),
+            ([curves_filter([(b'Cmps', [(0, 0), (255, 255)]), (b'Cmps', [(0, 0), (255, 255)])])], '重复'),
+            ([curves_filter([(b'Cmps', [(0, 0), (128, 128), (128, 200), (255, 255)])])], '递增'),
+            ([curves_filter([(b'Cmps', [(0, 0), (True, 10), (255, 255)])])], '无效'),
+            ([curves_filter([(b'Cmps', [(0, 0), (300, 255)])])], '范围'),
+            ([curves_filter([(b'Cmps', [(0, 0), (255, 255)])], mode=b'Mltp')], '普通混合模式'),
+            ([curves_filter([(b'Cmps', [(0, 0), (255, 255)])]), gaussian()], '叠加'),
+        )
+        for entries, expected in bad_cases:
+            with self.subTest(expected=expected):
+                bad_layer, _ = slot_layer(*entries)
+                with self.assertRaisesRegex(ValueError, expected):
+                    self.compile(bad_layer, validate_only=True)
 
 
 if __name__ == '__main__':

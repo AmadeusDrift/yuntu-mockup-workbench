@@ -28,13 +28,21 @@ class CompatibilityTests(unittest.TestCase):
         layers=[]
         for name in ('mask-A','mask-B'):
             layer=Layer(name);layer.has_mask=lambda:True
-            layer.mask=NS(disabled=False,flags=NS(invert_mask=False,pos_relative_to_layer=False),
-                          parameters=NS(user_mask_density=128,user_mask_feather=0))
+            layer.mask=NS(disabled=False,flags=NS(invert_mask=True,pos_relative_to_layer=False),
+                          parameters=None)
             layers.append(layer)
         result=self.audit_layers(layers)
         self.assertEqual(len(result['issues']),2)
         self.assertTrue(any('mask-A' in i['message'] for i in result['issues']))
         self.assertTrue(any('mask-B' in i['message'] for i in result['issues']))
+
+    def test_v4_blocked_report_is_invalidated_for_recheck(self):
+        item = template()
+        stale = dict(version=4, key=compatibility.key(item), status='blocked',
+                     issues=[{'scene': 's', 'message': 'old blocker'}], warnings=[])
+        item['compatibility'] = stale
+        self.assertIsNone(compatibility.current(item))
+        compatibility.require(item)
 
     def test_inactive_clipped_unknown_effect_does_not_block(self):
         from types import SimpleNamespace as NS

@@ -2,7 +2,7 @@
 import hashlib
 import json
 
-VERSION = 4
+VERSION = 5
 
 
 def key(template):

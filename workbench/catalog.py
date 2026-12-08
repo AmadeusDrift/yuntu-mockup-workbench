@@ -267,7 +267,7 @@ def freeze_static_prefixes(compiler, ops, size):
     """Bake only prefixes with no artwork/backdrop dependency; keep slot ops live."""
     from scene_quality import depends_on_artwork
     for op in ops:
-        if op['kind'] == 'group':
+        if op['kind'] == 'group' and op.get('blend') != 'pass_through':
             op['ops'] = freeze_static_prefixes(compiler, op['ops'], size)
     end = next((i for i,op in enumerate(ops) if depends_on_artwork(op)), len(ops))
     if end and (end > 1 or ops[0]['kind'] != 'static'):
@@ -327,10 +327,7 @@ def layer_issues(psd, scene, compiler, features):
                 check(lambda:compiler.mask(layer,psd.size,label))
             elif layer.is_group():
                 if layer.has_effects():check(lambda:fail('暂不支持组级图层样式'))
-                if layer.blend_mode==BlendMode.PASS_THROUGH:
-                    if layer.opacity!=255 or (layer.has_mask() and not layer.mask.disabled) or (layer.has_vector_mask() and not layer.vector_mask.disabled):
-                        check(lambda:fail('穿透组使用了透明度或蒙版，请改用普通组或简化副本'))
-                else:check(lambda:compiler.mask(layer,psd.size,label))
+                check(lambda:compiler.mask(layer,psd.size,label))
                 visit(layer,label)
             elif dynamic:
                 check(lambda:compiler.slot(layer,psd.size,label,validate_only=True))

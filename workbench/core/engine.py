@@ -74,6 +74,48 @@ def apply_opacity(image, opacity):
     return image
 
 
+def check_mask_params(density, feather, label, vector=False):
+    kind = '矢量蒙版' if vector else '蒙版'
+    if density is not None:
+        if isinstance(density, bool) or not isinstance(density, (int, float)) or not math.isfinite(density) or not 0 <= density <= 255:
+            raise ValueError(f'{label}：{kind}浓度参数无效')
+        density = float(density)
+    if feather is not None:
+        if isinstance(feather, bool) or not isinstance(feather, (int, float)) or not math.isfinite(feather) or not 0 <= feather <= 1000:
+            raise ValueError(f'{label}：{kind}羽化参数无效或超过 1000 像素')
+        feather = float(feather)
+    return density, feather
+
+
+def apply_mask_density(mask, density):
+    if mask is None or density is None or density == 255:
+        return mask
+    scale = density / 255.0
+    return mask.point([round(255.0 * (1.0 - scale) + value * scale) for value in range(256)])
+
+
+def rasterize_pixel_mask(raw, left, top, background, size, feather):
+    raw_l = raw.convert('L')
+    if not feather:
+        result = Image.new('L', size, background)
+        result.paste(raw_l, (left, top))
+        return result
+    margin = math.ceil(feather * 3)
+    right, bottom = left + raw_l.width, top + raw_l.height
+    pad_l = margin if left < margin else 0
+    pad_t = margin if top < margin else 0
+    pad_r = margin if right > size[0] - margin else 0
+    pad_b = margin if bottom > size[1] - margin else 0
+    if pad_l or pad_t or pad_r or pad_b:
+        padded = Image.new('L', (size[0] + pad_l + pad_r, size[1] + pad_t + pad_b), background)
+        padded.paste(raw_l, (left + pad_l, top + pad_t))
+        padded = padded.filter(ImageFilter.GaussianBlur(feather))
+        return padded.crop((pad_l, pad_t, pad_l + size[0], pad_t + size[1]))
+    result = Image.new('L', size, background)
+    result.paste(raw_l, (left, top))
+    return result.filter(ImageFilter.GaussianBlur(feather))
+
+
 def shadow_image(layer, shadow):
     if not shadow:
         return None
@@ -158,14 +200,28 @@ class Compiler:
             if m.flags.invert_mask or m.flags.pos_relative_to_layer:
                 raise ValueError(label+'：暂不支持旧式反相或相对坐标蒙版，请在副本中重新建立像素蒙版')
             parameters = m.parameters
-            if parameters and (parameters.user_mask_density not in (None,255) or parameters.user_mask_feather not in (None,0)):
-                raise ValueError(label + '：暂不支持额外的蒙版浓度/羽化参数')
+            u_density, u_feather = check_mask_params(
+                getattr(parameters, 'user_mask_density', None),
+                getattr(parameters, 'user_mask_feather', None),
+                label, vector=False,
+            )
+            has_real = getattr(m, 'has_real', lambda: False)()
+            if not include_vector and has_real and parameters and any(
+                getattr(parameters, attr, None) not in (None, default)
+                for attr, default in (
+                    ('user_mask_density', 255),
+                    ('user_mask_feather', 0),
+                    ('vector_mask_density', 255),
+                    ('vector_mask_feather', 0),
+                )
+            ):
+                raise ValueError(label + '：暂不支持同时包含像素蒙版与矢量蒙版时的额外浓度/羽化参数')
             # Dynamic vector masks are drawn separately. Use the pixel mask rather
             # than Photoshop's optional combined pixel+vector "real" cache.
             raw = m.topil(real=not include_vector)
             if raw is None:
                 # A vector-only mask may have mask parameters but no pixel channel.
-                expected_id=-2 if include_vector or not m.has_real() else -3
+                expected_id=-2 if include_vector or not has_real else -3
                 channels=[info for info in layer._record.channel_info if int(info.id)==expected_id]
                 if channels:
                     rect=(m.data.left,m.data.top,m.data.right,m.data.bottom) if include_vector else (m.left,m.top,m.right,m.bottom)
@@ -173,15 +229,15 @@ class Compiler:
                     # Photoshop can save an all-white adjustment mask as an
                     # empty rectangle plus the two-byte compression header.
                     if rect[0]<=rect[2] and rect[1]<=rect[3] and (rect[0]==rect[2] or rect[1]==rect[3]) and all(info.length==2 for info in channels):
-                        result=Image.new('L',size,background)
+                        result=apply_mask_density(Image.new('L',size,background),u_density)
                     else:raise ValueError(label + '：蒙版像素不可读取')
             else:
                 if include_vector:
                     left,top,background=m.data.left,m.data.top,m.data.background_color
                 else:
                     left,top,background=m.left,m.top,m.background_color
-                result=Image.new('L',size,background)
-                result.paste(raw.convert('L'),(left,top))
+                result=rasterize_pixel_mask(raw,left,top,background,size,u_feather)
+                result=apply_mask_density(result,u_density)
         if include_vector and layer.has_vector_mask() and not layer.vector_mask.disabled:
             vector=layer.vector_mask
             if any(path.operation not in (-1,0,1,2,3) for path in vector.paths) or (vector.paths and vector.paths[0].operation==-1):
@@ -191,12 +247,23 @@ class Compiler:
             if vector.initial_fill_rule and vector.paths:
                 raise ValueError(label+'：暂不支持此种矢量蒙版初始填充规则，请转为像素蒙版')
             params=getattr(layer._record.mask_data,'parameters',None)
-            if params and (params.vector_mask_density not in (None,255) or params.vector_mask_feather not in (None,0)):
-                raise ValueError(label+'：暂不支持额外的矢量蒙版浓度/羽化参数')
+            v_density, v_feather = check_mask_params(
+                getattr(params, 'vector_mask_density', None),
+                getattr(params, 'vector_mask_feather', None),
+                label, vector=True,
+            )
             from psd_tools.composite.vector import draw_vector_mask
-            coverage=draw_vector_mask(layer,viewport=(0,0,*size))[:,:,0]
-            if vector.inverted:coverage=1-coverage
-            raster=Image.fromarray(np.rint(np.clip(coverage,0,1)*255).astype('uint8'))
+            if v_feather:
+                pad=math.ceil(v_feather*3)
+                coverage=draw_vector_mask(layer,viewport=(-pad,-pad,size[0]+pad,size[1]+pad))[:,:,0]
+                if vector.inverted:coverage=1-coverage
+                raster=Image.fromarray(np.rint(np.clip(coverage,0,1)*255).astype('uint8'))
+                raster=raster.filter(ImageFilter.GaussianBlur(v_feather)).crop((pad,pad,pad+size[0],pad+size[1]))
+            else:
+                coverage=draw_vector_mask(layer,viewport=(0,0,*size))[:,:,0]
+                if vector.inverted:coverage=1-coverage
+                raster=Image.fromarray(np.rint(np.clip(coverage,0,1)*255).astype('uint8'))
+            raster=apply_mask_density(raster,v_density)
             result=ImageChops.multiply(result,raster) if result is not None else raster
         return result
 
@@ -288,7 +355,7 @@ class Compiler:
             raise ValueError(label+'：旧批次暂不支持产品层智能滤镜')
         try:
             coefficients(quad, native)
-            gaussian, panels = (None, None) if legacy else parse_filters(layer, data, size)
+            gaussian, panels, curves = (None, None, None) if legacy else parse_filters(layer, data, size)
             mesh = parse_custom(data, quad, native, size, legacy=legacy)
             if b'quiltWarp' in data:
                 mesh = parse_quilt(data, size)
@@ -307,6 +374,9 @@ class Compiler:
         if gaussian:
             slot['gaussian_filter'] = gaussian
             self.warnings.append('产品层高斯模糊采用近似合成，请核对边缘。')
+        if curves:
+            slot['curves_lut'] = curves
+            self.warnings.append('产品层曲线智能滤镜按 RGB 8 位近似合成，请核对颜色与明暗。')
         role=getattr(self,'artwork_roles',{}).get(id(layer))
         if role:slot['artwork_role']=role
         if mesh is not None or panels:
@@ -434,10 +504,15 @@ class Compiler:
                 if layer.has_effects():
                     raise ValueError(here+'：暂不支持组级图层样式')
                 if layer.blend_mode == BlendMode.PASS_THROUGH:
-                    if layer.opacity!=255 or (layer.has_mask() and not layer.mask.disabled) or (layer.has_vector_mask() and not layer.vector_mask.disabled):
-                        raise ValueError(here+'：穿透组使用了透明度或蒙版，请改用普通组或简化副本')
                     children=self.compile_layers(list(layer),size,here)
-                    flush();ops.extend(children)
+                    mask=self.mask(layer,size,here)
+                    flush()
+                    if layer.opacity==255 and mask is None:
+                        ops.extend(children)
+                    else:
+                        ops.append({'kind':'group','ops':children,'opacity':layer.opacity,
+                                    'mask':self.asset(mask) if mask is not None else None,
+                                    'blend':'pass_through'})
                 else:
                     children=self.compile_layers(list(layer),size,here)
                     mask=self.mask(layer,size,here)
@@ -952,6 +1027,15 @@ class Renderer:
                     layer=self._static_layers[id(op)][0]
                     if region:layer=layer.crop(region)
                 elif op['kind']=='group':
+                    if op.get('blend')=='pass_through':
+                        from blend_modes import blend_pass_through
+                        if op.get('opacity',255)==0:
+                            continue
+                        after=compose(op['ops'],initial=canvas,region=region)
+                        mask=self.assets[op['mask']] if op.get('mask') else None
+                        if mask is not None and region:mask=mask.crop(region)
+                        canvas=blend_pass_through(canvas,after,mask=mask,opacity=op.get('opacity',255))
+                        continue
                     layer=(self.assets[op['unmatched_asset']].copy() if op.get('unmatched_asset') and not attachment['match_chain']
                            else compose(op['ops']))
                 elif op['kind']=='clipstack':
@@ -1026,6 +1110,9 @@ class Renderer:
                     if op.get('gaussian_filter'):
                         from smart_filters import gaussian_blur
                         layer = gaussian_blur(layer, op['gaussian_filter'])
+                    if op.get('curves_lut'):
+                        red, green, blue = op['curves_lut']
+                        layer = layer.point(red + green + blue + list(range(256)))
                     if op.get('color_overlay_lut'):
                         red, green, blue = op['color_overlay_lut']
                         layer = layer.point(red + green + blue + list(range(256)))
