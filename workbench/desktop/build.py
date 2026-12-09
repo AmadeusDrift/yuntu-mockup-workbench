@@ -5,8 +5,10 @@ import importlib.metadata
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -19,6 +21,10 @@ project = bootstrap.ROOT.parent
 release = project / 'release'
 stage = release / ('套图工作台-v' + VERSION)
 app_root = stage / 'resources' / 'app'
+
+EXCLUDED_SOURCE_DIRS = frozenset({'data', '__pycache__', 'native-src', 'target', '.git'})
+NATIVE_IGNORED_SUFFIXES = frozenset({'.pdb', '.lib', '.exp', '.def', '.tmp'})
+NATIVE_IGNORE_PATTERNS = ('__pycache__', '*.pyc', '*.pdb', '*.lib', '*.exp', '*.def', '*.tmp')
 
 
 def icon(destination):
@@ -41,8 +47,67 @@ def mcp_dependencies(vendor):
         raise ValueError('MCP 运行依赖目录须与 requirements-mcp.txt 一致，请使用 --mcp-vendor 指定。')
 
 
-def copy_electron(source):
-    source = source.resolve()
+def path_is_inside(candidate, ancestor):
+    try:
+        Path(candidate).resolve().relative_to(Path(ancestor).resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def assert_inside_release(target_path, release_dir):
+    root_release = (project / 'release').resolve()
+    rel = Path(release_dir).resolve()
+    target = Path(target_path).resolve()
+    if rel != root_release and root_release not in rel.parents:
+        raise ValueError('发行目录必须位于项目 release 目录内')
+    if target.parent != rel:
+        raise ValueError('发行目录范围无效')
+    return target
+
+
+def rmtree_readonly(target_path):
+    def handle_readonly(func, path_str, _exc):
+        try:
+            os.chmod(path_str, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        func(path_str)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(target_path, onexc=handle_readonly)
+    else:
+        shutil.rmtree(target_path, onerror=handle_readonly)
+
+
+def clean_stage_directory(stage_path, release_dir):
+    stage_resolved = assert_inside_release(stage_path, release_dir)
+    if not stage_resolved.exists():
+        return
+    trash = stage_resolved.with_name(f'.cleaning-{stage_resolved.name}-{uuid.uuid4().hex[:8]}')
+    try:
+        os.rename(stage_resolved, trash)
+    except PermissionError as exc:
+        raise PermissionError(
+            f'旧构建目录正被占用，请先关闭正在运行的候选版套图工作台后重试：{stage_resolved}'
+        ) from exc
+    try:
+        rmtree_readonly(trash)
+    except PermissionError as exc:
+        raise PermissionError(
+            f'清理旧构建目录失败（文件正被占用），请先关闭正在运行的候选版套图工作台后重试：{trash}'
+        ) from exc
+
+
+def resolve_python_source(python_from=None):
+    source = Path(python_from).resolve() if python_from else bootstrap.PORTABLE.resolve()
+    if not (source / 'runtime' / 'python.exe').is_file() or not (source / 'vendor').is_dir():
+        raise ValueError(f'便携 Python 目录无效，必须包含 runtime/python.exe 和 vendor/：{source}')
+    return source
+
+
+def validate_electron_source(source):
+    source = Path(source).resolve()
     previous = source / 'resources/app/package.json'
     distribution = source.parent / 'desktop-build.json'
     if (not previous.is_file() or not distribution.is_file()
@@ -50,20 +115,75 @@ def copy_electron(source):
             or json.loads(distribution.read_text(encoding='utf-8')).get('electron') != '45.1.0'
             or not (source / '套图工作台.exe').is_file()):
         raise ValueError('必须提供使用 Electron 45.1.0 的套图工作台构建目录。')
+    return source
+
+
+def copy_electron(source):
+    source = validate_electron_source(source)
     def ignore(folder, names):
         relative = Path(folder).resolve().relative_to(source)
         return set(names).intersection({'app'}) if relative == Path('resources') else set()
     shutil.copytree(source, stage, ignore=ignore)
 
 
-def build_portable(mcp_vendor=None, electron_from=None):
-    release.mkdir(exist_ok=True)
-    if stage.resolve().parent != release.resolve():
-        raise ValueError('发行目录范围无效')
-    if not stage.exists() and electron_from:
-        copy_electron(electron_from)
+def cached_electron_archive():
+    archive = next((Path.home()/'AppData/Local/electron/Cache').glob('*/electron-v45.1.0-win32-x64.zip'), None)
+    if archive is None:
+        raise FileNotFoundError('未找到缓存的 electron-v45.1.0-win32-x64.zip，请使用 --electron-from 指定兼容目录。')
+    return archive
+
+
+def is_tracked_source(relative_path):
+    parts = relative_path.parts
+    if any(part in EXCLUDED_SOURCE_DIRS for part in parts):
+        return False
+    if parts and parts[0] == 'native':
+        return relative_path.suffix.lower() not in NATIVE_IGNORED_SUFFIXES
+    return relative_path.suffix.lower() in ('.py', '.js', '.cjs', '.css', '.html', '.dll', '.pyd')
+
+
+def build_portable(mcp_vendor=None, electron_from=None, python_from=None):
+    release.mkdir(parents=True, exist_ok=True)
+    stage_resolved = assert_inside_release(stage, release)
+    python_source = resolve_python_source(python_from)
+    electron_source = validate_electron_source(electron_from) if electron_from else None
+    mcp_source = Path(mcp_vendor).resolve() if mcp_vendor else None
+    if mcp_source:
+        mcp_dependencies(mcp_source)
+    else:
+        mcp_dependencies(app_root / 'mcp-vendor')
+
+    can_clean_stage = (
+        stage.exists()
+        and mcp_source is not None
+        and not path_is_inside(mcp_source, stage_resolved)
+        and not path_is_inside(python_source, stage_resolved)
+        and (electron_source is None or not path_is_inside(electron_source, stage_resolved))
+    )
+    if stage.exists() and not can_clean_stage and electron_source is not None and electron_source != stage_resolved:
+        raise ValueError(
+            '目标构建目录已存在且无法整体清理，无法应用外部 --electron-from；请同时提供外部 --mcp-vendor 或先清理目标目录。'
+        )
+
+    archive = None
+    if (not stage.exists() or can_clean_stage) and not electron_source:
+        archive = cached_electron_archive()
+
+    if can_clean_stage:
+        print(f'Cleaning previous stage directory: {stage_resolved}', flush=True)
+        clean_stage_directory(stage_resolved, release)
+    elif stage.exists():
+        # Preserve reusable directories inside stage while purging stale app files.
+        for stale in (app_root / 'workbench', app_root / 'seed'):
+            if stale.exists() and path_is_inside(stale, stage_resolved):
+                rmtree_readonly(stale)
+        if python_from is not None and (app_root / 'python').exists() and not path_is_inside(python_source, stage_resolved):
+            rmtree_readonly(app_root / 'python')
+
+    if not stage.exists() and electron_source:
+        copy_electron(electron_source)
     if not stage.exists():
-        archive = next((Path.home()/'AppData/Local/electron/Cache').glob('*/electron-v45.1.0-win32-x64.zip'))
+        archive = archive or cached_electron_archive()
         print('Extracting cached Electron 45.1.0...', flush=True)
         stage.mkdir()
         with zipfile.ZipFile(archive) as package:
@@ -75,20 +195,21 @@ def build_portable(mcp_vendor=None, electron_from=None):
     app_root.mkdir(parents=True, exist_ok=True)
     for name in ('main.cjs','preload.cjs','package.json','installer_helper.py','updater.cjs','update-public-key.pem'):
         shutil.copyfile(Path(__file__).parent/name,app_root/name)
-    print('Copying bundled Python and PSD engine...', flush=True)
+    print(f'Copying bundled Python and PSD engine from {python_source}...', flush=True)
     for name in ('runtime', 'vendor'):
         target=app_root/'python'/name
-        if not target.exists():
-            shutil.copytree(bootstrap.PORTABLE/name,target,ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
+        source_dir=python_source/name
+        if not target.exists() and target.resolve()!=source_dir.resolve():
+            shutil.copytree(source_dir,target,ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
     target = app_root / 'mcp-vendor'
-    mcp_dependencies(mcp_vendor or target)
-    if mcp_vendor:
-        if target.exists() and target.resolve() != mcp_vendor.resolve():
+    mcp_dependencies(mcp_source or target)
+    if mcp_source:
+        if target.exists() and target.resolve() != mcp_source.resolve():
             if target.resolve().parent != app_root.resolve() or stage.resolve() not in target.resolve().parents:
                 raise ValueError('MCP 依赖构建目录范围无效')
-            shutil.rmtree(target)
-        if target.resolve() != mcp_vendor.resolve():
-            shutil.copytree(mcp_vendor, target, ignore=shutil.ignore_patterns('__pycache__','*.pyc','bin','Scripts'))
+            rmtree_readonly(target)
+        if target.resolve() != mcp_source.resolve():
+            shutil.copytree(mcp_source, target, ignore=shutil.ignore_patterns('__pycache__','*.pyc','bin','Scripts'))
         mcp_dependencies(target)
     server=app_root/'workbench';server.mkdir(exist_ok=True)
     for source in bootstrap.ROOT.glob('*.py'):
@@ -96,6 +217,10 @@ def build_portable(mcp_vendor=None, electron_from=None):
             shutil.copyfile(source,server/source.name)
     for name in ('core','web','cloud-runtime'):
         shutil.copytree(bootstrap.ROOT/name,server/name,dirs_exist_ok=True,ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
+    native_source = bootstrap.ROOT / 'native'
+    if native_source.is_dir():
+        print('Copying native runtime artifacts...', flush=True)
+        shutil.copytree(native_source, server/'native', dirs_exist_ok=True, ignore=shutil.ignore_patterns(*NATIVE_IGNORE_PATTERNS))
     seed=app_root/'seed';seed.mkdir(exist_ok=True)
     # A transferable build must not reference PSDs on the build machine.
     (seed/'templates.json').write_text('[]\n',encoding='utf-8')
@@ -114,11 +239,14 @@ def build_portable(mcp_vendor=None, electron_from=None):
     inventory.write_text(json.dumps({'product':'yuntu-mockup-workbench','version':VERSION,'files':[
         {'path':p.relative_to(stage).as_posix(),'bytes':p.stat().st_size,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()}
         for p in sorted(stage.rglob('*')) if p.is_file() and p!=inventory]},ensure_ascii=False),encoding='utf-8')
+    tracked_sources = sorted(
+        (p for p in bootstrap.ROOT.rglob('*') if p.is_file() and is_tracked_source(p.relative_to(bootstrap.ROOT))),
+        key=lambda p: p.relative_to(bootstrap.ROOT).as_posix(),
+    )
     manifest={'version':VERSION,'electron':'45.1.0','files':sum(p.is_file() for p in stage.rglob('*')),
               'bytes':sum(p.stat().st_size for p in stage.rglob('*') if p.is_file()),
               'source_sha256':{str(p.relative_to(bootstrap.ROOT)):hashlib.sha256(p.read_bytes()).hexdigest()
-                  for p in bootstrap.ROOT.rglob('*') if p.is_file() and ('data' not in p.relative_to(bootstrap.ROOT).parts)
-                  and p.suffix in ('.py','.js','.cjs','.css','.html')}}
+                  for p in tracked_sources}}
     (release/'desktop-build.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
     print(json.dumps({'portable':str(executable),'bytes':manifest['bytes']}),flush=True)
 
@@ -189,14 +317,14 @@ def build_installer():
         'SetErrorLevel 20','Abort','un_remove_files:',
     ])
     # Delete only installed files, never recursively remove a user-selected directory.
-    for entry in stage.rglob('*'):
+    for entry in sorted(stage.rglob('*')):
         if entry.is_file():lines.append('Delete "$INSTDIR\\'+quote(entry.relative_to(stage))+'"')
     lines.extend(['Delete "$INSTDIR\\卸载套图工作台.exe"',
         'Delete "$INSTDIR\\.workbench-mcp-update.json"','Delete "$DataProfile\\backend-update.json"',
         'Delete "$DESKTOP\\套图工作台.lnk"','Delete "$SMPROGRAMS\\套图工作台\\套图工作台.lnk"',
         'RMDir "$SMPROGRAMS\\套图工作台"',
         'DeleteRegKey HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\YuntuMockupWorkbench"'])
-    for folder in sorted((p for p in stage.rglob('*') if p.is_dir()),key=lambda p:len(p.parts),reverse=True):
+    for folder in sorted((p for p in stage.rglob('*') if p.is_dir()),key=lambda p:(-len(p.parts),p.as_posix())):
         lines.append('RMDir "$INSTDIR\\'+quote(folder.relative_to(stage))+'"')
     lines.extend(['RMDir "$INSTDIR"','SectionEnd'])
     source.write_text('\n'.join(lines),encoding='utf-8-sig')
@@ -210,6 +338,7 @@ if __name__=='__main__':
     parser.add_argument('--portable-only',action='store_true')
     parser.add_argument('--candidate',action='store_true',help='Build in a separate versioned candidate directory')
     parser.add_argument('--electron-from',type=Path,help='Reuse the Electron runtime from an existing compatible distribution')
+    parser.add_argument('--python-from',type=Path,help='Read-only reuse of a portable Python directory containing runtime/ and vendor/')
     parser.add_argument('--mcp-vendor',type=Path,help='Offline target populated from requirements-mcp.txt')
     args=parser.parse_args()
     if args.candidate:
@@ -217,6 +346,5 @@ if __name__=='__main__':
         release.mkdir(parents=True,exist_ok=True)
         stage=release/('套图工作台-v'+VERSION)
         app_root=stage/'resources'/'app'
-    build_portable(args.mcp_vendor, args.electron_from)
+    build_portable(args.mcp_vendor, args.electron_from, args.python_from)
     if not args.portable_only:build_installer()
-

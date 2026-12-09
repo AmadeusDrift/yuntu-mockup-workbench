@@ -9,7 +9,7 @@ if(bridge){
     const top=document.querySelector('.topbar');
     if(!top||top.querySelector('.window-controls'))return;
     const controls=document.createElement('div');controls.className='window-controls';controls.setAttribute('aria-label','窗口操作');
-    for(const [action,label,icon] of [['minimize','最小化',svg('<path d="M3 8h10"/>')],['maximize','最大化',maximize],['close','关闭',svg('<path d="m4 4 8 8M12 4l-8 8"/>')]]){
+    for(const [action,label,icon] of [['minimize','最小化',svg('<path d="M3 8h10"/>')],['maximize','最大化',maximize],['close','最小化到托盘',svg('<path d="m4 4 8 8M12 4l-8 8"/>')]]){
       const button=document.createElement('button');button.type='button';button.dataset.windowAction=action;button.title=label;button.setAttribute('aria-label',label);button.innerHTML=icon;
       button.addEventListener('click',()=>bridge.action(action).catch(console.error));controls.append(button);
     }
