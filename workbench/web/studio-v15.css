@@ -1,0 +1,1675 @@
+/* v1.5.0 Light Studio UI System — unified tokens, workflow polish & tactile desktop feel. */
+
+:root {
+  /* Core surfaces */
+  --v15-bg: #f3f5f8;
+  --v15-surface: #ffffff;
+  --v15-surface-soft: #f8fafc;
+  --v15-canvas: #e9edf3;
+  --v15-sidebar: #fbfcfe;
+
+  /* Ink hierarchy */
+  --v15-ink: #16243b;
+  --v15-ink-2: #3b4f6b;
+  --v15-muted: #5d6e85;
+  --v15-subtle: #7e8ea5;
+
+  /* Borders */
+  --v15-border: #dce3ed;
+  --v15-border-strong: #c5d0df;
+  --v15-border-soft: #e8edf5;
+
+  /* Brand & semantic */
+  --v15-blue: #245de8;
+  --v15-blue-hover: #1a4ed0;
+  --v15-blue-soft: #eef4ff;
+  --v15-blue-border: #b5cdff;
+
+  --v15-info-bg: #eef5ff;
+  --v15-info-border: #bfd6ff;
+  --v15-info-ink: #1a4aa8;
+
+  --v15-amber-bg: #fff8e6;
+  --v15-amber-border: #f0cc7f;
+  --v15-amber-ink: #8a5608;
+
+  --v15-danger-bg: #fff1f3;
+  --v15-danger-border: #f6bac4;
+  --v15-danger-ink: #b4233c;
+
+  --v15-success-bg: #ecf9f1;
+  --v15-success-border: #b3e2c7;
+  --v15-success-ink: #186845;
+
+  /* Unified radii: 6 / 8 / 10 / 12 / 14 */
+  --v15-r-xs: 6px;
+  --v15-r-sm: 8px;
+  --v15-r-md: 10px;
+  --v15-r-lg: 12px;
+  --v15-r-xl: 14px;
+
+  /* Subtle elevation */
+  --v15-shadow-xs: 0 1px 2px rgba(20, 38, 68, 0.04);
+  --v15-shadow-sm: 0 2px 8px rgba(20, 38, 68, 0.055);
+  --v15-shadow-pop: 0 10px 28px rgba(16, 34, 62, 0.14), 0 2px 6px rgba(16, 34, 62, 0.06);
+  --v15-shadow-dialog: 0 22px 58px rgba(14, 30, 56, 0.22);
+
+  /* Motion */
+  --v15-ease: cubic-bezier(0.23, 1, 0.32, 1);
+  --v15-press-ms: 140ms;
+
+  /* Align legacy tokens from yuntu.css / app.css / studio.css */
+  --ink: var(--v15-ink);
+  --muted: var(--v15-muted);
+  --blue: var(--v15-blue);
+  --blue-dark: var(--v15-blue-hover);
+  --border: var(--v15-border);
+  --surface: var(--v15-bg);
+  --radius: var(--v15-r-lg);
+}
+
+/* ==========================================================================
+   1. Base Light Studio Canvas & Unified Controls
+   ========================================================================== */
+
+body,
+.app {
+  background: var(--v15-bg);
+  color: var(--v15-ink);
+}
+
+.workspace {
+  background: var(--v15-bg);
+}
+
+.card,
+.editor-panel,
+.preview-panel,
+.queue-composer,
+.queue-board {
+  background: var(--v15-surface);
+  border: 1px solid var(--v15-border);
+  border-radius: var(--v15-r-lg);
+  box-shadow: var(--v15-shadow-xs);
+}
+
+button,
+.button {
+  border: 1px solid var(--v15-border-strong);
+  border-radius: var(--v15-r-sm);
+  color: var(--v15-ink-2);
+  background: var(--v15-surface);
+  transition:
+    background-color var(--v15-press-ms) var(--v15-ease),
+    border-color var(--v15-press-ms) var(--v15-ease),
+    color var(--v15-press-ms) var(--v15-ease),
+    box-shadow var(--v15-press-ms) var(--v15-ease),
+    transform var(--v15-press-ms) var(--v15-ease);
+}
+
+button:hover:not(:disabled),
+.button:hover:not(:disabled) {
+  background: var(--v15-blue-soft);
+  border-color: var(--v15-blue-border);
+  color: var(--v15-blue-hover);
+}
+
+button:active:not(:disabled),
+.button:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+button.primary {
+  background: var(--v15-blue);
+  border-color: var(--v15-blue);
+  color: #fff;
+  box-shadow: 0 1px 2px rgba(36, 93, 232, 0.22);
+}
+
+button.primary:hover:not(:disabled) {
+  background: var(--v15-blue-hover);
+  border-color: var(--v15-blue-hover);
+  color: #fff;
+}
+
+button.text {
+  border-color: transparent;
+  background: transparent;
+  color: var(--v15-blue);
+}
+
+button.text:hover:not(:disabled) {
+  background: var(--v15-blue-soft);
+  border-color: transparent;
+  color: var(--v15-blue-hover);
+}
+
+/* Exempt precision / chrome controls from press scale */
+.window-controls button:active:not(:disabled),
+.scene-drag-handle:active:not(:disabled),
+.placement-resize:active:not(:disabled),
+.workflow-step:active:not(:disabled) {
+  transform: none;
+}
+
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+select {
+  border: 1px solid var(--v15-border-strong);
+  border-radius: var(--v15-r-sm);
+  background-color: var(--v15-surface);
+  color: var(--v15-ink);
+  transition:
+    border-color var(--v15-press-ms) var(--v15-ease),
+    background-color var(--v15-press-ms) var(--v15-ease);
+}
+
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):hover:not(:disabled),
+select:hover:not(:disabled) {
+  border-color: #aebcd1;
+}
+
+.search-control,
+.path-picker {
+  background: var(--v15-surface);
+  border: 1px solid var(--v15-border-strong);
+  border-radius: var(--v15-r-sm);
+  transition: border-color var(--v15-press-ms) var(--v15-ease);
+}
+
+.search-control:hover,
+.path-picker:hover {
+  border-color: #aebcd1;
+}
+
+.search-control input:not([type="checkbox"]):not([type="radio"]),
+.path-picker input:not([type="checkbox"]):not([type="radio"]) {
+  border: 0 !important;
+  background: transparent;
+  height: 32px;
+  min-height: 32px;
+  padding: 4px 0;
+  border-radius: 0;
+}
+
+input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  border-radius: 4px;
+  border-color: #9baac0;
+}
+
+/* Preserve strict 16px width on trim checkbox & form checkboxes */
+[data-setting="trim"] {
+  width: 16px !important;
+  height: 16px !important;
+}
+
+/* ==========================================================================
+   2. Sidebar, Topbar Deduplication & Engine Badge
+   ========================================================================== */
+
+.sidebar {
+  background: var(--v15-sidebar);
+  border-right: 1px solid var(--v15-border);
+}
+
+.brand {
+  height: 64px;
+  padding: 0 18px;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--v15-ink);
+}
+
+.brand-mark {
+  width: 30px;
+  height: 30px;
+  border-radius: var(--v15-r-sm);
+  background: var(--v15-blue);
+  box-shadow: 0 2px 6px rgba(36, 93, 232, 0.24);
+}
+
+.sidebar nav {
+  padding: 10px 10px;
+  gap: 4px;
+}
+
+.sidebar nav button {
+  min-height: 42px;
+  height: 42px;
+  padding: 9px 12px;
+  gap: 11px;
+  border-radius: var(--v15-r-sm);
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--v15-ink-2);
+}
+
+.sidebar nav button:hover:not(:disabled) {
+  background: #f0f4fa;
+  color: var(--v15-ink);
+}
+
+.sidebar nav button.active {
+  background: var(--v15-blue-soft);
+  color: var(--v15-blue);
+  font-weight: 650;
+}
+
+.topbar {
+  background: var(--v15-surface);
+  border-bottom: 1px solid var(--v15-border);
+  backdrop-filter: none;
+}
+
+.topbar > span {
+  color: var(--v15-muted);
+}
+
+.topbar strong {
+  color: var(--v15-ink);
+}
+
+/* Bottom-left service + engine status pill */
+.sidebar .service {
+  margin-top: auto;
+  padding: 12px 12px 14px;
+  border-top: 1px solid var(--v15-border-soft);
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+  font-size: 11px;
+  color: var(--v15-muted);
+}
+
+.service-main {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 2px;
+  min-width: 0;
+}
+
+.service-main i {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+}
+
+.service-main span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--v15-muted);
+}
+
+.engine-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 8px;
+  border-radius: var(--v15-r-xs);
+  border: 1px solid var(--v15-border);
+  background: var(--v15-surface);
+  color: var(--v15-ink-2);
+  font-size: 11px;
+  font-weight: 600;
+  text-align: left;
+}
+
+.engine-pill:hover:not(:disabled) {
+  border-color: var(--v15-blue-border);
+  background: var(--v15-blue-soft);
+  color: var(--v15-blue-hover);
+}
+
+.engine-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--v15-blue);
+}
+
+.engine-pill-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.engine-pill-perf {
+  flex: none;
+  font-size: 10px;
+  font-weight: 500;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(22, 36, 59, 0.06);
+  color: var(--v15-muted);
+}
+
+.engine-pill[data-engine-tone="rust"] {
+  background: #edf7f2;
+  border-color: #bfe4d1;
+  color: #146342;
+}
+
+.engine-pill[data-engine-tone="rust"] .engine-pill-dot {
+  background: #14995f;
+}
+
+.engine-pill[data-engine-tone="rust"] .engine-pill-perf {
+  background: rgba(20, 99, 66, 0.1);
+  color: #146342;
+}
+
+.engine-pill[data-engine-tone="compat"] {
+  background: #fff8ea;
+  border-color: #efd49a;
+  color: #8a5608;
+}
+
+.engine-pill[data-engine-tone="compat"] .engine-pill-dot {
+  background: #d48814;
+}
+
+.engine-pill[data-engine-tone="compat"] .engine-pill-perf {
+  background: rgba(138, 86, 8, 0.1);
+  color: #8a5608;
+}
+
+.engine-pill[data-engine-tone="auto"] {
+  background: var(--v15-blue-soft);
+  border-color: var(--v15-blue-border);
+  color: var(--v15-blue-hover);
+}
+
+.engine-pill[data-engine-tone="auto"] .engine-pill-perf {
+  background: rgba(36, 93, 232, 0.1);
+  color: var(--v15-blue-hover);
+}
+
+.engine-pill[data-engine-tone="offline"] {
+  background: var(--v15-danger-bg);
+  border-color: var(--v15-danger-border);
+  color: var(--v15-danger-ink);
+}
+
+.engine-pill[data-engine-tone="offline"] .engine-pill-dot {
+  background: #df3a56;
+}
+
+.engine-inline-status {
+  margin: 8px 0 0;
+  padding: 7px 10px;
+  border-radius: var(--v15-r-xs);
+  background: var(--v15-surface-soft);
+  border: 1px solid var(--v15-border-soft);
+  color: var(--v15-ink-2);
+}
+
+/* ==========================================================================
+   3. Workflow Steps & Template Cards Polish
+   ========================================================================== */
+
+.workflow-steps {
+  border-bottom: 1px solid var(--v15-border);
+}
+
+.workflow-step {
+  border-radius: var(--v15-r-sm) var(--v15-r-sm) 0 0;
+}
+
+.workflow-step:hover:not(:disabled) {
+  background: #e9eef7;
+  color: var(--v15-ink);
+}
+
+.workflow-step.current::after {
+  height: 2.5px;
+  border-radius: 2px 2px 0 0;
+}
+
+.template-card {
+  border: 1px solid var(--v15-border);
+  border-radius: var(--v15-r-md);
+  transition:
+    border-color var(--v15-press-ms) var(--v15-ease),
+    background-color var(--v15-press-ms) var(--v15-ease),
+    box-shadow var(--v15-press-ms) var(--v15-ease);
+}
+
+.template-card:hover {
+  border-color: #b7c8e2;
+  box-shadow: var(--v15-shadow-xs);
+}
+
+.template-card.selected,
+.template-card.current {
+  border-color: var(--v15-blue);
+  background: var(--v15-blue-soft);
+}
+
+.template-card-cover {
+  background: var(--v15-canvas);
+}
+
+.template-card-cover:hover:not(:disabled) {
+  background: #e1e7f0;
+}
+
+.template-card .configuring {
+  border-radius: var(--v15-r-xs);
+  background: var(--v15-blue);
+}
+
+/* Keep collapsed #scene-settings compact (< 60px) */
+.scene-settings {
+  margin: 0 0 10px;
+  padding: 0 0 6px;
+}
+
+/* ==========================================================================
+   4. Pain Point 1 — Step 2 Artwork Selection Card Denoising
+   ========================================================================== */
+
+.artwork-grid {
+  gap: 10px;
+}
+
+.artwork-select-tools {
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px;
+  border-radius: var(--v15-r-sm);
+  background: var(--v15-surface-soft);
+  border: 1px solid var(--v15-border-soft);
+}
+
+.artwork-select-tools .selection-toolbar {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.artwork-select-tools > label.export-scope {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  white-space: nowrap;
+}
+
+.artwork-select-tools > label.export-scope select {
+  width: auto;
+  min-width: 140px;
+}
+
+.artwork-choice {
+  position: relative;
+  min-width: 0;
+  border: 1px solid var(--v15-border);
+  border-radius: var(--v15-r-md);
+  background: var(--v15-surface);
+  overflow: hidden;
+  transition:
+    border-color var(--v15-press-ms) var(--v15-ease),
+    background-color var(--v15-press-ms) var(--v15-ease),
+    box-shadow var(--v15-press-ms) var(--v15-ease);
+}
+
+.artwork-choice:hover {
+  border-color: #b6c6df;
+  box-shadow: var(--v15-shadow-xs);
+}
+
+.artwork-choice.is-picked {
+  border-color: var(--v15-blue);
+  background: var(--v15-blue-soft);
+  box-shadow: inset 0 0 0 1px rgba(36, 93, 232, 0.22);
+}
+
+.artwork-choice.artwork-skipped {
+  border-color: var(--v15-amber-border);
+  background: #fffdf7;
+}
+
+.artwork-choice .artwork-tile {
+  display: block;
+  width: 100%;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 6px;
+  box-shadow: none;
+}
+
+.artwork-choice .artwork-tile:hover:not(:disabled) {
+  background: transparent;
+  border-color: transparent;
+  color: var(--v15-ink);
+}
+
+.artwork-choice .artwork-tile.selected {
+  background: #edf3ff;
+  box-shadow: inset 0 0 0 1.5px var(--v15-blue);
+}
+
+.artwork-choice .artwork-image {
+  border-radius: var(--v15-r-xs);
+  background: var(--v15-canvas);
+}
+
+.artwork-choice .artwork-image img {
+  transition: none;
+}
+
+.artwork-choice.artwork-skipped .artwork-image img {
+  opacity: 0.48;
+  filter: grayscale(0.45);
+}
+
+.artwork-choice .artwork-name {
+  padding: 6px 2px 1px;
+  font-size: 11px;
+  color: var(--v15-ink-2);
+}
+
+.artwork-choice .artwork-check {
+  right: 5px;
+  bottom: 5px;
+  width: 18px;
+  height: 18px;
+  font-size: 11px;
+  background: var(--v15-blue);
+  box-shadow: 0 1px 4px rgba(20, 42, 82, 0.28);
+}
+
+/* Top-left pick checkbox flag: always in layout & clickable */
+.artwork-choice > label.artwork-flag-pick {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 3;
+  margin: 0;
+  padding: 2px;
+  border-radius: var(--v15-r-xs);
+  background: rgba(255, 255, 255, 0.88);
+  border: 1px solid rgba(182, 198, 223, 0.85);
+  box-shadow: 0 1px 3px rgba(18, 36, 66, 0.1);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.72;
+  transition:
+    opacity var(--v15-press-ms) var(--v15-ease),
+    background-color var(--v15-press-ms) var(--v15-ease),
+    border-color var(--v15-press-ms) var(--v15-ease);
+}
+
+.artwork-choice:hover > label.artwork-flag-pick,
+.artwork-choice:focus-within > label.artwork-flag-pick,
+.artwork-choice.is-picked > label.artwork-flag-pick {
+  opacity: 1;
+}
+
+.artwork-choice.is-picked > label.artwork-flag-pick {
+  background: #ffffff;
+  border-color: var(--v15-blue-border);
+}
+
+.artwork-choice > label.artwork-flag-pick input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  min-width: 15px;
+}
+
+/* Top-right overview / skip corner pills: silent at rest, crisp on hover/focus/active */
+.artwork-corner-actions {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  pointer-events: auto;
+}
+
+.artwork-corner-actions > label.artwork-flag-pill {
+  position: relative;
+  margin: 0;
+  padding: 2px 6px 2px 4px;
+  border-radius: var(--v15-r-xs);
+  border: 1px solid rgba(194, 206, 224, 0.9);
+  background: rgba(255, 255, 255, 0.92);
+  box-shadow: 0 1px 3px rgba(18, 36, 66, 0.1);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--v15-ink-2);
+  cursor: pointer;
+  opacity: 0.01;
+  transition:
+    opacity var(--v15-press-ms) var(--v15-ease),
+    background-color var(--v15-press-ms) var(--v15-ease),
+    border-color var(--v15-press-ms) var(--v15-ease),
+    color var(--v15-press-ms) var(--v15-ease);
+}
+
+.artwork-corner-actions > label.artwork-flag-pill input[type="checkbox"] {
+  width: 12px;
+  height: 12px;
+  min-width: 12px;
+  border-radius: 3px;
+}
+
+.artwork-choice:hover .artwork-corner-actions > label.artwork-flag-pill,
+.artwork-choice:focus-within .artwork-corner-actions > label.artwork-flag-pill,
+.artwork-corner-actions > label.artwork-flag-pill.is-active {
+  opacity: 1;
+}
+
+.artwork-corner-actions > label.overview-check.is-active {
+  background: var(--v15-blue-soft);
+  border-color: var(--v15-blue-border);
+  color: var(--v15-blue-hover);
+  font-weight: 600;
+}
+
+.artwork-corner-actions > label.artwork-skip.is-active {
+  background: var(--v15-amber-bg);
+  border-color: var(--v15-amber-border);
+  color: var(--v15-amber-ink);
+  font-weight: 600;
+}
+
+@media (hover: none) {
+  .artwork-choice > label.artwork-flag-pick,
+  .artwork-corner-actions > label.artwork-flag-pill {
+    opacity: 0.94;
+  }
+}
+
+/* ==========================================================================
+   5. Pain Point 2 — Step 3 Fit Cards & Center Magnetic Snap Guides
+   ========================================================================== */
+
+.fit-options {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.fit-option {
+  min-height: 66px;
+  padding: 10px 11px;
+  border-radius: var(--v15-r-md);
+  border: 1px solid var(--v15-border);
+  background: var(--v15-surface);
+}
+
+.fit-option:hover:not(:disabled) {
+  border-color: var(--v15-blue-border);
+  background: #f7faff;
+}
+
+.fit-option.selected {
+  border-color: var(--v15-blue);
+  background: var(--v15-blue-soft);
+  box-shadow: inset 0 0 0 1px rgba(36, 93, 232, 0.16);
+}
+
+.fit-option.fit-option-wide {
+  grid-column: 1 / -1;
+  min-height: 46px;
+  padding: 9px 11px;
+  align-items: center;
+}
+
+.fit-option.fit-option-wide .option-indicator {
+  margin-top: 0;
+}
+
+.fit-option.fit-option-wide > span:last-child {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+}
+
+.fit-option.fit-option-wide small {
+  margin-top: 0;
+}
+
+#placement-fields {
+  padding-top: 16px;
+  gap: 12px 14px;
+  align-items: end;
+}
+
+.placement-stage {
+  border: 1px solid var(--v15-border-strong);
+  border-radius: var(--v15-r-sm);
+  background-color: var(--v15-canvas);
+}
+
+.placement-snap-line {
+  position: absolute;
+  pointer-events: none;
+  z-index: 4;
+  background: rgba(36, 93, 232, 0.88);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.72);
+}
+
+.placement-snap-line.snap-vertical {
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1.5px;
+  transform: translateX(-50%);
+}
+
+.placement-snap-line.snap-horizontal {
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 1.5px;
+  transform: translateY(-50%);
+}
+
+.placement-stage.snapped-x .placement-center,
+.placement-stage.snapped-y .placement-center {
+  opacity: 1;
+}
+
+/* ==========================================================================
+   6. Pain Point 3 — Compact 2-Layer Preview Header & Image Dialog Zoom
+   ========================================================================== */
+
+.preview-header {
+  padding: 9px 14px;
+  gap: 10px;
+  border-bottom: 1px solid var(--v15-border-soft);
+}
+
+.preview-header-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.preview-header-title h2 {
+  font-size: 15px;
+  margin: 0;
+  white-space: nowrap;
+}
+
+.preview-header-title small {
+  font-size: 11px;
+  color: var(--v15-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.preview-header-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.preview-selected {
+  padding: 6px 14px;
+  border-top: 0;
+  border-bottom: 1px solid var(--v15-border);
+  background: var(--v15-surface-soft);
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  column-gap: 8px;
+  row-gap: 0;
+  align-items: center;
+}
+
+.preview-selected .field-label {
+  font-size: 11px;
+  color: var(--v15-subtle);
+  white-space: nowrap;
+}
+
+.preview-selected strong {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--v15-ink);
+}
+
+.preview-selected-actions {
+  grid-column: 3;
+  grid-row: 1;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: nowrap;
+}
+
+.preview-selected-actions button {
+  grid-column: auto;
+  grid-row: auto;
+  min-height: 28px;
+  height: 28px;
+  padding: 3px 8px;
+  font-size: 11px;
+  border-radius: var(--v15-r-xs);
+  gap: 4px;
+}
+
+.preview-selected-actions button .ui-icon {
+  width: 13px;
+  height: 13px;
+}
+
+.preview-selected-actions button[aria-expanded="true"] {
+  background: var(--v15-blue-soft);
+  border-color: var(--v15-blue-border);
+  color: var(--v15-blue-hover);
+  font-weight: 600;
+}
+
+.preview-action-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--v15-border);
+  flex: none;
+  margin: 0 1px;
+}
+
+.overview-controls.overview-drawer {
+  padding: 8px 14px 10px;
+  background: var(--v15-surface);
+  border-bottom: 1px solid var(--v15-border);
+}
+
+.overview-controls.overview-drawer .overview-options {
+  padding-top: 0;
+}
+
+#preview-content {
+  padding: 10px 12px;
+  background: var(--v15-canvas);
+}
+
+.preview-meta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: none;
+  margin: 0 0 7px;
+  min-height: 0;
+}
+
+.preview-meta-bar:empty {
+  display: none;
+}
+
+.preview-meta-bar .preview-live-status {
+  margin: 0;
+  padding: 3px 8px;
+  border-radius: var(--v15-r-xs);
+  font-size: 11px;
+  flex: 0 1 auto;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.preview-meta-bar .preview-placement {
+  margin: 0;
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--v15-muted);
+  text-align: right;
+}
+
+.preview-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr));
+  gap: 10px;
+}
+
+.preview-grid.single-preview {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.preview-tile {
+  border: 1px solid var(--v15-border);
+  border-radius: var(--v15-r-md);
+  background: var(--v15-surface);
+  box-shadow: var(--v15-shadow-xs);
+  transition:
+    border-color var(--v15-press-ms) var(--v15-ease),
+    box-shadow var(--v15-press-ms) var(--v15-ease),
+    transform var(--v15-press-ms) var(--v15-ease);
+}
+
+.preview-tile:hover:not(:disabled) {
+  border-color: var(--v15-blue-border);
+  box-shadow: var(--v15-shadow-sm);
+}
+
+.preview-tile img,
+.overview-image img {
+  transition: none;
+}
+
+.preview-tools {
+  padding: 8px 14px;
+  border-top: 1px solid var(--v15-border);
+  background: var(--v15-surface);
+}
+
+.preview-modes button {
+  min-height: 30px;
+  border-radius: var(--v15-r-xs);
+}
+
+/* Upgraded Large Image Viewer (#image-dialog) */
+#image-dialog {
+  padding: 0;
+  width: min(92vw, 1280px);
+  height: min(90vh, 880px);
+  max-width: 94vw;
+  max-height: 92vh;
+  background: var(--v15-surface);
+  border: 1px solid var(--v15-border);
+  border-radius: var(--v15-r-xl);
+  box-shadow: var(--v15-shadow-dialog);
+  overflow: hidden;
+}
+
+#image-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  animation: v15-pop-in 170ms var(--v15-ease);
+}
+
+#image-dialog::backdrop {
+  background: rgba(15, 29, 52, 0.56);
+  backdrop-filter: blur(4px);
+}
+
+#image-dialog .image-dialog-header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--v15-border);
+  background: var(--v15-surface);
+  flex: none;
+}
+
+#image-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--v15-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.image-dialog-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  border-radius: var(--v15-r-sm);
+  background: var(--v15-surface-soft);
+  border: 1px solid var(--v15-border);
+}
+
+.image-dialog-tools button {
+  min-height: 26px;
+  height: 26px;
+  padding: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--v15-r-xs);
+  background: transparent;
+  font-size: 12px;
+  color: var(--v15-ink-2);
+}
+
+.image-dialog-tools button:hover:not(:disabled) {
+  background: var(--v15-surface);
+  border-color: var(--v15-border);
+  color: var(--v15-ink);
+}
+
+.image-dialog-tools button[aria-pressed="true"] {
+  background: var(--v15-blue-soft);
+  border-color: var(--v15-blue-border);
+  color: var(--v15-blue-hover);
+  font-weight: 600;
+}
+
+.image-zoom-label {
+  min-width: 72px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--v15-ink-2);
+  padding: 0 4px;
+}
+
+.image-stage {
+  flex: 1;
+  min-height: 0;
+  background: var(--v15-canvas);
+  padding: 14px;
+  position: relative;
+  user-select: none;
+}
+
+.image-stage[data-zoom-mode="fit"] {
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+}
+
+.image-stage[data-zoom-mode="fit"] #large-image {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  cursor: zoom-in;
+}
+
+.image-stage[data-zoom-mode="zoom"] {
+  display: grid;
+  place-items: safe center;
+  overflow: auto;
+  cursor: grab;
+}
+
+.image-stage[data-zoom-mode="zoom"].panning {
+  cursor: grabbing;
+}
+
+.image-stage[data-zoom-mode="zoom"] #large-image {
+  max-width: none;
+  max-height: none;
+  object-fit: initial;
+}
+
+/* High-frequency arrow switching stays zero-animation instant */
+#image-dialog #large-image {
+  display: block;
+  border-radius: var(--v15-r-xs);
+  box-shadow: 0 4px 20px rgba(15, 32, 60, 0.12);
+  transition: none !important;
+  animation: none !important;
+}
+
+#image-dialog .image-navigation {
+  flex: none;
+  padding: 9px 14px;
+  border-top: 1px solid var(--v15-border);
+  background: var(--v15-surface);
+}
+
+#image-dialog .image-navigation button {
+  min-height: 32px;
+  padding: 5px 12px;
+  font-size: 12px;
+}
+
+/* ==========================================================================
+   7. Pain Point 4 — Unified Form Texture (Step 4, Queue, Next Batch)
+   ========================================================================== */
+
+.v15-form label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--v15-ink-2);
+  gap: 5px;
+}
+
+.v15-form input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+.v15-form select {
+  height: 36px;
+  min-height: 36px;
+  padding: 6px 10px;
+  font-size: 12.5px;
+  border-radius: var(--v15-r-sm);
+}
+
+.v15-form select {
+  padding-right: 28px;
+}
+
+.v15-form .path-picker input:not([type="checkbox"]):not([type="radio"]) {
+  height: 30px;
+  min-height: 30px;
+  padding: 4px 0;
+  border: 0;
+}
+
+.v15-form .form-grid {
+  gap: 12px 14px;
+  align-items: end;
+}
+
+.v15-form .form-grid label {
+  margin: 0;
+  display: grid;
+  gap: 5px;
+}
+
+.v15-form .form-grid label > input:not([type="checkbox"]):not([type="radio"]),
+.v15-form .form-grid label > select {
+  margin-top: 0;
+}
+
+.v15-form-group {
+  display: grid;
+  gap: 10px;
+}
+
+.v15-form-group + .v15-form-group {
+  padding-top: 14px;
+  border-top: 1px solid var(--v15-border-soft);
+}
+
+.v15-form-group-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--v15-ink);
+  letter-spacing: 0.01em;
+}
+
+.v15-advanced-group {
+  margin-top: 12px;
+}
+
+.v15-advanced-group + .v15-advanced-group {
+  padding-top: 14px;
+  border-top: 1px solid var(--v15-border-soft);
+}
+
+.v15-advanced-group .export-settings {
+  margin: 10px 0 6px;
+}
+
+/* Task Queue form harmony & 1060x700 safe height */
+.queue-page .page-heading {
+  margin-bottom: 14px;
+}
+
+.queue-composer > header,
+.queue-head {
+  padding: 13px 16px;
+}
+
+.queue-composer form {
+  gap: 12px;
+  padding: 14px 16px;
+}
+
+.queue-field {
+  gap: 5px;
+}
+
+.queue-source-actions button,
+.queue-path button {
+  min-height: 34px;
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
+.queue-prefs {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--v15-border-soft);
+}
+
+.queue-submit-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px;
+  align-items: stretch;
+}
+
+.queue-submit-row button {
+  min-height: 38px;
+}
+
+.queue-submit-row .queue-add.primary {
+  background: var(--v15-blue);
+  border-color: var(--v15-blue);
+  color: #fff;
+}
+
+.queue-submit-row .queue-add.primary:hover:not(:disabled) {
+  background: var(--v15-blue-hover);
+  border-color: var(--v15-blue-hover);
+  color: #fff;
+}
+
+/* Next Batch form harmony */
+.draft-subtitle {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--v15-muted);
+}
+
+.draft-config,
+.draft-sample {
+  gap: 12px;
+  padding: 18px;
+}
+
+.draft-templates {
+  max-height: 30vh;
+  border: 1px solid var(--v15-border-soft);
+  border-radius: var(--v15-r-sm);
+  padding: 4px 10px;
+  background: var(--v15-surface-soft);
+}
+
+.draft-path button,
+.draft-scope button {
+  min-height: 36px;
+  height: 36px;
+  padding: 5px 12px;
+  font-size: 12px;
+}
+
+.draft-preview-canvas {
+  min-height: 220px;
+  border-radius: var(--v15-r-md);
+  background: var(--v15-canvas);
+  border: 1px solid var(--v15-border);
+  padding: 12px;
+  display: grid;
+  place-items: center;
+}
+
+.draft-empty {
+  margin: 0;
+  font-size: 12px;
+  color: var(--v15-muted);
+  text-align: center;
+  line-height: 1.7;
+}
+
+.draft-footer {
+  background: var(--v15-bg);
+  border-top: 1px solid var(--v15-border);
+  margin-top: 12px;
+  padding: 12px 0;
+}
+
+/* ==========================================================================
+   8. Pain Point 5 — History Page Floating "More" Popover Menu
+   ========================================================================== */
+
+.history-actions {
+  align-items: center;
+  flex-wrap: nowrap;
+}
+
+.history-actions button {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.history-more-trigger {
+  color: var(--v15-muted);
+  border-color: var(--v15-border);
+  background: var(--v15-surface-soft);
+}
+
+.history-more-trigger[aria-expanded="true"] {
+  background: var(--v15-blue-soft);
+  border-color: var(--v15-blue-border);
+  color: var(--v15-blue-hover);
+}
+
+.v15-popover-menu {
+  position: fixed;
+  z-index: 90;
+  min-width: 136px;
+  padding: 5px;
+  background: var(--v15-surface);
+  border: 1px solid var(--v15-border);
+  border-radius: var(--v15-r-md);
+  box-shadow: var(--v15-shadow-pop);
+  display: grid;
+  gap: 2px;
+  animation: v15-pop-in 140ms var(--v15-ease);
+}
+
+.v15-popover-menu button {
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--v15-r-xs);
+  background: transparent;
+  justify-content: flex-start;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.v15-popover-menu button:hover:not(:disabled) {
+  background: var(--v15-surface-soft);
+}
+
+.v15-popover-menu button.error-text:hover:not(:disabled) {
+  background: var(--v15-danger-bg);
+  color: var(--v15-danger-ink) !important;
+}
+
+/* ==========================================================================
+   9. Pain Point 6 — Export Progress ETA & 4 Semantic Notice Cards
+   ========================================================================== */
+
+.transfer-eta {
+  display: inline-flex;
+  align-items: center;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--v15-blue-hover);
+}
+
+.transfer-eta.is-calculating {
+  font-weight: 500;
+  color: var(--v15-muted);
+}
+
+.transfer-row[data-tone="warning"] .transfer-row-meta b {
+  color: var(--v15-amber-ink);
+}
+
+.transfer-notice {
+  margin: 10px 0 12px;
+  padding: 11px 14px;
+  border-radius: var(--v15-r-md);
+  border: 1px solid var(--v15-info-border);
+  border-left-width: 3px;
+  background: var(--v15-info-bg);
+  color: var(--v15-info-ink);
+  overflow-wrap: anywhere;
+}
+
+.transfer-notice-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.transfer-notice-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+  background: currentColor;
+}
+
+.transfer-notice b {
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.45;
+}
+
+.transfer-notice p {
+  margin: 5px 0 0 16px;
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--v15-ink-2);
+}
+
+/* Semantic Card 1: Info (Blue — In Progress) */
+.transfer-notice[data-notice-tone="info"] {
+  background: var(--v15-info-bg);
+  border-color: var(--v15-info-border);
+  border-left-color: var(--v15-blue);
+  color: var(--v15-info-ink);
+}
+
+/* Semantic Card 2: Warning (Amber — Retrying / Excel Locked) */
+.transfer-notice[data-notice-tone="warning"] {
+  background: var(--v15-amber-bg);
+  border-color: var(--v15-amber-border);
+  border-left-color: #d98a12;
+  color: var(--v15-amber-ink);
+}
+
+.transfer-notice[data-notice-tone="warning"] p {
+  color: #6d470c;
+}
+
+/* Semantic Card 3: Danger (Red — Failed / Interrupted) */
+.transfer-notice[data-notice-tone="danger"] {
+  background: var(--v15-danger-bg);
+  border-color: var(--v15-danger-border);
+  border-left-color: #d62f4b;
+  color: var(--v15-danger-ink);
+}
+
+.transfer-notice[data-notice-tone="danger"] p {
+  color: #7e2233;
+}
+
+/* Semantic Card 4: Ready (Green — Completed / Excel Ready) */
+.transfer-notice[data-notice-tone="ready"] {
+  background: var(--v15-success-bg);
+  border-color: var(--v15-success-border);
+  border-left-color: #15945b;
+  color: var(--v15-success-ink);
+}
+
+.transfer-notice[data-notice-tone="ready"] p {
+  color: #20573e;
+}
+
+/* ==========================================================================
+   10. Dialog, Toast & Popover Transitions
+   ========================================================================== */
+
+@keyframes v15-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes v15-toast-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+#nas-result-dialog[open],
+#update-dialog[open],
+#batch-cleanup-dialog[open] {
+  border-radius: var(--v15-r-xl);
+  box-shadow: var(--v15-shadow-dialog);
+  animation: v15-pop-in 170ms var(--v15-ease);
+}
+
+#toast.toast {
+  border-radius: var(--v15-r-md);
+  box-shadow: var(--v15-shadow-pop);
+  animation: v15-toast-in 180ms var(--v15-ease);
+}
+
+/* ==========================================================================
+   11. Responsive Compatibility (1440x900 & 1060x700 Minimum Desktop)
+   ========================================================================== */
+
+@media (max-width: 1200px) {
+  .sidebar .service {
+    padding: 12px 8px;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .service-main {
+    justify-content: center;
+    padding: 0;
+  }
+
+  .service-main span,
+  .engine-pill-label,
+  .engine-pill-perf {
+    display: none;
+  }
+
+  .engine-pill {
+    width: 34px;
+    min-height: 28px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .sidebar .service .engine-pill .engine-pill-dot {
+    display: block;
+    width: 9px;
+    height: 9px;
+  }
+
+  .preview-selected {
+    padding: 6px 10px;
+    column-gap: 6px;
+  }
+
+  .preview-selected-actions button {
+    padding: 3px 6px;
+    font-size: 11px;
+  }
+
+  .preview-header {
+    padding: 8px 12px;
+  }
+
+  .preview-tools {
+    padding: 7px 12px;
+  }
+}
+
+@media (max-height: 780px) {
+  .queue-page .page-heading {
+    margin-bottom: 10px;
+  }
+
+  .queue-composer > header,
+  .queue-head {
+    padding: 10px 14px;
+  }
+
+  .queue-composer form {
+    gap: 8px;
+    padding: 10px 14px;
+  }
+
+  .v15-form input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  .v15-form select {
+    height: 33px;
+    min-height: 33px;
+    padding: 4px 9px;
+  }
+
+  .queue-submit-row button {
+    min-height: 34px;
+  }
+
+  .preview-header {
+    padding: 7px 12px;
+  }
+
+  .preview-selected {
+    padding: 5px 12px;
+  }
+
+  .preview-tools {
+    padding: 6px 12px;
+  }
+
+  #preview-content {
+    padding: 8px 10px;
+  }
+}
+
+@media (max-width: 1080px) {
+  .preview-selected .field-label {
+    display: none;
+  }
+
+  .preview-selected {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .preview-selected strong {
+    grid-column: 1;
+  }
+
+  .preview-selected-actions {
+    grid-column: 2;
+  }
+
+  .history-actions {
+    flex-wrap: wrap;
+  }
+}
+
+/* ==========================================================================
+   12. Reduced Motion Accessibility
+   ========================================================================== */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+
+  button:active:not(:disabled),
+  .button:active:not(:disabled) {
+    transform: none !important;
+  }
+}

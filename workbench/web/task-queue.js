@@ -61,7 +61,7 @@ export function createTaskQueue({state, current, locked, request, choose, refres
       <div class="page-heading"><div><h1>任务队列</h1><p>每组单独指定 PSD 和印花，按列表顺序连续导出。</p></div></div>
       <div class="queue-layout"><section class="queue-composer" aria-labelledby="queue-compose-title">
         <header><h2 id="queue-compose-title">添加一组配对</h2></header>
-        <form id="queue-form">
+        <form id="queue-form" class="v15-form">
           <div class="queue-field"><div class="queue-field-label"><label for="queue-template">PSD 模板</label><button type="button" class="text" data-action="import" data-edit>导入 PSD</button></div>
             <select id="queue-template" data-queue-field="template"><option value="">选择模板</option>
               ${templates.map(t=>`<option value="${esc(t.id)}" ${t.id===templateId()?'selected':''}>${esc(t.name)}</option>`).join('')}</select>
@@ -73,11 +73,13 @@ export function createTaskQueue({state, current, locked, request, choose, refres
             <input id="queue-output" data-queue-field="output" value="${esc(chosenOutput())}" placeholder="选择保存位置">
             <button type="button" data-queue="output">浏览</button></div></div>`)}</div>
           <div class="queue-prefs"><span>${nasExport.enabled?'JPG':esc(settings.format.toUpperCase())} · ${esc(size)} · 全部可导出场景</span>
-          <button type="button" data-page="workbench" class="text">在工作台调整参数</button></div>
+          <button type="button" data-page="workbench" class="text">调整参数</button></div>
           <p id="queue-error" role="alert" hidden></p>
           <div id="queue-preflight" aria-live="polite"></div>
-          <button type="button" data-queue="preflight">导出预检</button>
-          <button type="submit" class="queue-add" data-queue="add">${icon('plus')} 加入队列</button>
+          <div class="queue-submit-row">
+            <button type="button" data-queue="preflight">导出预检</button>
+            <button type="submit" class="queue-add primary" data-queue="add">${icon('plus')} 加入队列</button>
+          </div>
         </form>
       </section><section class="queue-board" aria-label="运行顺序"><div id="queue-list"></div></section></div></div>`;
   }

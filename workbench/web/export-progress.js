@@ -7,6 +7,60 @@ const dateTime = new Intl.DateTimeFormat('zh-CN',{month:'2-digit',day:'2-digit',
 const speedText=speed=>speed>=1024*1024?(speed/(1024*1024)).toFixed(1)+' MB/s':speed>=1024?(speed/1024).toFixed(1)+' KB/s':Math.round(speed)+' B/s';
 const formatCount=n=>Number.isFinite(n)?number.format(n):'—';
 const displayed=new WeakMap();
+const etaTrackers=new Map();
+
+function formatDuration(seconds){
+  const total=Math.max(1,Math.round(seconds));
+  if(total<60)return `${total} 秒`;
+  const hours=Math.floor(total/3600);
+  const minutes=Math.floor((total%3600)/60);
+  const secs=total%60;
+  if(hours>0)return minutes?`${hours} 小时 ${minutes} 分`:`${hours} 小时`;
+  if(minutes>=10||secs===0)return `${minutes} 分钟`;
+  return `${minutes} 分 ${secs} 秒`;
+}
+
+function estimateEta(trackKey, done, total, active){
+  if(!active||!Number.isFinite(total)||total<=0||!Number.isFinite(done)||done>=total){
+    etaTrackers.delete(trackKey);
+    return null;
+  }
+  const now=Date.now();
+  let entry=etaTrackers.get(trackKey);
+  if(!entry||done<entry.lastDone||total!==entry.total){
+    entry={firstTime:now,lastTime:now,lastDone:done,total,emaRate:0,samples:0,lastEta:null};
+    etaTrackers.set(trackKey,entry);
+    return {calculating:true,text:'计算中…'};
+  }
+  const deltaDone=done-entry.lastDone;
+  const deltaSec=(now-entry.lastTime)/1000;
+  if(deltaDone>0&&deltaSec>=0.35){
+    const instantRate=deltaDone/deltaSec;
+    entry.emaRate=entry.emaRate>0?(entry.emaRate*0.72+instantRate*0.28):instantRate;
+    entry.lastDone=done;
+    entry.lastTime=now;
+    entry.samples+=1;
+  }else if(deltaSec>18&&entry.emaRate>0){
+    // Gently decay stale rate if no progress arrived for a while.
+    entry.emaRate*=0.85;
+    entry.lastTime=now;
+  }
+  const elapsed=(now-entry.firstTime)/1000;
+  if(done<=0||entry.samples<2||elapsed<1.5||entry.emaRate<=0.0001){
+    return {calculating:true,text:'计算中…'};
+  }
+  const rawEta=(total-done)/entry.emaRate;
+  const smoothed=entry.lastEta===null?rawEta:(entry.lastEta*0.6+rawEta*0.4);
+  entry.lastEta=smoothed;
+  return {calculating:false,text:'约 '+formatDuration(smoothed)};
+}
+
+function pruneTrackers(validIds){
+  for(const key of etaTrackers.keys()){
+    const id=key.split(':')[0];
+    if(!validIds.has(id))etaTrackers.delete(key);
+  }
+}
 
 function templateProgress(job, esc){
   if(!job.templates||job.templates.length<2||!job.groupImageCounts)return '';
@@ -65,10 +119,12 @@ function progressView(state, selection, esc) {
   const positions=new Map(uploadQueue.waitingIds.map((id,index)=>[id,index+1]));
   const isLive=j=>j.exportId===task.cloudExportId || j.live;
   const renderState=j=>isLive(j)&&['paused','stopping'].includes(task.status)?task.status:j.render;
-  const isExporting=j=>j.upload==='assembling'||(j.upload==='failed'&&j.deliveryStage==='excel');
+  const isExcelBlocked=j=>j.upload==='failed'&&j.deliveryStage==='excel';
+  const isExporting=j=>j.upload==='assembling'||isExcelBlocked(j);
   const pendingCount=j=>Math.max(0,(j.generated||0)-(j.confirmed||0));
   const stamp=j=>j.created?dateTime.format(j.created*1000):j.archiveDate||'';
   const canStart=j=>j.upload==='waiting'&&j.generated&&['running','complete'].includes(j.render)&&j!==active&&!positions.has(j.exportId);
+  pruneTrackers(new Set(jobs.keys()));
   const uploadLabel=j=>{
     if(positions.has(j.exportId))return '上传队列第 '+positions.get(j.exportId)+' 位';
     if(isExporting(j))return '云图已传齐';
@@ -84,16 +140,67 @@ function progressView(state, selection, esc) {
     if(j.render==='queued')return pendingRenders.includes(j.exportId)?'等待套图 · 第 '+(pendingRenders.indexOf(j.exportId)+1)+' 位':'准备套图';
     if(j.local||['queued','interrupted'].includes(j.render))return renderLabels[renderState(j)]||'等待套图';
     if(j.upload==='ready')return 'Excel 已就绪';
-    if(isExporting(j))return j.upload==='failed'?'出表待重试':'正在生成 Excel';
+    if(isExcelBlocked(j))return 'Excel 被占用 · 待重试';
+    if(isExporting(j))return '正在生成 Excel';
     if(j.upload==='waiting'&&!j.generated&&j.render==='running')return renderLabels[renderState(j)];
     return uploadLabel(j);
   };
   const btn=(action,title,primary=false)=>'<button'+(primary?' class="primary"':'')+' data-transfer-action="'+action+'" data-id="'+esc(selected.exportId)+'">'+title+'</button>';
+  function buildNotice(j, context, draining){
+    const rState=renderState(j);
+    if(isExcelBlocked(j)){
+      return {
+        tone:'warning',
+        title:'Excel 文件被占用，可一键重试',
+        body:j.message||'目标表格可能正被 WPS / Excel 打开，请关闭后点击「仅重新生成表格」，已上传的云图无需重新传输。'
+      };
+    }
+    if(j.upload==='retrying'){
+      const attempt=j.retryAttempt?`第 ${j.retryAttempt} 次自动重连`:'自动重连中';
+      let timing='';
+      if(j.retryAt){
+        const remain=Math.max(0,Math.ceil(j.retryAt-Date.now()/1000));
+        timing=remain>0?`约 ${formatDuration(remain)}后自动续传（${clock.format(j.retryAt*1000)}）`:'即将自动续传…';
+      }
+      return {
+        tone:'warning',
+        title:[attempt,timing].filter(Boolean).join(' · '),
+        body:j.message||'网络连接波动，系统正在等待自动续传，无需重新生成套图。'
+      };
+    }
+    if(j.upload==='failed'||['failed','interrupted'].includes(rState)){
+      return {
+        tone:'danger',
+        title:rState==='failed'?'套图处理失败':rState==='interrupted'?'任务已中断':'上传失败',
+        body:j.message||'处理未能完成，请查看原因后重试。'
+      };
+    }
+    if(j.upload==='ready'||(j.local&&rState==='complete')){
+      return {
+        tone:'ready',
+        title:j.upload==='ready'?'本批已就绪，可直接打开 Excel':'本批套图已完成',
+        body:j.message||(j.upload==='ready'?'全部图片已传齐并完成云图校验。':'全部图片已导出至本地输出目录。')
+      };
+    }
+    const infoBody=j.message||context||(draining?'正在保存上传断点，保存完成后可继续。':j.upload==='assembling'?'云图已全部确认，正在生成最终 Excel 链接表。':'');
+    if(infoBody){
+      return {
+        tone:'info',
+        title:draining?'正在暂停上传':j.upload==='assembling'?'正在生成 Excel':rState==='queued'?'排队等待中':rState==='paused'?'任务已暂停':'进度提示',
+        body:infoBody
+      };
+    }
+    return null;
+  }
   function detail(j){
     if(!j)return {header:'',body:'<p class="transfer-empty">提交导出后，可在这里查看套图、上传和 Excel 交付进度。</p>',actions:''};
-    const bar=(name,stage,count,total,unit)=>'<div class="transfer-meter"><div><b>'+name+'</b><span>'+formatCount(count)+' / '+formatCount(total)+' '+unit+'</span></div><progress aria-label="'+name+'" value="'+esc(count||0)+'" max="'+esc(total||1)+'"></progress>'+(stage?'<p>'+esc(stage)+'</p>':'')+'</div>';
+    const bar=(name,stage,count,total,unit,eta=null)=>{
+      const meta=[stage?esc(stage):'',eta?`<span class="transfer-eta${eta.calculating?' is-calculating':''}">预计剩余：${esc(eta.text)}</span>`:''].filter(Boolean).join(' · ');
+      return '<div class="transfer-meter"><div><b>'+name+'</b><span>'+formatCount(count)+' / '+formatCount(total)+' '+unit+'</span></div><progress aria-label="'+name+'" value="'+esc(count||0)+'" max="'+esc(total||1)+'"></progress>'+(meta?'<p>'+meta+'</p>':'')+'</div>';
+    };
     const position=positions.get(j.exportId);
     const draining=j===active&&j.upload==='paused';
+    const rState=renderState(j);
     let actions='', context='';
     if(j.render==='queued'){
       context=state.queue?.running?'轮到本批时自动开始套图。':'队列已暂停，可在任务队列中开始。';
@@ -108,31 +215,32 @@ function progressView(state, selection, esc) {
       if(j.upload==='ready')actions+=btn('open','打开本批 Excel',true);
       if(draining)context='正在保存上传断点，保存完成后可继续。';
       if(!draining&&['paused','interrupted','failed','retrying'].includes(j.upload))actions+=btn('retry',
-        j.render==='interrupted'?'继续套图和上传':isExporting(j)?'重试生成 Excel':j.upload==='retrying'?'立即重试':'继续上传',true);
+        j.render==='interrupted'?'继续套图和上传':isExcelBlocked(j)?'仅重新生成表格':isExporting(j)?'重试生成 Excel':j.upload==='retrying'?'立即重试':'继续上传',true);
       if(!position&&(j===active&&['running','waiting'].includes(j.upload)||j.upload==='retrying'))actions+=btn('pause','暂停上传');
       for(const path of (j.resultDirectories||[]))actions+='<button data-result-path="'+esc(path)+'">打开成品目录 · '+esc(path.split(/[\\/]/).at(-1))+'</button>';
     }else if(j.render==='complete')actions+='<button data-result-path="'+esc(j.output)+'">打开输出文件夹</button>';
     if(j===rendering&&['running','paused'].includes(task.status))actions+=btn(task.status==='paused'?'resume-render':'pause-render',task.status==='paused'?'继续套图':'暂停套图');
-    const renderLabel=renderLabels[renderState(j)]||'等待套图';
-    const estimatedRetry=j.upload==='retrying'&&j.retryAt?'约 '+clock.format(j.retryAt*1000)+' 自动续传 · 第 '+j.retryAttempt+' 次':'';
+    const renderLabel=renderLabels[rState]||'等待套图';
     const pending=pendingCount(j);
-    const delivery=j.upload==='ready'?'Excel 已就绪':j.upload==='assembling'?'正在生成 Excel':isExporting(j)?'出表待重试':'云图确认全部图片后自动生成';
+    const delivery=j.upload==='ready'?'Excel 已就绪':j.upload==='assembling'?'正在生成 Excel':isExcelBlocked(j)?'表格被占用，等待重新生成':isExporting(j)?'出表待重试':'云图确认全部图片后自动生成';
     const output=(j.upload==='ready'&&j.workbookPath)||j.output||[j.operatorId,j.groupLabel,j.archiveDate].filter(Boolean).join(' · ');
+    const renderEta=estimateEta(j.exportId+':render',j.local&&j.live?task.progress||0:j.generated||0,j.local&&j.live?task.total||0:j.imageCount||0,rState==='running');
+    const uploadEta=estimateEta(j.exportId+':upload',j.confirmed||0,j.imageCount||0,!j.local&&j.upload==='running');
+    const notice=buildNotice(j,context,draining);
+    const noticeHtml=notice?`<div class="transfer-notice" data-notice-tone="${notice.tone}" role="${notice.tone==='danger'?'alert':'status'}"><div class="transfer-notice-head"><span class="transfer-notice-dot" aria-hidden="true"></span><b>${esc(notice.title)}</b></div>${notice.body?'<p>'+esc(notice.body)+'</p>':''}</div>`:'';
     const header='<div><h2 tabindex="-1" data-transfer-heading>'+esc(j.product)+'</h2>'+
       (output?'<p class="transfer-path" title="'+esc(output)+'">'+esc(output)+'</p>':'')+'</div>'+
       (stamp(j)?'<small class="transfer-ref">'+esc(stamp(j))+'</small>':'');
     const body=
-      (j.render==='queued'?'<p>'+esc(label(j))+'</p><p>'+esc(context)+'</p>':j.local?(j.live?bar('套图进度',renderLabel,task.progress||0,task.total||0,'套'):'<p>'+esc(renderLabel)+'</p>'):
+      (j.render==='queued'?'<p>'+esc(label(j))+'</p>':j.local?(j.live?bar('套图进度',renderLabel,task.progress||0,task.total||0,'套',renderEta):'<p>'+esc(renderLabel)+'</p>'):
         '<div class="transfer-overview"><div><small>上传状态</small><strong>'+esc(draining?'正在暂停':label(j))+'</strong></div>'+
         '<div><small>已生成待确认</small><strong>'+number.format(pending)+' <small>张</small></strong></div>'+
         '<div><small>整套已传齐</small><strong>'+number.format(j.completeSets||0)+' / '+number.format(j.setCount||0)+' <small>套</small></strong></div></div>'+
-        (context?'<p class="transfer-context">'+esc(context)+'</p>':'')+
-        bar('本机已生成',renderLabel,j.generated,j.imageCount,'张')+
-        bar('云图已确认',j.partialSets?number.format(j.partialSets)+' 套部分传齐':'',j.confirmed,j.imageCount,'张')+
+        bar('本机已生成',renderLabel,j.generated,j.imageCount,'张',renderEta)+
+        bar('云图已确认',j.partialSets?number.format(j.partialSets)+' 套部分传齐':'',j.confirmed,j.imageCount,'张',uploadEta)+
         (j.upload==='running'&&j.telemetry?liveUpload(j.telemetry):'')+templateProgress(j,esc)+
         '<div class="transfer-delivery"><b>Excel 交付</b><span>'+esc(delivery)+'</span></div>')+
-      (j.message||estimatedRetry?'<div class="transfer-notice" role="status">'+(estimatedRetry?'<b>'+esc(estimatedRetry)+'</b>':'')+
-        (j.message?'<p>'+esc(j.message)+'</p>':'')+'</div>':'');
+      noticeHtml;
     return {header,body,actions};
   }
   const row=j=>{
@@ -142,8 +250,10 @@ function progressView(state, selection, esc) {
       count=j.confirmed===j.imageCount?total+' 张已确认'
         :'生成 '+formatCount(j.generated)+' / '+total+' · 确认 '+formatCount(j.confirmed)+' / '+total;
     }
-    const tone=j.upload==='failed'||['failed','interrupted'].includes(j.render)?'attention'
-      :j.upload==='ready'?'ready':j===active?'live':'normal';
+    const tone=isExcelBlocked(j)||j.upload==='retrying'?'warning'
+      :j.upload==='failed'||['failed','interrupted'].includes(j.render)?'attention'
+      :j.upload==='ready'||(j.local&&j.render==='complete')?'ready'
+      :j===active||j===rendering?'live':'normal';
     return {id:j.exportId,name:j.product,status:label(j),stamp:stamp(j),count,tone,selected:j===selected};
   };
   const waiting=uploadQueue.waitingIds.map(id=>jobs.get(id)).filter(Boolean);
