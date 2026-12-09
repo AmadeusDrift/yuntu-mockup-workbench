@@ -41,15 +41,19 @@ export function createNextBatch({snapshot, templates, choose, request, refresh, 
       const selected=draft.ids.includes(t.id);
       return `<div class="draft-template"><label><input type="checkbox" data-draft-template="${esc(t.id)}" ${checked(selected)}>${esc(t.name)}</label>${selected?`<div class="draft-scenes">${available(t).map(scene=>`<label><input type="checkbox" data-draft-scene="${esc(scene.id)}" data-template="${esc(t.id)}" ${checked(selectedScenes(t).includes(scene))}>${esc(scene.name)}</label>`).join('')}</div>`:''}</div>`;
     }).join('');
-    return `<section class="draft-page"><div class="transfer-title"><h1>配置下一批</h1><button data-page="progress">返回导出进度</button></div>
-    <fieldset class="draft-grid" ${busy?'disabled':''}><section class="card draft-config"><h2>PSD 与导出场景</h2>
-    <div class="draft-templates">${cards||'<p>请先在模板管理中导入 PSD。</p>'}</div><h2>印花与输出</h2>
+    return `<section class="draft-page"><div class="transfer-title"><div><h1>配置下一批</h1><p class="draft-subtitle">复用当前套图参数，独立配置模板、印花与输出目录后直接排入队列。</p></div><button data-page="progress">返回导出进度</button></div>
+    <fieldset class="draft-grid" ${busy?'disabled':''}><section class="card draft-config v15-form">
+    <div class="v15-form-group"><h2 class="v15-form-group-title">PSD 与导出场景</h2>
+    <div class="draft-templates">${cards||'<p class="draft-empty">请先在模板管理中导入 PSD。</p>'}</div></div>
+    <div class="v15-form-group"><h2 class="v15-form-group-title">印花与输出</h2>
     ${pathControl('input','印花文件夹',draft.input,'选择印花所在文件夹')}
     <div class="draft-scope">${options('scope','套图范围',[['all','全部印花'],['selected','仅选中的印花']],subset?'selected':'all')}
-    ${subset?`<button data-draft-action="subset">选择印花（${count}）</button>`:''}</div>
+    ${subset?`<button type="button" data-draft-action="subset">选择印花（${count}）</button>`:''}</div>
     ${pathControl('output','成品保存到',draft.output,'选择输出文件夹')}
     <div class="form-grid">${options('mode','交付方式',[['cloud','边套边传'],['local','先套后传']],draft.mode)}
-    ${draft.mode==='cloud'?input('product','云图产品名称',draft.product,'text','placeholder="沿用 PSD 文件名" maxlength="150"'):options('format','成品格式',[['jpg','JPG'],['png','PNG']],s.format)}
+    ${draft.mode==='cloud'?input('product','云图产品名称',draft.product,'text','placeholder="沿用 PSD 文件名" maxlength="150"'):options('format','成品格式',[['jpg','JPG'],['png','PNG']],s.format)}</div></div>
+    <div class="v15-form-group"><h2 class="v15-form-group-title">命名与画质参数</h2>
+    <div class="form-grid">
     ${options('layout','输出目录',[['folders','按模板和印花分文件夹'],['flat','集中到同一文件夹']],s.output_layout||'folders')}
     ${input('folder','产品 / SKU 命名',s.naming.folder)}
     ${s.output_layout==='flat'?input('flat','图片命名',s.flat_naming||'','text','placeholder="留空按顺序编号"'):input('image','图片命名',s.naming.image)}
@@ -59,13 +63,14 @@ export function createNextBatch({snapshot, templates, choose, request, refresh, 
     ${input('quality','JPG 质量',s.quality,'number','min="1" max="100"')}
     ${input('ppi','分辨率（PPI）',s.ppi,'number','min="1" max="2400"')}
     ${input('limit','处理印花上限',draft.limit,'number','min="0"')}
-    </div><p class="field-help">宽高均填 0 沿用 PSD 尺寸。处理上限填 0 套用全部所选印花。</p></section>
-    <section class="card draft-sample"><h2>导出预览</h2>
+    </div><p class="field-help">宽高均填 0 沿用 PSD 尺寸。处理上限填 0 套用全部所选印花。</p></div></section>
+    <section class="card draft-sample v15-form"><h2 class="v15-form-group-title">导出预览</h2>
     ${pathControl('sample','预览印花',draft.sample,'默认使用本批第一款印花')}
+    <div class="form-grid">
     ${options('template','预览模板',selectedTemplates().map(t=>[t.id,t.name]),t?.id)}
-    ${options('scene','预览场景',scenes.map(s=>[s.id,s.name]),scene?.id)}
-    <div class="actions"><button data-draft-action="single" ${scene?'':'disabled'}>单张预览</button><button data-draft-action="overview" ${scene?'':'disabled'}>整套总览</button></div>
-    <div data-draft-result aria-live="polite">${busy==='preview'?'正在生成预览…':result?`<figure><img src="${esc(result.url)}" alt="${esc(result.source)} 套图预览"><figcaption>${esc(result.source)} · ${result.count} 个场景</figcaption></figure>`:''}</div>
+    ${options('scene','预览场景',scenes.map(s=>[s.id,s.name]),scene?.id)}</div>
+    <div class="actions"><button type="button" data-draft-action="single" ${scene?'':'disabled'}>单张预览</button><button type="button" data-draft-action="overview" ${scene?'':'disabled'}>整套总览</button></div>
+    <div data-draft-result class="draft-preview-canvas" aria-live="polite">${busy==='preview'?'<p class="draft-empty">正在生成预览…</p>':result?`<figure><img src="${esc(result.url)}" alt="${esc(result.source)} 套图预览"><figcaption>${esc(result.source)} · ${result.count} 个场景</figcaption></figure>`:'<p class="draft-empty">点击「单张预览」或「整套总览」验证本批构图与命名效果。</p>'}</div>
     </section></fieldset><footer class="draft-footer"><span role="alert" data-draft-error>${esc(error)}</span>
     <button class="primary" data-draft-action="submit" ${busy?'disabled':''}>${busy==='submit'?'正在加入队列…':'加入套图队列'}</button></footer></section>`;
   }
