@@ -465,7 +465,7 @@ def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=No
                       if failed_only else files)
         if failed_only and not work_files:
             return dest, state
-        renderer=api.Renderer(manifest)  # Fully initialized shared, read-only assets/maps.
+        renderer=(api.Renderer(manifest, lazy_python_assets=True) if use_rust else api.Renderer(manifest))  # Fully initialized shared, read-only assets/maps.
         # Continue earlier batches with their original clipping behavior.
         state.setdefault('placement_version',1 if resume else api.PLACEMENT_VERSION)
         if state['placement_version']==1:

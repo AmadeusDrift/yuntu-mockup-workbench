@@ -19,6 +19,7 @@ from blend_modes import SUPPORTED_MODES
 _ENGINE_VERSION_FALLBACK = '1.5.0'
 _DLL_PATH = Path(__file__).resolve().parent.parent / 'native' / 'htc_native_core.dll'
 _ERR_BUF_SIZE = 512
+_ERR_FALLBACK_PYTHON = -7
 
 _LOAD_LOCK = threading.Lock()
 _LOAD_ATTEMPTED = False
@@ -31,6 +32,10 @@ _THREAD_PRIORITY_NORMAL = 0
 
 class RustEngineError(RuntimeError):
     """Raised when the native Rust engine reports an error."""
+
+
+class RustFallbackNeeded(RustEngineError):
+    """Raised when direct Rust file loading requests Pillow fallback (e.g. non-PNG, ICC, EXIF)."""
 
 
 class _HtcBuffer(ctypes.Structure):
@@ -59,6 +64,50 @@ def _configure_prototypes(lib: ctypes.CDLL) -> None:
 
     lib.htc_template_free.argtypes = [ctypes.c_void_p]
     lib.htc_template_free.restype = None
+
+    lib.htc_artwork_from_rgba.argtypes = [
+        ctypes.c_void_p,                  # rgba_ptr
+        ctypes.c_uint32,                  # width
+        ctypes.c_uint32,                  # height
+        ctypes.c_uint8,                   # trim
+        ctypes.c_int32,                   # brightness
+        ctypes.POINTER(ctypes.c_void_p),  # out_handle
+        ctypes.c_char_p,                  # err_buf
+        ctypes.c_size_t,                  # err_cap
+    ]
+    lib.htc_artwork_from_rgba.restype = ctypes.c_int32
+
+    lib.htc_artwork_load_file.argtypes = [
+        ctypes.c_char_p,                  # path_utf8
+        ctypes.c_size_t,                  # path_len
+        ctypes.c_uint8,                   # preserve_alpha
+        ctypes.c_uint8,                   # trim
+        ctypes.c_int32,                   # brightness
+        ctypes.POINTER(ctypes.c_void_p),  # out_handle
+        ctypes.c_char_p,                  # err_buf
+        ctypes.c_size_t,                  # err_cap
+    ]
+    lib.htc_artwork_load_file.restype = ctypes.c_int32
+
+    lib.htc_artwork_free.argtypes = [ctypes.c_void_p]
+    lib.htc_artwork_free.restype = None
+
+    lib.htc_render_scene_prepared.argtypes = [
+        ctypes.c_void_p,                  # template_handle
+        ctypes.c_uint32,                  # scene_index
+        ctypes.c_void_p,                  # artwork_handle (nullable)
+        ctypes.c_char_p,                  # params_json
+        ctypes.c_size_t,                  # params_len
+        ctypes.c_void_p,                  # out_buf
+        ctypes.c_size_t,                  # out_cap
+        ctypes.POINTER(ctypes.c_uint32),  # out_w
+        ctypes.POINTER(ctypes.c_uint32),  # out_h
+        ctypes.POINTER(ctypes.c_uint32),  # out_channels
+        ctypes.POINTER(ctypes.c_size_t),  # out_len
+        ctypes.c_char_p,                  # err_buf
+        ctypes.c_size_t,                  # err_cap
+    ]
+    lib.htc_render_scene_prepared.restype = ctypes.c_int32
 
     lib.htc_render_scene_rgba.argtypes = [
         ctypes.c_void_p,                  # template_handle
@@ -226,6 +275,124 @@ def can_render_scene(template_data, scene, artwork, settings=None) -> bool:
     return True
 
 
+class RustArtworkSession:
+    """Thread-safe per-product Rust `ArtworkSession` handle reused across all scenes."""
+
+    def __init__(self, lib, handle: ctypes.c_void_p):
+        self._lib = lib
+        self._lock = threading.Lock()
+        self._in_flight = 0
+        self._closing = False
+        self._handle = handle
+
+    @classmethod
+    def from_file(
+        cls,
+        path,
+        *,
+        preserve_alpha: bool = True,
+        trim: bool = False,
+        brightness: int = 0,
+    ) -> 'RustArtworkSession':
+        lib = _load_library()
+        if lib is None:
+            raise RustFallbackNeeded('Rust native engine is unavailable')
+        path_bytes = str(Path(path).resolve()).encode('utf-8')
+        handle = ctypes.c_void_p()
+        err_buf = ctypes.create_string_buffer(_ERR_BUF_SIZE)
+        rc = lib.htc_artwork_load_file(
+            path_bytes,
+            len(path_bytes),
+            1 if preserve_alpha else 0,
+            1 if trim else 0,
+            int(brightness),
+            ctypes.byref(handle),
+            err_buf,
+            _ERR_BUF_SIZE,
+        )
+        if rc == _ERR_FALLBACK_PYTHON:
+            msg = err_buf.value.decode('utf-8', errors='replace') or 'fallback to Pillow'
+            raise RustFallbackNeeded(msg)
+        if rc != 0 or not handle.value:
+            msg = err_buf.value.decode('utf-8', errors='replace') or f'htc_artwork_load_file failed ({rc})'
+            raise RustEngineError(msg)
+        return cls(lib, handle)
+
+    @classmethod
+    def from_image(
+        cls,
+        artwork: Image.Image,
+        *,
+        trim: bool = False,
+        brightness: int = 0,
+    ) -> 'RustArtworkSession':
+        lib = _load_library()
+        if lib is None:
+            raise RustEngineError('Rust native engine is unavailable')
+        rgba = artwork if artwork.mode == 'RGBA' else artwork.convert('RGBA')
+        try:
+            art_w, art_h = rgba.size
+            art_bytes = rgba.tobytes('raw', 'RGBA')
+        finally:
+            if rgba is not artwork:
+                rgba.close()
+        art_ptr = ctypes.cast(ctypes.c_char_p(art_bytes), ctypes.c_void_p)
+        handle = ctypes.c_void_p()
+        err_buf = ctypes.create_string_buffer(_ERR_BUF_SIZE)
+        rc = lib.htc_artwork_from_rgba(
+            art_ptr,
+            int(art_w),
+            int(art_h),
+            1 if trim else 0,
+            int(brightness),
+            ctypes.byref(handle),
+            err_buf,
+            _ERR_BUF_SIZE,
+        )
+        if rc != 0 or not handle.value:
+            msg = err_buf.value.decode('utf-8', errors='replace') or f'htc_artwork_from_rgba failed ({rc})'
+            raise RustEngineError(msg)
+        return cls(lib, handle)
+
+    @property
+    def is_open(self) -> bool:
+        with self._lock:
+            return bool(self._handle.value) and not self._closing
+
+    def _acquire(self) -> ctypes.c_void_p:
+        with self._lock:
+            if self._closing or not self._handle.value:
+                raise RustEngineError('RustArtworkSession is closed')
+            self._in_flight += 1
+            return self._handle
+
+    def _release(self) -> None:
+        handle_to_free = None
+        with self._lock:
+            self._in_flight -= 1
+            if self._closing and self._in_flight == 0 and self._handle.value:
+                handle_to_free = self._handle
+                self._handle = ctypes.c_void_p()
+        if handle_to_free is not None and self._lib is not None:
+            self._lib.htc_artwork_free(handle_to_free)
+
+    def close(self) -> None:
+        handle_to_free = None
+        with self._lock:
+            self._closing = True
+            if self._in_flight == 0 and self._handle.value:
+                handle_to_free = self._handle
+                self._handle = ctypes.c_void_p()
+        if handle_to_free is not None and self._lib is not None:
+            self._lib.htc_artwork_free(handle_to_free)
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
 class RustTemplateHandle:
     """Thread-safe wrapper around a preloaded Rust `LoadedTemplate` handle."""
 
@@ -388,6 +555,111 @@ class RustTemplateHandle:
                     self._handle = ctypes.c_void_p()
             if handle_to_free is not None:
                 self._lib.htc_template_free(handle_to_free)
+
+    def render_scene_prepared(
+        self,
+        scene_index: int,
+        scene: dict,
+        artwork_session: RustArtworkSession | None,
+        *,
+        fit: str = 'auto',
+        fit_policy: int = 2,
+        orientation: str = 'original',
+        rotation: float = 0.0,
+        scale: float = 100.0,
+        offset_x: float = 0.0,
+        offset_y: float = 0.0,
+        target_width: int = 0,
+        target_height: int = 0,
+        output_format: str = 'rgba',
+        normal_print_blend: bool = True,
+        allow_placement_overflow: bool | None = None,
+        performance_mode: str = 'balanced',
+    ) -> Image.Image:
+        with self._lock:
+            if self._closing or not self._handle.value:
+                raise RustEngineError('RustTemplateHandle is closed')
+            self._in_flight += 1
+            tpl_handle = self._handle
+
+        art_handle = ctypes.c_void_p(0)
+        acquired_art = False
+        try:
+            if artwork_session is not None:
+                art_handle = artwork_session._acquire()
+                acquired_art = True
+
+            fmt = 'rgb' if output_format in ('jpg', 'rgb') else 'rgba'
+            channels = 3 if fmt == 'rgb' else 4
+            expect_w = target_width if (target_width > 0 and target_height > 0) else int(scene['width'])
+            expect_h = target_height if (target_width > 0 and target_height > 0) else int(scene['height'])
+            cap = expect_w * expect_h * channels
+            out_buf = bytearray(cap)
+            out_array = (ctypes.c_ubyte * cap).from_buffer(out_buf)
+
+            perf = performance_mode if isinstance(performance_mode, str) and performance_mode in ('balanced', 'turbo') else 'balanced'
+            payload = {
+                'fit': fit,
+                'fit_policy': int(fit_policy),
+                'orientation': orientation,
+                'rotation': float(rotation),
+                'scale': float(scale),
+                'offset_x': float(offset_x),
+                'offset_y': float(offset_y),
+                'trim': False,
+                'brightness': 0,
+                'target_width': int(target_width),
+                'target_height': int(target_height),
+                'output_format': fmt,
+                'normal_print_blend': bool(normal_print_blend),
+                'performance_mode': perf,
+            }
+            if allow_placement_overflow is not None:
+                payload['allow_placement_overflow'] = bool(allow_placement_overflow)
+            params_bytes = json.dumps(payload, separators=(',', ':')).encode('utf-8')
+
+            out_w = ctypes.c_uint32(0)
+            out_h = ctypes.c_uint32(0)
+            out_ch = ctypes.c_uint32(0)
+            out_len = ctypes.c_size_t(0)
+            err_buf = ctypes.create_string_buffer(_ERR_BUF_SIZE)
+
+            rc = self._lib.htc_render_scene_prepared(
+                tpl_handle,
+                int(scene_index),
+                art_handle,
+                params_bytes,
+                len(params_bytes),
+                ctypes.addressof(out_array),
+                cap,
+                ctypes.byref(out_w),
+                ctypes.byref(out_h),
+                ctypes.byref(out_ch),
+                ctypes.byref(out_len),
+                err_buf,
+                _ERR_BUF_SIZE,
+            )
+            del out_array
+            if rc != 0:
+                msg = err_buf.value.decode('utf-8', errors='replace') or f'htc_render_scene_prepared failed ({rc})'
+                raise RustEngineError(msg)
+
+            mode = 'RGB' if out_ch.value == 3 else 'RGBA'
+            return Image.frombuffer(mode, (int(out_w.value), int(out_h.value)), out_buf, 'raw', mode, 0, 1)
+        finally:
+            if acquired_art and artwork_session is not None:
+                artwork_session._release()
+            handle_to_free = None
+            with self._lock:
+                self._in_flight -= 1
+                if self._closing and self._in_flight == 0 and self._handle.value:
+                    handle_to_free = self._handle
+                    self._handle = ctypes.c_void_p()
+            if handle_to_free is not None:
+                self._lib.htc_template_free(handle_to_free)
+
+
+_DEFAULT_HANDLE_RENDER_SCENE = RustTemplateHandle.render_scene
 
 
 def encode_png_fast_bytes(image: Image.Image, dpi: int = 72) -> bytes:

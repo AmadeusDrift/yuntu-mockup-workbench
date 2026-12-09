@@ -930,48 +930,90 @@ def project_placed_artwork(image, size, matrix, projection):
 
 
 class Renderer:
-    def __init__(self, manifest):
+    def __init__(self, manifest, *, lazy_python_assets=False):
         self.path=Path(manifest)
         self.data=json.loads(self.path.read_text(encoding='utf-8'))
         if self.data.get('version') not in (1,2,3,4,VERSION) or not self.data.get('scenes'):raise ValueError('模板版本无效或没有场景')
-        self.assets={}
+        self._assets={}
         self.mask_bounds={}
-        self.warp_maps={}
+        self._warp_maps={}
         self._fixed_images={}
         self._fixed_settings=None
         self._fixed_lock=threading.Lock()
-        self._static_layers={}
+        self._static_layers_map={}
+        self._python_assets_lock=threading.Lock()
+        self._python_assets_loaded=False
         self.allow_placement_overflow=bool(self.data.get('workbench'))
         self._rust_owner=id(self)
         self._rust_lock=threading.Lock()
         self._rust_handle=None
         self._rust_load_failed=False
         self._rust_closed=False
-        from accessory import accessory_asset_names
-        def walk(ops):
-            for op in ops:
-                names=[op[key] for key in ('asset','mask','base') if op.get(key)]
-                for name in (*names,*accessory_asset_names(op)):
-                    if name not in self.assets:
-                        file=(self.path.parent/name).resolve()
-                        if file.parent!=self.path.parent.resolve():raise ValueError('模板素材路径无效')
-                        with Image.open(file) as im:self.assets[name]=im.copy()
-                if op['kind'] in ('group','clipstack'):walk(op['ops'])
-                if op.get('base_op'):walk([op['base_op']])
-                if op['kind']=='slot':op['coeff']=coefficients(op['quad'],op['native_size'])
-                if op.get('warp') and op['warp'] not in self.warp_maps:
-                    from quilt_warp import load_map
-                    file=(self.path.parent/op['warp']).resolve()
-                    if file.parent!=self.path.parent.resolve():raise ValueError('网格素材路径无效')
-                    self.warp_maps[op['warp']]=load_map(file)
-                if op['kind']=='static':
-                    layer=self.assets[op['asset']]
-                    if op.get('mask'):
-                        layer=layer.copy();layer.putalpha(ImageChops.multiply(layer.getchannel('A'),self.assets[op['mask']]))
-                    shadow=op.get('shadow')
-                    if shadow:shadow=dict(shadow,opacity=shadow['opacity']*op.get('opacity',255)/255)
-                    self._static_layers[id(op)]=(apply_opacity(layer,op.get('opacity',255)),shadow_image(layer,shadow))
-        for scene in self.data['scenes']:walk(scene['ops'])
+        if not lazy_python_assets:
+            self._ensure_python_assets()
+
+    def _ensure_python_assets(self):
+        if getattr(self, '_python_assets_loaded', True) or getattr(self, '_rust_owner', None) != id(self):
+            return
+        with self._python_assets_lock:
+            if self._python_assets_loaded:
+                return
+            from accessory import accessory_asset_names
+            assets = self._assets
+            warp_maps = self._warp_maps
+            static_layers = self._static_layers_map
+            def walk(ops):
+                for op in ops:
+                    names=[op[key] for key in ('asset','mask','base') if op.get(key)]
+                    for name in (*names,*accessory_asset_names(op)):
+                        if name not in assets:
+                            file=(self.path.parent/name).resolve()
+                            if file.parent!=self.path.parent.resolve():raise ValueError('模板素材路径无效')
+                            with Image.open(file) as im:assets[name]=im.copy()
+                    if op['kind'] in ('group','clipstack'):walk(op['ops'])
+                    if op.get('base_op'):walk([op['base_op']])
+                    if op['kind']=='slot':op['coeff']=coefficients(op['quad'],op['native_size'])
+                    if op.get('warp') and op['warp'] not in warp_maps:
+                        from quilt_warp import load_map
+                        file=(self.path.parent/op['warp']).resolve()
+                        if file.parent!=self.path.parent.resolve():raise ValueError('网格素材路径无效')
+                        warp_maps[op['warp']]=load_map(file)
+                    if op['kind']=='static':
+                        layer=assets[op['asset']]
+                        if op.get('mask'):
+                            layer=layer.copy();layer.putalpha(ImageChops.multiply(layer.getchannel('A'),assets[op['mask']]))
+                        shadow=op.get('shadow')
+                        if shadow:shadow=dict(shadow,opacity=shadow['opacity']*op.get('opacity',255)/255)
+                        static_layers[id(op)]=(apply_opacity(layer,op.get('opacity',255)),shadow_image(layer,shadow))
+            for scene in self.data['scenes']:walk(scene['ops'])
+            self._python_assets_loaded = True
+
+    @property
+    def assets(self):
+        self._ensure_python_assets()
+        return self._assets
+
+    @assets.setter
+    def assets(self, value):
+        self._assets = value
+
+    @property
+    def warp_maps(self):
+        self._ensure_python_assets()
+        return self._warp_maps
+
+    @warp_maps.setter
+    def warp_maps(self, value):
+        self._warp_maps = value
+
+    @property
+    def _static_layers(self):
+        self._ensure_python_assets()
+        return self._static_layers_map
+
+    @_static_layers.setter
+    def _static_layers(self, value):
+        self._static_layers_map = value
 
     def close(self):
         if getattr(self, '_rust_owner', None) != id(self):
@@ -1034,13 +1076,34 @@ class Renderer:
     def _render_scene_rust(
         self, scene_index, scene, artwork, mode, *,
         fit_policy=2, orientation='original', rotation=0, placement=None,
-        target=(0, 0), output_format='rgba',
+        target=(0, 0), output_format='rgba', artwork_session=None,
     ):
         handle = self._get_rust_handle()
         if handle is None:
             return None
         scale, offset_x, offset_y = placement_values(placement)
         opts = placement if isinstance(placement, dict) else {}
+        import rust_engine
+        if (artwork_session is not None
+                and type(handle).render_scene is rust_engine._DEFAULT_HANDLE_RENDER_SCENE):
+            return handle.render_scene_prepared(
+                scene_index,
+                scene,
+                artwork_session,
+                fit=mode,
+                fit_policy=fit_policy,
+                orientation=orientation,
+                rotation=rotation,
+                scale=scale,
+                offset_x=offset_x,
+                offset_y=offset_y,
+                target_width=target[0],
+                target_height=target[1],
+                output_format=output_format,
+                normal_print_blend=bool(opts.get('normal_print_blend', False)),
+                allow_placement_overflow=bool(self.allow_placement_overflow),
+                performance_mode=opts.get('performance_mode', 'balanced'),
+            )
         return handle.render_scene(
             scene_index,
             scene,
@@ -1100,16 +1163,19 @@ class Renderer:
             scene_index = self._scene_index(scene)
             if scene_index is not None:
                 try:
+                    rust_session = prepared.get('_rust_session') if isinstance(prepared, dict) else None
                     rendered = self._render_scene_rust(
                         scene_index, scene, artwork, mode,
                         fit_policy=fit_policy, orientation=orientation,
                         rotation=rotation, placement=opts,
                         target=(0, 0), output_format='rgba',
+                        artwork_session=rust_session,
                     )
                     if rendered is not None:
                         return rendered
                 except Exception:
                     pass
+        self._ensure_python_assets()
         from accessory import prepare_scene_artwork, render_chain, render_stake
         options=dict(placement or {},fit=mode,fit_policy=fit_policy,orientation=orientation,rotation=rotation)
         artwork,attachment=prepare_scene_artwork(scene,artwork,options,prepared)
@@ -1257,7 +1323,7 @@ class Renderer:
         return compose(scene['ops'])
 
     def render(self,path,settings,scene_indices=None):
-        from artwork_selection import for_source
+        from artwork_selection import for_source, for_scene
         settings=for_source(settings,path)
         settings=dict(settings, normal_print_blend=True)
         from artwork_sources import group_members,validate_roles
@@ -1267,25 +1333,95 @@ class Renderer:
         brightness = settings.get('brightness', 0)
         keep_geometry = any(row.get('acrylic') or row.get('match_hanging')
                             for row in (settings,*settings.get('_source_scenes',{}).values()))
+        rust_session = None
+
+        def load_single_pillow():
+            if 'single' in images:
+                return images['single']
+            artwork = load_image(path, preserve_alpha=settings['fit'] in ('auto', 'cover_bleed'))
+            if settings.get('trim') and settings['fit'] != 'auto':
+                bounds = artwork.getchannel('A').getbbox()
+                if bounds:
+                    cropped = artwork.crop(bounds)
+                    if keep_geometry:
+                        from accessory import record_trim
+                        record_trim(cropped, artwork, bounds)
+                    artwork.close(); artwork = cropped
+            if brightness:
+                adjusted = adjust_artwork_brightness(artwork, brightness)
+                adjusted.info.update(artwork.info)
+                artwork.close()
+                artwork = adjusted
+            images['single'] = artwork
+            return artwork
+
         try:
-            for role,item in (members or {'single':path}).items():
-                artwork=load_image(item,preserve_alpha=settings['fit'] in ('auto','cover_bleed'))
-                if settings.get('trim') and settings['fit']!='auto':
-                    bounds=artwork.getchannel('A').getbbox()
-                    if bounds:
-                        cropped=artwork.crop(bounds)
-                        if keep_geometry:
-                            from accessory import record_trim
-                            record_trim(cropped,artwork,bounds)
-                        artwork.close();artwork=cropped
-                if brightness:
-                    adjusted = adjust_artwork_brightness(artwork, brightness)
-                    adjusted.info.update(artwork.info)
-                    artwork.close()
-                    artwork = adjusted
-                images[role]=artwork
-            yield from self._render_images(images if members else images['single'],settings,prepared,scene_indices)
+            target_scenes = [
+                sc for idx, sc in enumerate(self.data['scenes'])
+                if scene_indices is None or idx in scene_indices
+            ]
+            default_hooks = (
+                'render_scene' not in self.__dict__
+                and type(self).render_scene is _DEFAULT_RENDER_SCENE
+                and load_image is _DEFAULT_LOAD_IMAGE
+                and adjust_artwork_brightness is _DEFAULT_ADJUST_BRIGHTNESS
+                and fit_image is _DEFAULT_FIT_IMAGE
+                and prepare_cover_artwork is _DEFAULT_PREPARE_COVER_ARTWORK
+            )
+            rust_eligible_scenes = [
+                self._can_use_rust(sc, None, for_scene(settings, sc))
+                for sc in target_scenes
+            ] if (not members and not keep_geometry and settings.get('engine_mode', 'auto') != 'python') else []
+            all_rust = bool(target_scenes) and bool(rust_eligible_scenes) and all(rust_eligible_scenes)
+            any_rust = any(rust_eligible_scenes)
+
+            if all_rust and default_hooks and self._get_rust_handle() is not None:
+                import rust_engine
+                try:
+                    rust_session = rust_engine.RustArtworkSession.from_file(
+                        path,
+                        preserve_alpha=settings['fit'] in ('auto', 'cover_bleed'),
+                        trim=bool(settings.get('trim') and settings['fit'] != 'auto'),
+                        brightness=int(brightness),
+                    )
+                except rust_engine.RustEngineError:
+                    rust_session = None
+
+            if rust_session is not None:
+                prepared['_rust_session'] = rust_session
+                prepared['_lazy_pillow_loader'] = load_single_pillow
+                yield from self._render_images(None, settings, prepared, scene_indices)
+            else:
+                for role,item in (members or {'single':path}).items():
+                    if role == 'single' and not members:
+                        load_single_pillow()
+                        continue
+                    artwork=load_image(item,preserve_alpha=settings['fit'] in ('auto','cover_bleed'))
+                    if settings.get('trim') and settings['fit']!='auto':
+                        bounds=artwork.getchannel('A').getbbox()
+                        if bounds:
+                            cropped=artwork.crop(bounds)
+                            if keep_geometry:
+                                from accessory import record_trim
+                                record_trim(cropped,artwork,bounds)
+                            artwork.close();artwork=cropped
+                    if brightness:
+                        adjusted = adjust_artwork_brightness(artwork, brightness)
+                        adjusted.info.update(artwork.info)
+                        artwork.close()
+                        artwork = adjusted
+                    images[role]=artwork
+                if any_rust and not members and self._get_rust_handle() is not None:
+                    import rust_engine
+                    try:
+                        rust_session = rust_engine.RustArtworkSession.from_image(images['single'])
+                        prepared['_rust_session'] = rust_session
+                    except Exception:
+                        rust_session = None
+                yield from self._render_images(images if members else images['single'],settings,prepared,scene_indices)
         finally:
+            if rust_session is not None:
+                rust_session.close()
             for image in images.values():image.close()
 
     def _render_images(self,artwork,settings,prepared,scene_indices=None):
@@ -1299,6 +1435,8 @@ class Renderer:
             if fixed_settings!=self._fixed_settings:
                 self._fixed_images.clear()
                 self._fixed_settings=fixed_settings
+        rust_session = prepared.get('_rust_session') if isinstance(prepared, dict) else None
+        lazy_loader = prepared.get('_lazy_pillow_loader') if isinstance(prepared, dict) else None
         for scene_index,scene in enumerate(self.data['scenes']):
             if scene_indices is not None and scene_index not in scene_indices:continue
             fixed=bool(self.data.get('workbench') and scene.get('fixed'))
@@ -1325,10 +1463,13 @@ class Renderer:
                         placement=scene_settings,
                         target=target,
                         output_format=settings['format'],
+                        artwork_session=rust_session,
                     )
                 except Exception:
                     im=None
             if im is None:
+                if artwork is None and lazy_loader is not None:
+                    artwork = lazy_loader()
                 im=self.render_scene(scene,artwork,settings['fit'],prepared,fit_policy=settings.get('fit_policy',1),
                                      orientation=settings.get('orientation','original'),rotation=settings.get('rotation',0),
                                      placement=scene_settings)
@@ -1353,6 +1494,8 @@ class Renderer:
 
 
 _DEFAULT_RENDER_SCENE = Renderer.render_scene
+_DEFAULT_LOAD_IMAGE = load_image
+_DEFAULT_ADJUST_BRIGHTNESS = adjust_artwork_brightness
 
 
 def settings_checked(settings):

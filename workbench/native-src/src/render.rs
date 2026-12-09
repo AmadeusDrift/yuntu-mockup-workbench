@@ -1,21 +1,26 @@
 //! Full scene compositor executing a preloaded `LoadedTemplate` scene with
 //! JSON render parameters into RGBA or white-flattened RGB output.
+//! Supports both legacy one-shot raw RGBA (`render_scene`) and cross-scene
+//! cached `ArtworkSession` (`render_scene_prepared`).
 
+use crate::artwork::ArtworkSession;
 use crate::blend::{
-    blend_pass_through_in_place, composite_rgba_fused, composite_rgba_in_place, BlendMode,
+    blend_pass_through_in_place, composite_rgba_fused, composite_rgba_in_place,
+    composite_rgba_subrect, BlendMode,
 };
 use crate::codec::RgbaBuf;
 use crate::fit::{
     adjust_brightness_in_place, alpha_bbox, crop_rgba, fit_image, flatten_rgba_to_rgb_white,
     placed_artwork_sample, resize_canvas_contain_rgba, trim_alpha_rgba,
 };
-use crate::template::{ClipBase, CompiledOp, LoadedTemplate};
+use crate::template::{ClipBase, CompiledOp, CroppedRgba, LoadedTemplate};
 use crate::transform::{
     add_drop_shadow_in_place, compose_perspective_affine, project_perspective_rgba,
     transform_affine_rgba,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Deserialize, Debug)]
 pub struct RenderParams {
@@ -65,6 +70,13 @@ pub struct RenderOutput {
     pub data: Vec<u8>,
 }
 
+#[derive(Copy, Clone)]
+enum ArtworkInput<'a> {
+    None,
+    Raw(&'a RgbaBuf),
+    Prepared(&'a ArtworkSession),
+}
+
 fn crop_gray(src: &[u8], sw: usize, region: [usize; 4]) -> Vec<u8> {
     let [x0, y0, x1, y1] = region;
     let cw = x1 - x0;
@@ -78,12 +90,52 @@ fn crop_gray(src: &[u8], sw: usize, region: [usize; 4]) -> Vec<u8> {
     out
 }
 
+#[inline]
+fn composite_cropped_onto_canvas(
+    canvas: &mut [u8],
+    local_w: usize,
+    local_h: usize,
+    region: Option<[usize; 4]>,
+    cropped: &CroppedRgba,
+    mode: BlendMode,
+    blend_if: Option<[u8; 4]>,
+) {
+    let [cx0, cy0, cx1, cy1] = region.unwrap_or([0, 0, local_w, local_h]);
+    let [sx0, sy0, sx1, sy1] = cropped.bbox;
+    let ix0 = cx0.max(sx0);
+    let iy0 = cy0.max(sy0);
+    let ix1 = cx1.min(sx1);
+    let iy1 = cy1.min(sy1);
+    if ix0 >= ix1 || iy0 >= iy1 {
+        return;
+    }
+    let src_w = sx1 - sx0;
+    let src_h = sy1 - sy0;
+    composite_rgba_subrect(
+        canvas,
+        local_w,
+        local_h,
+        ix0 - cx0,
+        iy0 - cy0,
+        &cropped.data,
+        src_w,
+        src_h,
+        ix0 - sx0,
+        iy0 - sy0,
+        ix1 - ix0,
+        iy1 - iy0,
+        255,
+        blend_if,
+        mode,
+    );
+}
+
 fn compose_ops(
     tpl: &LoadedTemplate,
     ops: &[CompiledOp],
     scene_w: usize,
     scene_h: usize,
-    artwork: Option<&RgbaBuf>,
+    artwork: ArtworkInput<'_>,
     params: &RenderParams,
     allow_overflow: bool,
     fitted_cache: &mut HashMap<(usize, usize), RgbaBuf>,
@@ -94,16 +146,51 @@ fn compose_ops(
         Some([x0, y0, x1, y1]) => (x1 - x0, y1 - y0),
         None => (scene_w, scene_h),
     };
+
+    // Fast path: if canvas starts empty and op #0 is a full-canvas Normal static layer
+    // with no shadow or blend_if, initialize canvas via direct memcpy instead of zero+blend.
+    let mut start_idx = 0usize;
     let mut canvas = match initial {
         Some(v) => v,
-        None => vec![0u8; local_w * local_h * 4],
+        None => {
+            if region.is_none() {
+                if let Some(CompiledOp::Static {
+                    prepared_idx,
+                    blend: BlendMode::Normal,
+                    blend_if: None,
+                    has_shadow: false,
+                }) = ops.first()
+                {
+                    let prep = &tpl.prepared_statics[*prepared_idx];
+                    if prep.shadow.is_none() {
+                        if let Some(ref layer) = prep.layer {
+                            if layer.bbox == [0, 0, local_w, local_h] {
+                                start_idx = 1;
+                                layer.data.clone()
+                            } else {
+                                vec![0u8; local_w * local_h * 4]
+                            }
+                        } else {
+                            start_idx = 1;
+                            vec![0u8; local_w * local_h * 4]
+                        }
+                    } else {
+                        vec![0u8; local_w * local_h * 4]
+                    }
+                } else {
+                    vec![0u8; local_w * local_h * 4]
+                }
+            } else {
+                vec![0u8; local_w * local_h * 4]
+            }
+        }
     };
 
     let placed = (params.scale - 100.0).abs() > 1e-9
         || params.offset_x.abs() > 1e-9
         || params.offset_y.abs() > 1e-9;
 
-    for op in ops {
+    for op in &ops[start_idx..] {
         match op {
             CompiledOp::Unsupported(reason) => {
                 return Err(format!("unsupported scene op: {reason}"));
@@ -111,18 +198,26 @@ fn compose_ops(
             CompiledOp::Static { prepared_idx, blend, blend_if, .. } => {
                 let prep = &tpl.prepared_statics[*prepared_idx];
                 if let Some(ref sh) = prep.shadow {
-                    if let Some(reg) = region {
-                        let cropped = crop_rgba(&sh.data, sh.w, reg[0], reg[1], reg[2], reg[3]);
-                        composite_rgba_in_place(&mut canvas, &cropped.data, local_w, local_h, BlendMode::Normal);
-                    } else {
-                        composite_rgba_in_place(&mut canvas, &sh.data, local_w, local_h, BlendMode::Normal);
-                    }
+                    composite_cropped_onto_canvas(
+                        &mut canvas,
+                        local_w,
+                        local_h,
+                        region,
+                        sh,
+                        BlendMode::Normal,
+                        None,
+                    );
                 }
-                if let Some(reg) = region {
-                    let cropped = crop_rgba(&prep.layer.data, prep.layer.w, reg[0], reg[1], reg[2], reg[3]);
-                    composite_rgba_fused(&mut canvas, &cropped.data, None, 255, *blend_if, local_w, local_h, *blend);
-                } else {
-                    composite_rgba_fused(&mut canvas, &prep.layer.data, None, 255, *blend_if, local_w, local_h, *blend);
+                if let Some(ref layer) = prep.layer {
+                    composite_cropped_onto_canvas(
+                        &mut canvas,
+                        local_w,
+                        local_h,
+                        region,
+                        layer,
+                        *blend,
+                        *blend_if,
+                    );
                 }
             }
             CompiledOp::Group { ops: child_ops, mask, shadow, opacity, blend, pass_through, blend_if } => {
@@ -307,7 +402,27 @@ fn compose_ops(
                 } else {
                     *blend
                 };
-                composite_rgba_fused(&mut canvas, &layer, None, *opacity, *blend_if, scene_w, scene_h, eff_blend);
+                if let Some([bx0, by0, bx1, by1]) = bounds {
+                    composite_rgba_subrect(
+                        &mut canvas,
+                        scene_w,
+                        scene_h,
+                        bx0,
+                        by0,
+                        &layer,
+                        scene_w,
+                        scene_h,
+                        bx0,
+                        by0,
+                        bx1 - bx0,
+                        by1 - by0,
+                        *opacity,
+                        *blend_if,
+                        eff_blend,
+                    );
+                } else {
+                    composite_rgba_fused(&mut canvas, &layer, None, *opacity, *blend_if, scene_w, scene_h, eff_blend);
+                }
             }
             CompiledOp::Slot {
                 native_size,
@@ -321,28 +436,48 @@ fn compose_ops(
                 blend_if,
                 rgb_lut,
             } => {
-                let art = artwork.ok_or("slot requires artwork image")?;
                 let stage = (native_size[0], native_size[1]);
                 let mask_ref = match mask {
                     Some(name) => Some(tpl.mask_assets.get(name).ok_or("slot mask missing")?),
                     None => None,
                 };
                 let mut layer = vec![0u8; scene_w * scene_h * 4];
+                let mut composite_bbox: Option<[usize; 4]> = None;
 
                 if placed || preview_native_size.is_some() {
                     let orig_stage = preview_native_size.map(|s| (s[0], s[1])).unwrap_or(stage);
-                    let sample = placed_artwork_sample(
-                        &art.data,
-                        art.w,
-                        art.h,
-                        stage,
-                        &params.fit,
-                        (params.scale, params.offset_x, params.offset_y),
-                        params.fit_policy,
-                        &params.orientation,
-                        params.rotation,
-                        orig_stage,
-                    )?;
+                    let sample_arc;
+                    let sample = match artwork {
+                        ArtworkInput::Prepared(sess) => {
+                            sample_arc = sess.get_placed_sample(
+                                stage,
+                                orig_stage,
+                                &params.fit,
+                                (params.scale, params.offset_x, params.offset_y),
+                                params.fit_policy,
+                                &params.orientation,
+                                params.rotation,
+                            )?;
+                            sample_arc.as_ref()
+                        }
+                        ArtworkInput::Raw(art) => {
+                            sample_arc = Arc::new(placed_artwork_sample(
+                                &art.data,
+                                art.w,
+                                art.h,
+                                stage,
+                                &params.fit,
+                                (params.scale, params.offset_x, params.offset_y),
+                                params.fit_policy,
+                                &params.orientation,
+                                params.rotation,
+                                orig_stage,
+                            )?);
+                            sample_arc.as_ref()
+                        }
+                        ArtworkInput::None => return Err("slot requires artwork image".to_string()),
+                    };
+
                     if allow_overflow && placed && sample.overflow && sample.mode == "contain" && mask_ref.is_none() {
                         let composed = compose_perspective_affine(*coeff, sample.matrix);
                         project_perspective_rgba(
@@ -360,20 +495,43 @@ fn compose_ops(
                         );
                     } else {
                         let white = sample.mode == "contain" && !(tpl.workbench || sample.preserve_alpha);
-                        let fill = if white { [255, 255, 255, 255] } else { [0, 0, 0, 0] };
-                        let fitted_data = transform_affine_rgba(
-                            &sample.image.data,
-                            sample.image.w,
-                            sample.image.h,
-                            stage.0,
-                            stage.1,
-                            sample.matrix,
-                            fill,
-                        );
+                        let stage_arc;
+                        let stage_vec;
+                        let fitted_slice: &[u8] = match artwork {
+                            ArtworkInput::Prepared(sess) => {
+                                stage_arc = sess.get_placed_stage(
+                                    stage,
+                                    orig_stage,
+                                    &params.fit,
+                                    (params.scale, params.offset_x, params.offset_y),
+                                    params.fit_policy,
+                                    &params.orientation,
+                                    params.rotation,
+                                    white,
+                                    sample,
+                                );
+                                &stage_arc.data
+                            }
+                            ArtworkInput::Raw(_) => {
+                                let fill = if white { [255, 255, 255, 255] } else { [0, 0, 0, 0] };
+                                stage_vec = transform_affine_rgba(
+                                    &sample.image.data,
+                                    sample.image.w,
+                                    sample.image.h,
+                                    stage.0,
+                                    stage.1,
+                                    sample.matrix,
+                                    fill,
+                                );
+                                &stage_vec
+                            }
+                            ArtworkInput::None => return Err("slot requires artwork image".to_string()),
+                        };
                         let bbox = intersect_bbox(*quad_bbox, mask_ref.and_then(|m| m.bbox));
+                        composite_bbox = bbox;
                         if let Some(bb) = bbox {
                             project_perspective_rgba(
-                                &fitted_data,
+                                fitted_slice,
                                 stage.0,
                                 stage.1,
                                 &mut layer,
@@ -388,23 +546,42 @@ fn compose_ops(
                         }
                     }
                 } else {
-                    if !fitted_cache.contains_key(&stage) {
-                        let fitted = fit_image(
-                            &art.data,
-                            art.w,
-                            art.h,
-                            stage.0,
-                            stage.1,
-                            &params.fit,
-                            tpl.workbench,
-                            params.fit_policy,
-                            &params.orientation,
-                            params.rotation,
-                        )?;
-                        fitted_cache.insert(stage, fitted);
-                    }
-                    let fitted = &fitted_cache[&stage];
+                    let fitted_arc;
+                    let fitted: &RgbaBuf = match artwork {
+                        ArtworkInput::Prepared(sess) => {
+                            fitted_arc = sess.get_fitted(
+                                stage.0,
+                                stage.1,
+                                &params.fit,
+                                tpl.workbench,
+                                params.fit_policy,
+                                &params.orientation,
+                                params.rotation,
+                            )?;
+                            fitted_arc.as_ref()
+                        }
+                        ArtworkInput::Raw(art) => {
+                            if !fitted_cache.contains_key(&stage) {
+                                let f = fit_image(
+                                    &art.data,
+                                    art.w,
+                                    art.h,
+                                    stage.0,
+                                    stage.1,
+                                    &params.fit,
+                                    tpl.workbench,
+                                    params.fit_policy,
+                                    &params.orientation,
+                                    params.rotation,
+                                )?;
+                                fitted_cache.insert(stage, f);
+                            }
+                            &fitted_cache[&stage]
+                        }
+                        ArtworkInput::None => return Err("slot requires artwork image".to_string()),
+                    };
                     let bbox = intersect_bbox(*quad_bbox, mask_ref.and_then(|m| m.bbox));
+                    composite_bbox = bbox;
                     if let Some(bb) = bbox {
                         project_perspective_rgba(
                             &fitted.data,
@@ -431,7 +608,29 @@ fn compose_ops(
                 } else {
                     *blend
                 };
-                composite_rgba_fused(&mut canvas, &layer, None, *opacity, *blend_if, scene_w, scene_h, eff_blend);
+                if let Some([bx0, by0, bx1, by1]) = composite_bbox {
+                    composite_rgba_subrect(
+                        &mut canvas,
+                        scene_w,
+                        scene_h,
+                        bx0,
+                        by0,
+                        &layer,
+                        scene_w,
+                        scene_h,
+                        bx0,
+                        by0,
+                        bx1 - bx0,
+                        by1 - by0,
+                        *opacity,
+                        *blend_if,
+                        eff_blend,
+                    );
+                } else if !placed && preview_native_size.is_none() {
+                    // Empty quad/mask intersection: nothing drawn.
+                } else {
+                    composite_rgba_fused(&mut canvas, &layer, None, *opacity, *blend_if, scene_w, scene_h, eff_blend);
+                }
             }
         }
     }
@@ -456,10 +655,10 @@ fn intersect_bbox(quad_bb: [usize; 4], mask_bb: Option<[usize; 4]>) -> Option<[u
     }
 }
 
-pub fn render_scene(
+fn render_scene_core(
     tpl: &LoadedTemplate,
     scene_index: usize,
-    artwork_rgba: Option<(&[u8], usize, usize)>,
+    artwork: ArtworkInput<'_>,
     params: &RenderParams,
 ) -> Result<RenderOutput, String> {
     let scene = tpl.scenes.get(scene_index).ok_or("scene_index out of range")?;
@@ -491,21 +690,6 @@ pub fn render_scene(
     }
     let _parallel_guard = crate::ParallelGuard::new(params.performance_mode == "turbo");
 
-    // Optional artwork trim & brightness preprocessing
-    let art_buf: Option<RgbaBuf> = match artwork_rgba {
-        Some((data, w, h)) if w > 0 && h > 0 => {
-            let mut buf = RgbaBuf { w, h, data: data.to_vec() };
-            if params.trim && params.fit != "auto" {
-                buf = trim_alpha_rgba(&buf);
-            }
-            if params.brightness != 0 {
-                adjust_brightness_in_place(&mut buf.data, params.brightness);
-            }
-            Some(buf)
-        }
-        _ => None,
-    };
-
     let allow_overflow = params.allow_placement_overflow.unwrap_or(tpl.workbench);
     let mut fitted_cache: HashMap<(usize, usize), RgbaBuf> = HashMap::new();
     let mut rgba = compose_ops(
@@ -513,7 +697,7 @@ pub fn render_scene(
         &scene.ops,
         scene.width,
         scene.height,
-        art_buf.as_ref(),
+        artwork,
         params,
         allow_overflow,
         &mut fitted_cache,
@@ -559,4 +743,43 @@ pub fn render_scene(
             data: rgba,
         })
     }
+}
+
+pub fn render_scene(
+    tpl: &LoadedTemplate,
+    scene_index: usize,
+    artwork_rgba: Option<(&[u8], usize, usize)>,
+    params: &RenderParams,
+) -> Result<RenderOutput, String> {
+    let art_buf: Option<RgbaBuf> = match artwork_rgba {
+        Some((data, w, h)) if w > 0 && h > 0 => {
+            let mut buf = RgbaBuf { w, h, data: data.to_vec() };
+            if params.trim && params.fit != "auto" {
+                buf = trim_alpha_rgba(&buf);
+            }
+            if params.brightness != 0 {
+                adjust_brightness_in_place(&mut buf.data, params.brightness);
+            }
+            Some(buf)
+        }
+        _ => None,
+    };
+    let input = match art_buf.as_ref() {
+        Some(buf) => ArtworkInput::Raw(buf),
+        None => ArtworkInput::None,
+    };
+    render_scene_core(tpl, scene_index, input, params)
+}
+
+pub fn render_scene_prepared(
+    tpl: &LoadedTemplate,
+    scene_index: usize,
+    artwork: Option<&ArtworkSession>,
+    params: &RenderParams,
+) -> Result<RenderOutput, String> {
+    let input = match artwork {
+        Some(sess) => ArtworkInput::Prepared(sess),
+        None => ArtworkInput::None,
+    };
+    render_scene_core(tpl, scene_index, input, params)
 }

@@ -464,6 +464,102 @@ pub fn composite_rgba_fused(
     }
 }
 
+/// Composite a rectangular sub-region `(rw x rh)` from `source` (stride `src_w`) at `(sx0, sy0)`
+/// directly onto `backdrop` (stride `dst_w`) at `(dx0, dy0)` without any temporary copy.
+pub fn composite_rgba_subrect(
+    backdrop: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    dx0: usize,
+    dy0: usize,
+    source: &[u8],
+    src_w: usize,
+    src_h: usize,
+    sx0: usize,
+    sy0: usize,
+    rw: usize,
+    rh: usize,
+    opacity: u8,
+    blend_if: Option<[u8; 4]>,
+    mode: BlendMode,
+) {
+    if rw == 0 || rh == 0 || opacity == 0 {
+        return;
+    }
+    if dx0.saturating_add(rw) > dst_w
+        || dy0.saturating_add(rh) > dst_h
+        || sx0.saturating_add(rw) > src_w
+        || sy0.saturating_add(rh) > src_h
+    {
+        return;
+    }
+    let dst_row_bytes = dst_w * 4;
+    let src_row_bytes = src_w * 4;
+    if backdrop.len() < dst_h * dst_row_bytes || source.len() < src_h * src_row_bytes {
+        return;
+    }
+
+    let gate_lut = blend_if.map(build_gray_gate_lut);
+    let npix = rw * rh;
+
+    let process_row = |ry: usize, b_row: &mut [u8]| {
+        let s_row = &source[(sy0 + ry) * src_row_bytes + sx0 * 4..(sy0 + ry) * src_row_bytes + (sx0 + rw) * 4];
+        let b_slice = &mut b_row[dx0 * 4..(dx0 + rw) * 4];
+        for x in 0..rw {
+            let o = x * 4;
+            let mut sa = s_row[o + 3] as u32;
+            if sa == 0 {
+                continue;
+            }
+            if opacity != 255 {
+                sa = ((sa as f32) * (opacity as f32) / 255.0).round_ties_even() as u32;
+                if sa == 0 {
+                    continue;
+                }
+            }
+            if let Some(ref gate) = gate_lut {
+                let ba = b_slice[o + 3];
+                if ba > 0 {
+                    let gray = (((b_slice[o] as u32 * 19595)
+                        + (b_slice[o + 1] as u32 * 38470)
+                        + (b_slice[o + 2] as u32 * 7471)
+                        + 32768)
+                        >> 16)
+                        .min(255) as usize;
+                    let g = gate[gray];
+                    let eff = if ba == 255 {
+                        g
+                    } else {
+                        let cov = ba as f32 / 255.0;
+                        1.0 - cov * (1.0 - g)
+                    };
+                    sa = (sa as f32 * eff).round_ties_even() as u32;
+                    if sa == 0 {
+                        continue;
+                    }
+                }
+            }
+            let mut b_arr = [b_slice[o], b_slice[o + 1], b_slice[o + 2], b_slice[o + 3]];
+            let s_arr = [s_row[o], s_row[o + 1], s_row[o + 2], sa as u8];
+            let opaque_b = mode == BlendMode::Multiply && b_arr[3] == 255;
+            blend_pixel_inline(&mut b_arr, s_arr, mode, opaque_b);
+            b_slice[o..o + 4].copy_from_slice(&b_arr);
+        }
+    };
+
+    let dst_sub = &mut backdrop[dy0 * dst_row_bytes..(dy0 + rh) * dst_row_bytes];
+    if crate::use_rayon() && npix >= 65_536 {
+        dst_sub
+            .par_chunks_exact_mut(dst_row_bytes)
+            .enumerate()
+            .for_each(|(ry, b_row)| process_row(ry, b_row));
+    } else {
+        for (ry, b_row) in dst_sub.chunks_exact_mut(dst_row_bytes).enumerate() {
+            process_row(ry, b_row);
+        }
+    }
+}
+
 /// Non-isolated pass-through group interpolation in premultiplied RGBA.
 pub fn blend_pass_through_in_place(
     backdrop: &mut [u8],

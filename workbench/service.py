@@ -700,7 +700,7 @@ class Service:
             manifest_digest=hashlib.sha256(manifest.read_bytes()).hexdigest()
             items=[]
             with self.cache.use(manifest):
-                renderer=engine.Renderer(manifest)
+                renderer=engine.Renderer(manifest, lazy_python_assets=(rust_engine.is_available() and settings.get('engine_mode', 'auto') != 'python'))
                 try:
                     indices=list(range(len(renderer.data['scenes']))) if scene is None else [scene]
                     total=len(paths)*len(indices)

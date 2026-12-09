@@ -65,37 +65,60 @@ pub fn resize_rgba_simd(
     Ok(RgbaBuf { w: dw, h: dh, data: dst_img.into_vec() })
 }
 
-/// Find non-zero alpha bounding box `(x0, y0, x1, y1, has_alpha)` or `None` if fully transparent.
-pub fn alpha_bbox(rgba: &[u8], w: usize, h: usize) -> Option<(usize, usize, usize, usize, bool)> {
+/// Single-pass alpha analysis: non-zero bbox, whether any alpha < 255, and count of alpha >= 250.
+#[derive(Copy, Clone, Debug)]
+pub struct AlphaStats {
+    pub x0: usize,
+    pub y0: usize,
+    pub x1: usize,
+    pub y1: usize,
+    pub has_alpha: bool,
+    pub opaque_cnt: usize,
+}
+
+pub fn analyze_alpha(rgba: &[u8], w: usize, h: usize) -> Option<AlphaStats> {
     let mut x0 = w;
     let mut y0 = h;
     let mut x1 = 0usize;
     let mut y1 = 0usize;
     let mut has_alpha = false;
+    let mut opaque_cnt = 0usize;
     for y in 0..h {
         let row = &rgba[y * w * 4..(y + 1) * w * 4];
-        let mut row_any = false;
-        for x in 0..w {
-            let a = row[x * 4 + 3];
+        let mut row_first = w;
+        let mut row_last = 0usize;
+        for (x, px) in row.chunks_exact(4).enumerate() {
+            let a = px[3];
             if a < 255 {
                 has_alpha = true;
             }
             if a != 0 {
-                if x < x0 { x0 = x; }
-                if x + 1 > x1 { x1 = x + 1; }
-                row_any = true;
+                if row_first == w {
+                    row_first = x;
+                }
+                row_last = x + 1;
+                if a >= 250 {
+                    opaque_cnt += 1;
+                }
             }
         }
-        if row_any {
+        if row_first < row_last {
+            if row_first < x0 { x0 = row_first; }
+            if row_last > x1 { x1 = row_last; }
             if y < y0 { y0 = y; }
-            if y + 1 > y1 { y1 = y + 1; }
+            y1 = y + 1;
         }
     }
     if x0 >= x1 || y0 >= y1 {
         None
     } else {
-        Some((x0, y0, x1, y1, has_alpha))
+        Some(AlphaStats { x0, y0, x1, y1, has_alpha, opaque_cnt })
     }
+}
+
+/// Find non-zero alpha bounding box `(x0, y0, x1, y1, has_alpha)` or `None` if fully transparent.
+pub fn alpha_bbox(rgba: &[u8], w: usize, h: usize) -> Option<(usize, usize, usize, usize, bool)> {
+    analyze_alpha(rgba, w, h).map(|s| (s.x0, s.y0, s.x1, s.y1, s.has_alpha))
 }
 
 pub fn crop_rgba(src: &[u8], sw: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> RgbaBuf {
@@ -152,31 +175,34 @@ pub struct AutoFitDecision {
     pub bounds: (usize, usize, usize, usize),
 }
 
-pub fn auto_fit_info(rgba: &[u8], w: usize, h: usize, tw: usize, th: usize, policy: u8) -> Result<AutoFitDecision, String> {
-    let Some((x0, y0, x1, y1, has_alpha)) = alpha_bbox(rgba, w, h) else {
-        return Err("印花图片完全透明，没有可放置的内容".to_string());
+pub fn auto_fit_from_stats(stats: AlphaStats, w: usize, h: usize, tw: usize, th: usize, policy: u8) -> AutoFitDecision {
+    let (cw, ch) = if stats.has_alpha {
+        (stats.x1 - stats.x0, stats.y1 - stats.y0)
+    } else {
+        (w, h)
     };
-    let (cw, ch) = if has_alpha { (x1 - x0, y1 - y0) } else { (w, h) };
     let ratio = (cw as f64 / ch as f64) / (tw as f64 / th as f64);
     let retained = ratio.min(1.0 / ratio);
     let mode = if policy == 1 {
-        if has_alpha || retained < 0.92 { "contain" } else { "cover" }
-    } else if !has_alpha {
+        if stats.has_alpha || retained < 0.92 { "contain" } else { "cover" }
+    } else if !stats.has_alpha {
         "cover"
     } else {
-        let mut opaque_cnt = 0usize;
-        for y in y0..y1 {
-            let row = &rgba[y * w * 4..(y + 1) * w * 4];
-            for x in x0..x1 {
-                if row[x * 4 + 3] >= 250 {
-                    opaque_cnt += 1;
-                }
-            }
-        }
-        let rectangular = (opaque_cnt as f64) / ((cw * ch) as f64) >= 0.98;
+        let rectangular = (stats.opaque_cnt as f64) / ((cw * ch) as f64) >= 0.98;
         if rectangular { "cover" } else { "contain" }
     };
-    Ok(AutoFitDecision { mode, has_alpha, bounds: (x0, y0, x1, y1) })
+    AutoFitDecision {
+        mode,
+        has_alpha: stats.has_alpha,
+        bounds: (stats.x0, stats.y0, stats.x1, stats.y1),
+    }
+}
+
+pub fn auto_fit_info(rgba: &[u8], w: usize, h: usize, tw: usize, th: usize, policy: u8) -> Result<AutoFitDecision, String> {
+    let Some(stats) = analyze_alpha(rgba, w, h) else {
+        return Err("印花图片完全透明，没有可放置的内容".to_string());
+    };
+    Ok(auto_fit_from_stats(stats, w, h, tw, th, policy))
 }
 
 /// V7 semantics: trim transparent margins and near-neutral white outer padding.
@@ -424,8 +450,9 @@ pub fn fit_rotated_artwork(
     Ok(RgbaBuf { w: tw, h: th, data })
 }
 
-/// Full port of `engine.fit_image`.
-pub fn fit_image(
+/// Full port of `engine.fit_image` with optional precomputed `AlphaStats` & cover artwork
+/// and zero-copy crop directly into `fast_image_resize` for maximum speed on 5000x5000 artworks.
+pub fn fit_image_with_cache(
     src: &[u8],
     sw: usize,
     sh: usize,
@@ -436,18 +463,28 @@ pub fn fit_image(
     policy: u8,
     orientation: &str,
     rotation: f64,
+    precomputed_stats: Option<Option<AlphaStats>>,
+    precomputed_cover: Option<&RgbaBuf>,
 ) -> Result<RgbaBuf, String> {
     let cover_holder;
-    let (base_data, bw, bh) = if mode == "cover_bleed" {
-        cover_holder = prepare_cover_artwork(src, sw, sh)?;
-        (cover_holder.data.as_slice(), cover_holder.w, cover_holder.h)
+    let (base_data, bw, bh, base_stats) = if mode == "cover_bleed" {
+        if let Some(cov) = precomputed_cover {
+            (cov.data.as_slice(), cov.w, cov.h, None)
+        } else {
+            cover_holder = prepare_cover_artwork(src, sw, sh)?;
+            (cover_holder.data.as_slice(), cover_holder.w, cover_holder.h, None)
+        }
     } else {
-        (src, sw, sh)
+        (src, sw, sh, precomputed_stats)
     };
 
     let angle = if orientation != "original" || rotation.abs() > 0.0 {
         let content_sz = if orientation == "auto" {
-            artwork_content_size(base_data, bw, bh)?
+            match base_stats {
+                Some(Some(st)) => (st.x1 - st.x0, st.y1 - st.y0),
+                Some(None) => return Err("印花图片完全透明，没有可放置的内容".to_string()),
+                None => artwork_content_size(base_data, bw, bh)?,
+            }
         } else {
             (bw, bh)
         };
@@ -462,34 +499,44 @@ pub fn fit_image(
     };
 
     let rot_holder;
-    let (work_data, ww, wh) = if quarter != 0 {
+    let (work_data, ww, wh, work_stats) = if quarter != 0 {
         rot_holder = rotate_quarter(base_data, bw, bh, quarter);
-        (rot_holder.data.as_slice(), rot_holder.w, rot_holder.h)
+        (rot_holder.data.as_slice(), rot_holder.w, rot_holder.h, None)
     } else {
-        (base_data, bw, bh)
+        (base_data, bw, bh, base_stats)
     };
 
     if mode == "cover_bleed" {
         return cover_with_bleed(work_data, ww, wh, tw, th);
     }
 
-    let cropped_holder;
-    let (fit_data, fw, fh, eff_mode) = if mode == "auto" {
-        let info = auto_fit_info(work_data, ww, wh, tw, th, policy)?;
+    // Use zero-copy sub-rectangle view `(sub_x, sub_y, fw, fh)` inside `work_data (ww x wh)`
+    // so we never allocate an extra 100 MB cropped buffer before SIMD resampling.
+    let (sub_x, sub_y, fw, fh, eff_mode) = if mode == "auto" {
+        let info = match work_stats {
+            Some(Some(st)) => auto_fit_from_stats(st, ww, wh, tw, th, policy),
+            Some(None) => return Err("印花图片完全透明，没有可放置的内容".to_string()),
+            None => auto_fit_info(work_data, ww, wh, tw, th, policy)?,
+        };
         preserve_alpha = true;
         if info.has_alpha {
             let (x0, y0, x1, y1) = info.bounds;
-            cropped_holder = crop_rgba(work_data, ww, x0, y0, x1, y1);
-            (cropped_holder.data.as_slice(), cropped_holder.w, cropped_holder.h, info.mode)
+            (x0, y0, x1 - x0, y1 - y0, info.mode)
         } else {
-            (work_data, ww, wh, info.mode)
+            (0, 0, ww, wh, info.mode)
         }
     } else {
-        (work_data, ww, wh, mode)
+        (0, 0, ww, wh, mode)
+    };
+
+    let base_crop = if sub_x == 0 && sub_y == 0 && fw == ww && fh == wh {
+        None
+    } else {
+        Some([sub_x as f64, sub_y as f64, fw as f64, fh as f64])
     };
 
     match eff_mode {
-        "stretch" => resize_rgba_simd(fit_data, fw, fh, tw, th, ResizeFilter::Lanczos3, None),
+        "stretch" => resize_rgba_simd(work_data, ww, wh, tw, th, ResizeFilter::Lanczos3, base_crop),
         "cover" => {
             // Exact Pillow ImageOps.fit(im, (tw, th), LANCZOS, centering=(0.5, 0.5))
             let fwf = fw as f64;
@@ -497,17 +544,17 @@ pub fn fit_image(
             let live_ratio = fwf / fhf;
             let out_ratio = tw as f64 / th as f64;
             let crop = if (live_ratio - out_ratio).abs() < 1e-12 {
-                None
+                base_crop
             } else if live_ratio >= out_ratio {
                 let cw = out_ratio * fhf;
                 let left = (fwf - cw) * 0.5;
-                Some([left, 0.0, cw, fhf])
+                Some([sub_x as f64 + left, sub_y as f64, cw, fhf])
             } else {
                 let ch = fwf / out_ratio;
                 let top = (fhf - ch) * 0.5;
-                Some([0.0, top, fwf, ch])
+                Some([sub_x as f64, sub_y as f64 + top, fwf, ch])
             };
-            resize_rgba_simd(fit_data, fw, fh, tw, th, ResizeFilter::Lanczos3, crop)
+            resize_rgba_simd(work_data, ww, wh, tw, th, ResizeFilter::Lanczos3, crop)
         }
         "contain" => {
             let (rw, rh) = if (fw as u128) * (th as u128) == (fh as u128) * (tw as u128) {
@@ -517,7 +564,7 @@ pub fn fit_image(
             } else {
                 (((fw as f64 / fh as f64 * th as f64).round_ties_even() as usize).clamp(1, tw), th)
             };
-            let placed = resize_rgba_simd(fit_data, fw, fh, rw, rh, ResizeFilter::Lanczos3, None)?;
+            let placed = resize_rgba_simd(work_data, ww, wh, rw, rh, ResizeFilter::Lanczos3, base_crop)?;
             if rw == tw && rh == th {
                 return Ok(placed);
             }
@@ -539,6 +586,22 @@ pub fn fit_image(
         }
         _ => Err("适配方式无效".to_string()),
     }
+}
+
+/// Full port of `engine.fit_image`.
+pub fn fit_image(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    tw: usize,
+    th: usize,
+    mode: &str,
+    preserve_alpha: bool,
+    policy: u8,
+    orientation: &str,
+    rotation: f64,
+) -> Result<RgbaBuf, String> {
+    fit_image_with_cache(src, sw, sh, tw, th, mode, preserve_alpha, policy, orientation, rotation, None, None)
 }
 
 pub struct PlacedSample {

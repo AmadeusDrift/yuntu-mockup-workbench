@@ -5,6 +5,7 @@
 
 use crate::blend::BlendMode;
 use crate::codec::{decode_png_gray, decode_png_rgba, GrayBuf, RgbaBuf};
+use crate::fit::{alpha_bbox, crop_rgba};
 use crate::transform::{quad_bbox, shadow_image_rgba, solve_perspective_coeff};
 use rayon::prelude::*;
 use serde_json::Value;
@@ -22,9 +23,15 @@ pub struct ShadowSpec {
     pub color: [u8; 3],
 }
 
+/// Tightly cropped RGBA bitmap covering only its non-zero alpha `bbox = [x0, y0, x1, y1]`.
+pub struct CroppedRgba {
+    pub bbox: [usize; 4],
+    pub data: Vec<u8>,
+}
+
 pub struct PreparedStatic {
-    pub layer: RgbaBuf,
-    pub shadow: Option<RgbaBuf>,
+    pub layer: Option<CroppedRgba>,
+    pub shadow: Option<CroppedRgba>,
 }
 
 pub enum ClipBase {
@@ -105,7 +112,14 @@ fn safe_asset_path(base_dir: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(canon_file)
 }
 
-fn collect_asset_names(ops: &[Value], rgba: &mut HashSet<String>, masks: &mut HashSet<String>) {
+fn collect_asset_usage(
+    ops: &[Value],
+    rgba: &mut HashSet<String>,
+    masks: &mut HashSet<String>,
+    static_uses: &mut HashMap<String, usize>,
+    runtime_rgba: &mut HashSet<String>,
+    runtime_masks: &mut HashSet<String>,
+) {
     for op in ops {
         let kind = op.get("kind").and_then(|v| v.as_str()).unwrap_or("");
         if matches!(kind, "hanging_chain" | "adjustment") {
@@ -113,18 +127,32 @@ fn collect_asset_names(ops: &[Value], rgba: &mut HashSet<String>, masks: &mut Ha
         }
         if let Some(s) = op.get("asset").and_then(|v| v.as_str()) {
             rgba.insert(s.to_string());
+            if kind == "static" {
+                *static_uses.entry(s.to_string()).or_insert(0) += 1;
+            }
         }
         if let Some(s) = op.get("base").and_then(|v| v.as_str()) {
             rgba.insert(s.to_string());
+            runtime_rgba.insert(s.to_string());
         }
         if let Some(s) = op.get("mask").and_then(|v| v.as_str()) {
             masks.insert(s.to_string());
+            if kind != "static" {
+                runtime_masks.insert(s.to_string());
+            }
         }
         if let Some(arr) = op.get("ops").and_then(|v| v.as_array()) {
-            collect_asset_names(arr, rgba, masks);
+            collect_asset_usage(arr, rgba, masks, static_uses, runtime_rgba, runtime_masks);
         }
         if let Some(base_op) = op.get("base_op") {
-            collect_asset_names(std::slice::from_ref(base_op), rgba, masks);
+            collect_asset_usage(
+                std::slice::from_ref(base_op),
+                rgba,
+                masks,
+                static_uses,
+                runtime_rgba,
+                runtime_masks,
+            );
         }
     }
 }
@@ -235,15 +263,38 @@ fn combine_luts(
     }
 }
 
+fn crop_to_nonempty_rgba(mut data: Vec<u8>, w: usize, h: usize) -> Option<CroppedRgba> {
+    let (x0, y0, x1, y1, _) = alpha_bbox(&data, w, h)?;
+    if x0 == 0 && y0 == 0 && x1 == w && y1 == h {
+        for p in data.chunks_exact_mut(4) {
+            if p[3] == 0 {
+                p[0] = 0;
+                p[1] = 0;
+                p[2] = 0;
+            }
+        }
+        Some(CroppedRgba { bbox: [0, 0, w, h], data })
+    } else {
+        let mut cropped = crop_rgba(&data, w, x0, y0, x1, y1).data;
+        for p in cropped.chunks_exact_mut(4) {
+            if p[3] == 0 {
+                p[0] = 0;
+                p[1] = 0;
+                p[2] = 0;
+            }
+        }
+        Some(CroppedRgba { bbox: [x0, y0, x1, y1], data: cropped })
+    }
+}
+
 fn prepare_static_op(
-    asset: &RgbaBuf,
+    mut base: Vec<u8>,
+    w: usize,
+    h: usize,
     mask: Option<&GrayBuf>,
     opacity: u8,
     shadow: Option<&ShadowSpec>,
 ) -> Result<PreparedStatic, String> {
-    let w = asset.w;
-    let h = asset.h;
-    let mut base = asset.data.clone();
     if let Some(m) = mask {
         if m.w != w || m.h != h {
             return Err("static mask dimension mismatch".to_string());
@@ -256,7 +307,7 @@ fn prepare_static_op(
     let sh_buf = if let Some(sh) = shadow {
         let eff_op = sh.opacity * (opacity as f64) / 255.0;
         shadow_image_rgba(&base, w, h, sh.dx, sh.dy, sh.blur, sh.spread, eff_op, sh.color)
-            .map(|data| RgbaBuf { w, h, data })
+            .and_then(|data| crop_to_nonempty_rgba(data, w, h))
     } else {
         None
     };
@@ -266,18 +317,18 @@ fn prepare_static_op(
             p[3] = (p[3] as f32 * op_f).round_ties_even() as u8;
         }
     }
-    Ok(PreparedStatic {
-        layer: RgbaBuf { w, h, data: base },
-        shadow: sh_buf,
-    })
+    let layer = crop_to_nonempty_rgba(base, w, h);
+    Ok(PreparedStatic { layer, shadow: sh_buf })
 }
 
 fn compile_op(
     op: &Value,
     scene_w: usize,
     scene_h: usize,
-    rgba_assets: &HashMap<String, RgbaBuf>,
+    rgba_assets: &mut HashMap<String, RgbaBuf>,
     mask_assets: &HashMap<String, GrayBuf>,
+    static_uses: &mut HashMap<String, usize>,
+    runtime_rgba: &HashSet<String>,
     prepared_statics: &mut Vec<PreparedStatic>,
     scene_supported: &mut bool,
 ) -> Result<CompiledOp, String> {
@@ -333,16 +384,27 @@ fn compile_op(
     match kind {
         "static" => {
             let asset_name = op.get("asset").and_then(|v| v.as_str()).ok_or("static missing asset")?;
-            let asset = rgba_assets.get(asset_name).ok_or("static asset not loaded")?;
-            if asset.w != scene_w || asset.h != scene_h {
+            let (aw, ah) = {
+                let asset = rgba_assets.get(asset_name).ok_or("static asset not loaded")?;
+                (asset.w, asset.h)
+            };
+            if aw != scene_w || ah != scene_h {
                 return Err(format!(
-                    "static asset {asset_name} dimensions {}x{} != scene {scene_w}x{scene_h}",
-                    asset.w, asset.h
+                    "static asset {asset_name} dimensions {aw}x{ah} != scene {scene_w}x{scene_h}"
                 ));
             }
             let mask_ref = validate_mask(&mask)?;
+            let rem = static_uses.get_mut(asset_name).map(|c| {
+                *c = c.saturating_sub(1);
+                *c
+            }).unwrap_or(0);
+            let data = if rem == 0 && !runtime_rgba.contains(asset_name) {
+                rgba_assets.remove(asset_name).ok_or("static asset not loaded")?.data
+            } else {
+                rgba_assets.get(asset_name).ok_or("static asset not loaded")?.data.clone()
+            };
             let has_shadow = shadow.is_some();
-            let prep = prepare_static_op(asset, mask_ref, opacity, shadow.as_ref())?;
+            let prep = prepare_static_op(data, aw, ah, mask_ref, opacity, shadow.as_ref())?;
             let idx = prepared_statics.len();
             prepared_statics.push(prep);
             Ok(CompiledOp::Static {
@@ -426,6 +488,8 @@ fn compile_op(
                     scene_h,
                     rgba_assets,
                     mask_assets,
+                    static_uses,
+                    runtime_rgba,
                     prepared_statics,
                     scene_supported,
                 )?);
@@ -451,6 +515,8 @@ fn compile_op(
                     scene_h,
                     rgba_assets,
                     mask_assets,
+                    static_uses,
+                    runtime_rgba,
                     prepared_statics,
                     scene_supported,
                 )?;
@@ -478,6 +544,8 @@ fn compile_op(
                     scene_h,
                     rgba_assets,
                     mask_assets,
+                    static_uses,
+                    runtime_rgba,
                     prepared_statics,
                     scene_supported,
                 )?;
@@ -522,9 +590,19 @@ pub fn load_template(manifest_path: &Path) -> Result<LoadedTemplate, String> {
 
     let mut rgba_set = HashSet::new();
     let mut mask_set = HashSet::new();
+    let mut static_uses: HashMap<String, usize> = HashMap::new();
+    let mut runtime_rgba: HashSet<String> = HashSet::new();
+    let mut runtime_masks: HashSet<String> = HashSet::new();
     for sc in scene_vals {
         if let Some(ops) = sc.get("ops").and_then(|v| v.as_array()) {
-            collect_asset_names(ops, &mut rgba_set, &mut mask_set);
+            collect_asset_usage(
+                ops,
+                &mut rgba_set,
+                &mut mask_set,
+                &mut static_uses,
+                &mut runtime_rgba,
+                &mut runtime_masks,
+            );
         }
     }
     let rgba_names: Vec<String> = rgba_set.into_iter().collect();
@@ -547,8 +625,8 @@ pub fn load_template(manifest_path: &Path) -> Result<LoadedTemplate, String> {
         })
         .collect();
 
-    let rgba_assets: HashMap<String, RgbaBuf> = rgba_pairs?.into_iter().collect();
-    let mask_assets: HashMap<String, GrayBuf> = mask_pairs?.into_iter().collect();
+    let mut rgba_assets: HashMap<String, RgbaBuf> = rgba_pairs?.into_iter().collect();
+    let mut mask_assets: HashMap<String, GrayBuf> = mask_pairs?.into_iter().collect();
 
     let mut prepared_statics = Vec::new();
     let mut scenes = Vec::with_capacity(scene_vals.len());
@@ -568,8 +646,10 @@ pub fn load_template(manifest_path: &Path) -> Result<LoadedTemplate, String> {
                 op,
                 width,
                 height,
-                &rgba_assets,
+                &mut rgba_assets,
                 &mask_assets,
+                &mut static_uses,
+                &runtime_rgba,
                 &mut prepared_statics,
                 &mut supported,
             )?);
@@ -583,6 +663,12 @@ pub fn load_template(manifest_path: &Path) -> Result<LoadedTemplate, String> {
             ops: compiled_ops,
         });
     }
+
+    // Release all unreferenced raw PNG buffers & already-baked static masks from heap.
+    rgba_assets.retain(|k, _| runtime_rgba.contains(k));
+    mask_assets.retain(|k, _| runtime_masks.contains(k));
+    rgba_assets.shrink_to_fit();
+    mask_assets.shrink_to_fit();
 
     Ok(LoadedTemplate {
         version,
