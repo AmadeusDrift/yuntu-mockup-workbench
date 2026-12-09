@@ -7,6 +7,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime
@@ -22,6 +23,8 @@ BATCH_WORKERS = 2
 EXTENSIONS = {'.jpg', '.jpeg', '.png', '.tif', '.tiff', '.webp', '.bmp'}
 MODES = {'auto', 'contain', 'cover', 'cover_bleed', 'stretch'}
 ORIENTATIONS = {'auto', 'original', 'cw90', 'ccw90', 'rotate180'}
+ENGINE_MODES = {'auto', 'python'}
+PERFORMANCE_MODES = {'balanced', 'turbo'}
 
 
 def safe_name(value):
@@ -823,6 +826,10 @@ def fit_image(im,size,mode,preserve_alpha=False,policy=2,orientation='original',
     return canvas
 
 
+_DEFAULT_FIT_IMAGE = fit_image
+_DEFAULT_PREPARE_COVER_ARTWORK = prepare_cover_artwork
+
+
 def placement_values(settings=None):
     settings=settings or {}
     values=[]
@@ -932,8 +939,14 @@ class Renderer:
         self.warp_maps={}
         self._fixed_images={}
         self._fixed_settings=None
+        self._fixed_lock=threading.Lock()
         self._static_layers={}
         self.allow_placement_overflow=bool(self.data.get('workbench'))
+        self._rust_owner=id(self)
+        self._rust_lock=threading.Lock()
+        self._rust_handle=None
+        self._rust_load_failed=False
+        self._rust_closed=False
         from accessory import accessory_asset_names
         def walk(ops):
             for op in ops:
@@ -959,6 +972,95 @@ class Renderer:
                     if shadow:shadow=dict(shadow,opacity=shadow['opacity']*op.get('opacity',255)/255)
                     self._static_layers[id(op)]=(apply_opacity(layer,op.get('opacity',255)),shadow_image(layer,shadow))
         for scene in self.data['scenes']:walk(scene['ops'])
+
+    def close(self):
+        if getattr(self, '_rust_owner', None) != id(self):
+            return
+        lock = getattr(self, '_rust_lock', None)
+        handle = None
+        if lock is not None:
+            with lock:
+                self._rust_closed = True
+                handle = getattr(self, '_rust_handle', None)
+                self._rust_handle = None
+        else:
+            self._rust_closed = True
+            handle = getattr(self, '_rust_handle', None)
+            self._rust_handle = None
+        if handle is not None:
+            handle.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _get_rust_handle(self):
+        if getattr(self, '_rust_owner', None) != id(self):
+            return None
+        with self._rust_lock:
+            if self._rust_closed or self._rust_load_failed:
+                return None
+            if self._rust_handle is not None:
+                return self._rust_handle
+            import rust_engine
+            if not rust_engine.is_available():
+                self._rust_load_failed = True
+                return None
+            try:
+                self._rust_handle = rust_engine.RustTemplateHandle(self.path)
+                return self._rust_handle
+            except Exception:
+                self._rust_load_failed = True
+                return None
+
+    def _scene_index(self, scene):
+        for index, candidate in enumerate(self.data['scenes']):
+            if candidate is scene:
+                return index
+        return None
+
+    def _can_use_rust(self, scene, artwork, settings=None):
+        if getattr(self, '_rust_owner', None) != id(self):
+            return False
+        if getattr(self, '_rust_closed', False):
+            return False
+        if fit_image is not _DEFAULT_FIT_IMAGE or prepare_cover_artwork is not _DEFAULT_PREPARE_COVER_ARTWORK:
+            return False
+        import rust_engine
+        return rust_engine.can_render_scene(self.data, scene, artwork, settings)
+
+    def _render_scene_rust(
+        self, scene_index, scene, artwork, mode, *,
+        fit_policy=2, orientation='original', rotation=0, placement=None,
+        target=(0, 0), output_format='rgba',
+    ):
+        handle = self._get_rust_handle()
+        if handle is None:
+            return None
+        scale, offset_x, offset_y = placement_values(placement)
+        opts = placement if isinstance(placement, dict) else {}
+        return handle.render_scene(
+            scene_index,
+            scene,
+            artwork,
+            fit=mode,
+            fit_policy=fit_policy,
+            orientation=orientation,
+            rotation=rotation,
+            scale=scale,
+            offset_x=offset_x,
+            offset_y=offset_y,
+            trim=False,
+            brightness=0,
+            target_width=target[0],
+            target_height=target[1],
+            output_format=output_format,
+            normal_print_blend=bool(opts.get('normal_print_blend', False)),
+            allow_placement_overflow=bool(self.allow_placement_overflow),
+            performance_mode=opts.get('performance_mode', 'balanced'),
+        )
 
     def scaled_preview(self, max_edge=720):
         from preview_renderer import scaled_renderer
@@ -993,6 +1095,21 @@ class Renderer:
         original_artwork=artwork
         placement_key=placement_values(placement)
         placed=placement_key!=(100,0,0)
+        opts = placement if isinstance(placement, dict) else {}
+        if self._can_use_rust(scene, artwork, opts):
+            scene_index = self._scene_index(scene)
+            if scene_index is not None:
+                try:
+                    rendered = self._render_scene_rust(
+                        scene_index, scene, artwork, mode,
+                        fit_policy=fit_policy, orientation=orientation,
+                        rotation=rotation, placement=opts,
+                        target=(0, 0), output_format='rgba',
+                    )
+                    if rendered is not None:
+                        return rendered
+                except Exception:
+                    pass
         from accessory import prepare_scene_artwork, render_chain, render_stake
         options=dict(placement or {},fit=mode,fit_policy=fit_policy,orientation=orientation,rotation=rotation)
         artwork,attachment=prepare_scene_artwork(scene,artwork,options,prepared)
@@ -1173,33 +1290,69 @@ class Renderer:
 
     def _render_images(self,artwork,settings,prepared,scene_indices=None):
         from artwork_selection import for_scene
-        fixed_settings=(settings['fit'],settings['width'],settings['height'],settings['format'])
-        if fixed_settings!=self._fixed_settings:
-            self._fixed_images.clear()
-            self._fixed_settings=fixed_settings
+        fixed_settings=(settings['fit'],settings['width'],settings['height'],settings['format'],settings.get('engine_mode','auto'))
+        fixed_lock=getattr(self,'_fixed_lock',None)
+        if fixed_lock is None:
+            fixed_lock=threading.Lock()
+            self._fixed_lock=fixed_lock
+        with fixed_lock:
+            if fixed_settings!=self._fixed_settings:
+                self._fixed_images.clear()
+                self._fixed_settings=fixed_settings
         for scene_index,scene in enumerate(self.data['scenes']):
             if scene_indices is not None and scene_index not in scene_indices:continue
             fixed=bool(self.data.get('workbench') and scene.get('fixed'))
-            if fixed and scene_index in self._fixed_images:
-                yield scene['name'],self._fixed_images[scene_index].copy()
-                continue
+            if fixed:
+                cached=None
+                with fixed_lock:
+                    if self._fixed_settings==fixed_settings and scene_index in self._fixed_images:
+                        cached=self._fixed_images[scene_index].copy()
+                if cached is not None:
+                    yield scene['name'],cached
+                    continue
             scene_settings=for_scene(settings,scene)
-            im=self.render_scene(scene,artwork,settings['fit'],prepared,fit_policy=settings.get('fit_policy',1),
-                                 orientation=settings.get('orientation','original'),rotation=settings.get('rotation',0),
-                                 placement=scene_settings)
             target=(settings['width'],settings['height'])
-            if target!=(0,0):
-                from image_export import resize_canvas
-                output=resize_canvas(im,target,format=settings['format'])
-                im.close()
-                im=output
-            if settings['format']=='jpg':
-                alpha=im.getchannel('A')
-                if alpha.getextrema()==(255,255):im=im.convert('RGB')
-                else:
-                    white=Image.new('RGB',im.size,'white');white.paste(im,mask=alpha);im=white
-            if fixed:self._fixed_images[scene_index]=im.copy()
+            im=None
+            if ('render_scene' not in self.__dict__
+                    and type(self).render_scene is _DEFAULT_RENDER_SCENE
+                    and self._can_use_rust(scene, artwork, scene_settings)):
+                try:
+                    im=self._render_scene_rust(
+                        scene_index, scene, artwork, settings['fit'],
+                        fit_policy=settings.get('fit_policy',1),
+                        orientation=settings.get('orientation','original'),
+                        rotation=settings.get('rotation',0),
+                        placement=scene_settings,
+                        target=target,
+                        output_format=settings['format'],
+                    )
+                except Exception:
+                    im=None
+            if im is None:
+                im=self.render_scene(scene,artwork,settings['fit'],prepared,fit_policy=settings.get('fit_policy',1),
+                                     orientation=settings.get('orientation','original'),rotation=settings.get('rotation',0),
+                                     placement=scene_settings)
+                if target!=(0,0):
+                    from image_export import resize_canvas
+                    output=resize_canvas(im,target,format=settings['format'])
+                    im.close()
+                    im=output
+                if settings['format']=='jpg':
+                    alpha=im.getchannel('A')
+                    if alpha.getextrema()==(255,255):im=im.convert('RGB')
+                    else:
+                        white=Image.new('RGB',im.size,'white');white.paste(im,mask=alpha);im=white
+            if fixed:
+                copied=im.copy()
+                with fixed_lock:
+                    if self._fixed_settings==fixed_settings:
+                        self._fixed_images[scene_index]=copied
+                    else:
+                        copied.close()
             yield scene['name'],im
+
+
+_DEFAULT_RENDER_SCENE = Renderer.render_scene
 
 
 def settings_checked(settings):
@@ -1230,6 +1383,10 @@ def settings_checked(settings):
     if s.get('output_layout') == 'flat' and 'flat_naming' in s:
         from export_naming import checked_flat_naming
         s['flat_naming'] = checked_flat_naming(s['flat_naming'], safe_name)
+    if 'engine_mode' in s and (not isinstance(s['engine_mode'], str) or s['engine_mode'] not in ENGINE_MODES):
+        raise ValueError('渲染引擎模式无效')
+    if 'performance_mode' in s and (not isinstance(s['performance_mode'], str) or s['performance_mode'] not in PERFORMANCE_MODES):
+        raise ValueError('性能模式无效')
     return s
 
 
@@ -1243,7 +1400,7 @@ class Control:
         return not self.stop.is_set()
 
 
-def batch(manifest,input_folder,output_folder,settings,limit=0,resume=None,control=None,progress=lambda *args:None,workers=BATCH_WORKERS,flat_output=None,input_files=None,on_product=None,explicit_output=None,failed_only=False):
+def batch(manifest,input_folder,output_folder,settings,limit=0,resume=None,control=None,progress=lambda *args:None,workers=None,flat_output=None,input_files=None,on_product=None,explicit_output=None,failed_only=False):
     from parallel_batch import run_batch
     return run_batch(sys.modules[__name__],manifest,input_folder,output_folder,settings,
                      limit=limit,resume=resume,control=control,progress=progress,workers=workers,flat_output=flat_output,input_files=input_files,on_product=on_product,explicit_output=explicit_output,

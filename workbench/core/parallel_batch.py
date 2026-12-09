@@ -17,6 +17,8 @@ from image_export import save_image
 WORKERS=2
 JOURNAL='批次进度追加.jsonl'
 LOCK='批次运行锁'
+_ORIG_IMAGE_SAVE = Image.Image.save
+_NON_IDENTITY_SETTINGS = frozenset(('engine_mode', 'performance_mode'))
 
 class ProgressWriteError(OSError):
     pass
@@ -62,6 +64,16 @@ def prepare_product(renderer,source,local_dir,settings,expected_signature, *, ex
             size=image.size
             try:
                 def encode(target):
+                    if (settings['format'] == 'png'
+                            and settings.get('engine_mode', 'auto') != 'python'
+                            and Image.Image.save is _ORIG_IMAGE_SAVE):
+                        try:
+                            import rust_engine
+                            if rust_engine.is_available():
+                                rust_engine.save_png_fast(image, target, dpi=settings['ppi'])
+                                return
+                        except Exception:
+                            pass
                     save_image(image,target,settings)
                 if renderer.data.get('workbench') and renderer.data['scenes'][index-1].get('fixed'):
                     # One encoded fixed page per batch, then copy it into each SKU.
@@ -352,10 +364,20 @@ def batch_inputs(api, source, settings, limit):
     return [(path, *signature(path)) for path in paths]
 
 
+def _identity_for_compare(identity):
+    cleaned = {k: v for k, v in identity.items() if k != 'files'}
+    if isinstance(cleaned.get('settings'), dict):
+        cleaned['settings'] = {
+            k: v for k, v in cleaned['settings'].items()
+            if k not in _NON_IDENTITY_SETTINGS
+        }
+    return cleaned
+
+
 def matches_identity(saved, current, records):
     if saved == current:
         return True
-    if {k:v for k,v in saved.items() if k != 'files'} != {k:v for k,v in current.items() if k != 'files'}:
+    if _identity_for_compare(saved) != _identity_for_compare(current):
         return False
     original, latest = saved['files'], current['files']
     return len(original) == len(latest) and all(
@@ -363,9 +385,11 @@ def matches_identity(saved, current, records):
         for before, after in zip(original, latest))
 
 
-def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=None,control=None,progress=lambda *args:None,workers=WORKERS,flat_output=None,input_files=None,on_product=None,explicit_output=None,failed_only=False):
+def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=None,control=None,progress=lambda *args:None,workers=None,flat_output=None,input_files=None,on_product=None,explicit_output=None,failed_only=False):
     start=time.perf_counter()
-    if isinstance(workers,bool) or not isinstance(workers,int) or workers not in (1,2): raise ValueError('并行套数只能为1或2。')
+    explicit_workers = workers is not None
+    if explicit_workers and (isinstance(workers,bool) or not isinstance(workers,int) or workers < 1 or workers > 4):
+        raise ValueError('并行套数只能为1或2。')
     settings=api.settings_checked(settings);control=control or api.Control()
     if failed_only and not resume:
         raise ValueError('重跑失败项需要原批次记录')
@@ -403,7 +427,30 @@ def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=No
               'files':[[input_key(path),size,mtime] for path,size,mtime in files]}
     if explicit_output:
         identity.update(digests=explicit_output['digests'], output_names=plans)
-    if any(path.is_dir() for path,_,_ in files):validate_roles(template_data)
+    is_triptych = any(path.is_dir() for path,_,_ in files)
+    if is_triptych:validate_roles(template_data)
+    import rust_engine
+    use_rust = (
+        getattr(api, '__name__', '') == 'engine'
+        and settings.get('engine_mode', 'auto') != 'python'
+        and rust_engine.is_available()
+        and not is_triptych
+        and any(
+            rust_engine.can_render_scene(template_data, sc, None, settings)
+            for sc in template_data.get('scenes', ())
+        )
+    )
+    perf_mode = settings.get('performance_mode', 'balanced')
+    if explicit_workers:
+        if use_rust:
+            if workers not in (1, 2, 3, 4):
+                raise ValueError('并行套数只能为1到4。')
+        elif workers not in (1, 2):
+            raise ValueError('并行套数只能为1或2。')
+        effective_workers = workers
+    else:
+        effective_workers = (4 if perf_mode == 'turbo' else 3) if use_rust else WORKERS
+    below_normal = use_rust and perf_mode != 'turbo'
     if flat_output is None:
         dest = Path(resume) if resume else api.unique_dir(output_folder,'高速套图')
     with batch_lock(dest):
@@ -433,12 +480,12 @@ def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=No
              open(dest/'处理记录.csv','a',encoding='utf-8-sig',newline='') as csv_stream:
             writer=csv.writer(csv_stream)
             try:
-                with tempfile.TemporaryDirectory(prefix='carousel_batch_') as local,ThreadPoolExecutor(max_workers=workers,thread_name_prefix='carousel') as pool:
+                with tempfile.TemporaryDirectory(prefix='carousel_batch_') as local,ThreadPoolExecutor(max_workers=effective_workers,thread_name_prefix='carousel',initializer=rust_engine.set_current_thread_below_normal if below_normal else None) as pool:
                     local_root=Path(local).resolve()
                     if local_root.parent!=Path(tempfile.gettempdir()).resolve() or not local_root.name.startswith('carousel_batch_'):
                         raise ValueError('本地临时目录范围无效')
                     while next_index<len(work_files) or pending:
-                        while next_index<len(work_files) and len(pending)<workers and not control.stop.is_set() and not control.paused.is_set():
+                        while next_index<len(work_files) and len(pending)<effective_workers and not control.stop.is_set() and not control.paused.is_set():
                             path,size,mtime=work_files[next_index];next_index+=1
                             key = input_key(path)
                             old=state['records'].get(key,{})
@@ -487,6 +534,8 @@ def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=No
             except BaseException:
                 failed=True;raise
             finally:
+                if hasattr(renderer, 'close'):
+                    renderer.close()
                 unfinished = failed_only and any(state['records'].get(input_key(row[0]), {}).get('status')
                                                  not in ('成功', '失败') for row in files)
                 state['status']='处理中断' if failed else ('已停止' if control.stop.is_set() or unfinished else '已完成')

@@ -11,6 +11,7 @@ from pathlib import Path
 from string import Formatter
 
 import engine
+import rust_engine
 import catalog
 import compatibility
 import artwork_adjust_service
@@ -75,6 +76,7 @@ class Service:
         self.nas.recover()
         self.adjust_preferences = artwork_adjust_service.load_preferences(self)
         self.cloud.recover()
+        rust_engine.is_available()
 
     def _read(self, name, default):
         try:
@@ -88,19 +90,30 @@ class Service:
     def progress_state(self):
         with self.lock:
             self._snapshot_id += 1
-            return copy.deepcopy({'nasTransfers': self.nas.uploading,
+            pref_settings = copy.deepcopy(self.preferences.get('settings'))
+            result = copy.deepcopy({'nasTransfers': self.nas.uploading,
                                     'nasCleanups': len(self.nas.cleanup_threads), 'cloudJobs': self.cloud.job_snapshots(),
                                     'cloudUploadQueue': self.cloud.upload_queue(),
                                     'cloudTransfers': bool(self.cloud.active or self.cloud.waiting or self.cloud.retry_timers),
                                     'task': self.task, 'queue': self.queue.summary(),
                                     'snapshot_id': self._snapshot_id})
+        result['renderEngine'] = rust_engine.engine_info(pref_settings)
+        return result
 
     def state(self):
         with self.lock:
-            result = self.progress_state()
-            result.update(copy.deepcopy({'templates': self.templates, 'preferences': self.preferences,
-                                         'adjust_preferences': self.adjust_preferences, 'nasPreferences': self.nas.preferences,
-                                         'history': self.history}))
+            self._snapshot_id += 1
+            pref_settings = copy.deepcopy(self.preferences.get('settings'))
+            result = copy.deepcopy({'nasTransfers': self.nas.uploading,
+                                    'nasCleanups': len(self.nas.cleanup_threads), 'cloudJobs': self.cloud.job_snapshots(),
+                                    'cloudUploadQueue': self.cloud.upload_queue(),
+                                    'cloudTransfers': bool(self.cloud.active or self.cloud.waiting or self.cloud.retry_timers),
+                                    'task': self.task, 'queue': self.queue.summary(),
+                                    'snapshot_id': self._snapshot_id,
+                                    'templates': self.templates, 'preferences': self.preferences,
+                                    'adjust_preferences': self.adjust_preferences, 'nasPreferences': self.nas.preferences,
+                                    'history': self.history})
+        result['renderEngine'] = rust_engine.engine_info(pref_settings)
         for template in result['templates']:
             template['compatibility'] = compatibility.current(template) or {'status':'pending','issues':[],'warnings':[]}
             try:
@@ -433,7 +446,7 @@ class Service:
                                   cloud_group=str(payload.get('cloud_group',self.preferences.get('cloud_group','')))[:128],
                                   settings=settings,limit=limit,preferences_version=PREFERENCES_VERSION)
             self.save('preferences.json',self.preferences)
-        return {'ok':True}
+        return {'ok':True,'renderEngine':rust_engine.engine_info(settings)}
 
     def open_output(self, path):
         if not str(path).strip():raise ValueError('请选择输出文件夹')
@@ -688,45 +701,49 @@ class Service:
             items=[]
             with self.cache.use(manifest):
                 renderer=engine.Renderer(manifest)
-                indices=list(range(len(renderer.data['scenes']))) if scene is None else [scene]
-                total=len(paths)*len(indices)
-                self.update(total=total,progress=0)
-                pixel_settings={k:v for k,v in settings.items() if k not in ('naming','input_layout','input_exclude')}
-                expected_scenes=[{k:s.get(k,{}) for k in ('id','mode','targets','artwork_roles')} for s in template['scenes']]
-                for source in paths:
-                    stamp=signature(source);targets={}
-                    with self.lock:previous=copy.deepcopy(self.task)
-                    reusable=(previous.get('preview_quality', 'full')=='full' and previous.get('preview_signature')==list(stamp) and previous.get('preview_manifest')==manifest_digest and previous.get('preview_template_id')==ident and {k:v for k,v in previous.get('preview_settings',{}).items() if k not in ('naming','input_layout','input_exclude')}==pixel_settings and previous.get('preview_source')==source and previous.get('preview_scenes')==expected_scenes)
-                    for index in indices:
-                        if self.control.stop.is_set():return
-                        key=hashlib.sha256(json.dumps([engine.PLACEMENT_VERSION,manifest_digest,str(manifest.parent),source,stamp,pixel_settings,index],sort_keys=True).encode()).hexdigest()
-                        target=folder/(key+'.png');targets[index]=target
-                        previews=previous.get('preview',[])
-                        preview=next((p for position,p in enumerate(previews) if p.get('scene_index',position)==index),None)
-                        if not target.exists() and reusable and preview:
-                            candidate=(self.root/preview['url'].removeprefix('/media/')).resolve()
-                            if candidate.is_relative_to((self.root/'previews').resolve()) and candidate.is_file():
-                                from PIL import Image
-                                with Image.open(candidate) as image:image.thumbnail((900,900));image.save(target)
-                    missing=[index for index in indices if not targets[index].exists()]
-                    if missing:
-                        rendered=renderer.render(source,settings,scene_indices=missing)
-                        try:
-                            for index,(_,image) in zip(missing,rendered):
-                                try:
-                                    if self.control.stop.is_set():return
-                                    image.thumbnail((900,900));image.save(targets[index])
-                                finally:image.close()
-                                self.update(message='正在生成总览场景 '+renderer.data['scenes'][index]['name'])
-                        finally:rendered.close()
-                    if signature(source)!=stamp:
-                        for target in targets.values():target.unlink(missing_ok=True)
-                        raise ValueError('印花在生成过程中发生变化，请重新生成')
-                    for index in indices:
-                        target=targets[index];target.touch()
-                        name=('场景 '+renderer.data['scenes'][index]['name']) if scene is None else Path(source).parent.name+'/'+Path(source).name
-                        items.append((target,name));self.update(progress=len(items),message=f'正在生成总览 {len(items)}/{total}')
-                title=template['name']+(' · 整套总览' if scene is None else ' · 场景 '+renderer.data['scenes'][scene]['name']+' · 多印花总览')
+                try:
+                    indices=list(range(len(renderer.data['scenes']))) if scene is None else [scene]
+                    total=len(paths)*len(indices)
+                    self.update(total=total,progress=0)
+                    non_pixel=('naming','input_layout','input_exclude','engine_mode','performance_mode')
+                    pixel_settings={k:v for k,v in settings.items() if k not in non_pixel}
+                    expected_scenes=[{k:s.get(k,{}) for k in ('id','mode','targets','artwork_roles')} for s in template['scenes']]
+                    for source in paths:
+                        stamp=signature(source);targets={}
+                        with self.lock:previous=copy.deepcopy(self.task)
+                        reusable=(previous.get('preview_quality', 'full')=='full' and previous.get('preview_signature')==list(stamp) and previous.get('preview_manifest')==manifest_digest and previous.get('preview_template_id')==ident and {k:v for k,v in previous.get('preview_settings',{}).items() if k not in non_pixel}==pixel_settings and previous.get('preview_source')==source and previous.get('preview_scenes')==expected_scenes)
+                        for index in indices:
+                            if self.control.stop.is_set():return
+                            key=hashlib.sha256(json.dumps([engine.PLACEMENT_VERSION,manifest_digest,str(manifest.parent),source,stamp,pixel_settings,index],sort_keys=True).encode()).hexdigest()
+                            target=folder/(key+'.png');targets[index]=target
+                            previews=previous.get('preview',[])
+                            preview=next((p for position,p in enumerate(previews) if p.get('scene_index',position)==index),None)
+                            if not target.exists() and reusable and preview:
+                                candidate=(self.root/preview['url'].removeprefix('/media/')).resolve()
+                                if candidate.is_relative_to((self.root/'previews').resolve()) and candidate.is_file():
+                                    from PIL import Image
+                                    with Image.open(candidate) as image:image.thumbnail((900,900));image.save(target)
+                        missing=[index for index in indices if not targets[index].exists()]
+                        if missing:
+                            rendered=renderer.render(source,settings,scene_indices=missing)
+                            try:
+                                for index,(_,image) in zip(missing,rendered):
+                                    try:
+                                        if self.control.stop.is_set():return
+                                        image.thumbnail((900,900));image.save(targets[index])
+                                    finally:image.close()
+                                    self.update(message='正在生成总览场景 '+renderer.data['scenes'][index]['name'])
+                            finally:rendered.close()
+                        if signature(source)!=stamp:
+                            for target in targets.values():target.unlink(missing_ok=True)
+                            raise ValueError('印花在生成过程中发生变化，请重新生成')
+                        for index in indices:
+                            target=targets[index];target.touch()
+                            name=('场景 '+renderer.data['scenes'][index]['name']) if scene is None else Path(source).parent.name+'/'+Path(source).name
+                            items.append((target,name));self.update(progress=len(items),message=f'正在生成总览 {len(items)}/{total}')
+                    title=template['name']+(' · 整套总览' if scene is None else ' · 场景 '+renderer.data['scenes'][scene]['name']+' · 多印花总览')
+                finally:
+                    renderer.close()
                 result=folder/(uuid.uuid4().hex+'.jpg');size=compose_sheet(items,result,title)
                 self.update(overview=dict(url='/media/previews/overview-cache/'+result.name,title=title,count=len(items),width=size[0],height=size[1],template_id=ident))
             keep={p for p,_ in items}|{result}
@@ -1141,16 +1158,26 @@ class Service:
             return self.cloud.command(entry['cloudId'], 'retry')
         if entry.get('kind') == 'nas_batch':
             return self.nas.retry(entry['nas']['exportId'])
+        def with_current_engine(saved_settings):
+            merged = dict(saved_settings)
+            with self.lock:
+                cur = self.preferences.get('settings', {})
+                for key in ('engine_mode', 'performance_mode'):
+                    if key in cur:
+                        merged[key] = cur[key]
+                    else:
+                        merged.pop(key, None)
+            return merged
         if entry.get('kind') == 'flat_batch':
             job = json.loads((Path(path) / FLAT_BATCH_METADATA / '批次设置.json').read_text(encoding='utf-8'))
-            return self.batch(entry['template_ids'], job['input'], entry['output'], job['settings'],
+            return self.batch(entry['template_ids'], job['input'], entry['output'], with_current_engine(job['settings']),
                               len(job['files']), resume=path, scene_selection=job['scene_selection'])
         state = json.loads((Path(path) / '运行状态.json').read_text(encoding='utf-8'))
         identity = state['identity']
         selection = ({entry['template_ids'][0]: identity['settings']['batch_scene_ids']}
                      if 'batch_scene_ids' in identity['settings'] else None)
         return self.batch(entry['template_ids'], identity['input'], entry['output'],
-                          identity['settings'], len(identity['files']), resume=path, scene_selection=selection)
+                          with_current_engine(identity['settings']), len(identity['files']), resume=path, scene_selection=selection)
 
     def command(self, action, expected_queue_id=None, expected_task_id=None):
         with self.lock:
