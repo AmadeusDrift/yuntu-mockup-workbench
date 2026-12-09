@@ -5,8 +5,10 @@ import importlib.metadata
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -19,6 +21,10 @@ project = bootstrap.ROOT.parent
 release = project / 'release'
 stage = release / ('套图工作台-v' + VERSION)
 app_root = stage / 'resources' / 'app'
+
+EXCLUDED_SOURCE_DIRS = frozenset({'data', '__pycache__', 'native-src', 'target', '.git'})
+NATIVE_IGNORED_SUFFIXES = frozenset({'.pdb', '.lib', '.exp', '.def', '.tmp'})
+NATIVE_IGNORE_PATTERNS = ('__pycache__', '*.pyc', '*.pdb', '*.lib', '*.exp', '*.def', '*.tmp')
 
 
 def icon(destination):
@@ -60,6 +66,39 @@ def assert_inside_release(target_path, release_dir):
     return target
 
 
+def rmtree_readonly(target_path):
+    def handle_readonly(func, path_str, _exc):
+        try:
+            os.chmod(path_str, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        func(path_str)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(target_path, onexc=handle_readonly)
+    else:
+        shutil.rmtree(target_path, onerror=handle_readonly)
+
+
+def clean_stage_directory(stage_path, release_dir):
+    stage_resolved = assert_inside_release(stage_path, release_dir)
+    if not stage_resolved.exists():
+        return
+    trash = stage_resolved.with_name(f'.cleaning-{stage_resolved.name}-{uuid.uuid4().hex[:8]}')
+    try:
+        os.rename(stage_resolved, trash)
+    except PermissionError as exc:
+        raise PermissionError(
+            f'旧构建目录正被占用，请先关闭正在运行的候选版套图工作台后重试：{stage_resolved}'
+        ) from exc
+    try:
+        rmtree_readonly(trash)
+    except PermissionError as exc:
+        raise PermissionError(
+            f'清理旧构建目录失败（文件正被占用），请先关闭正在运行的候选版套图工作台后重试：{trash}'
+        ) from exc
+
+
 def resolve_python_source(python_from=None):
     source = Path(python_from).resolve() if python_from else bootstrap.PORTABLE.resolve()
     if not (source / 'runtime' / 'python.exe').is_file() or not (source / 'vendor').is_dir():
@@ -96,10 +135,10 @@ def cached_electron_archive():
 
 def is_tracked_source(relative_path):
     parts = relative_path.parts
-    if 'data' in parts or '__pycache__' in parts:
+    if any(part in EXCLUDED_SOURCE_DIRS for part in parts):
         return False
     if parts and parts[0] == 'native':
-        return True
+        return relative_path.suffix.lower() not in NATIVE_IGNORED_SUFFIXES
     return relative_path.suffix.lower() in ('.py', '.js', '.cjs', '.css', '.html', '.dll', '.pyd')
 
 
@@ -107,8 +146,7 @@ def build_portable(mcp_vendor=None, electron_from=None, python_from=None):
     release.mkdir(parents=True, exist_ok=True)
     stage_resolved = assert_inside_release(stage, release)
     python_source = resolve_python_source(python_from)
-    if electron_from:
-        validate_electron_source(electron_from)
+    electron_source = validate_electron_source(electron_from) if electron_from else None
     mcp_source = Path(mcp_vendor).resolve() if mcp_vendor else None
     if mcp_source:
         mcp_dependencies(mcp_source)
@@ -120,25 +158,30 @@ def build_portable(mcp_vendor=None, electron_from=None, python_from=None):
         and mcp_source is not None
         and not path_is_inside(mcp_source, stage_resolved)
         and not path_is_inside(python_source, stage_resolved)
-        and (electron_from is None or not path_is_inside(electron_from, stage_resolved))
+        and (electron_source is None or not path_is_inside(electron_source, stage_resolved))
     )
+    if stage.exists() and not can_clean_stage and electron_source is not None and electron_source != stage_resolved:
+        raise ValueError(
+            '目标构建目录已存在且无法整体清理，无法应用外部 --electron-from；请同时提供外部 --mcp-vendor 或先清理目标目录。'
+        )
+
     archive = None
-    if (not stage.exists() or can_clean_stage) and not electron_from:
+    if (not stage.exists() or can_clean_stage) and not electron_source:
         archive = cached_electron_archive()
 
     if can_clean_stage:
         print(f'Cleaning previous stage directory: {stage_resolved}', flush=True)
-        shutil.rmtree(stage_resolved)
+        clean_stage_directory(stage_resolved, release)
     elif stage.exists():
         # Preserve reusable directories inside stage while purging stale app files.
         for stale in (app_root / 'workbench', app_root / 'seed'):
             if stale.exists() and path_is_inside(stale, stage_resolved):
-                shutil.rmtree(stale)
+                rmtree_readonly(stale)
         if python_from is not None and (app_root / 'python').exists() and not path_is_inside(python_source, stage_resolved):
-            shutil.rmtree(app_root / 'python')
+            rmtree_readonly(app_root / 'python')
 
-    if not stage.exists() and electron_from:
-        copy_electron(electron_from)
+    if not stage.exists() and electron_source:
+        copy_electron(electron_source)
     if not stage.exists():
         archive = archive or cached_electron_archive()
         print('Extracting cached Electron 45.1.0...', flush=True)
@@ -164,7 +207,7 @@ def build_portable(mcp_vendor=None, electron_from=None, python_from=None):
         if target.exists() and target.resolve() != mcp_source.resolve():
             if target.resolve().parent != app_root.resolve() or stage.resolve() not in target.resolve().parents:
                 raise ValueError('MCP 依赖构建目录范围无效')
-            shutil.rmtree(target)
+            rmtree_readonly(target)
         if target.resolve() != mcp_source.resolve():
             shutil.copytree(mcp_source, target, ignore=shutil.ignore_patterns('__pycache__','*.pyc','bin','Scripts'))
         mcp_dependencies(target)
@@ -177,7 +220,7 @@ def build_portable(mcp_vendor=None, electron_from=None, python_from=None):
     native_source = bootstrap.ROOT / 'native'
     if native_source.is_dir():
         print('Copying native runtime artifacts...', flush=True)
-        shutil.copytree(native_source, server/'native', dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
+        shutil.copytree(native_source, server/'native', dirs_exist_ok=True, ignore=shutil.ignore_patterns(*NATIVE_IGNORE_PATTERNS))
     seed=app_root/'seed';seed.mkdir(exist_ok=True)
     # A transferable build must not reference PSDs on the build machine.
     (seed/'templates.json').write_text('[]\n',encoding='utf-8')
@@ -274,14 +317,14 @@ def build_installer():
         'SetErrorLevel 20','Abort','un_remove_files:',
     ])
     # Delete only installed files, never recursively remove a user-selected directory.
-    for entry in stage.rglob('*'):
+    for entry in sorted(stage.rglob('*')):
         if entry.is_file():lines.append('Delete "$INSTDIR\\'+quote(entry.relative_to(stage))+'"')
     lines.extend(['Delete "$INSTDIR\\卸载套图工作台.exe"',
         'Delete "$INSTDIR\\.workbench-mcp-update.json"','Delete "$DataProfile\\backend-update.json"',
         'Delete "$DESKTOP\\套图工作台.lnk"','Delete "$SMPROGRAMS\\套图工作台\\套图工作台.lnk"',
         'RMDir "$SMPROGRAMS\\套图工作台"',
         'DeleteRegKey HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\YuntuMockupWorkbench"'])
-    for folder in sorted((p for p in stage.rglob('*') if p.is_dir()),key=lambda p:len(p.parts),reverse=True):
+    for folder in sorted((p for p in stage.rglob('*') if p.is_dir()),key=lambda p:(-len(p.parts),p.as_posix())):
         lines.append('RMDir "$INSTDIR\\'+quote(folder.relative_to(stage))+'"')
     lines.extend(['RMDir "$INSTDIR"','SectionEnd'])
     source.write_text('\n'.join(lines),encoding='utf-8-sig')

@@ -15,19 +15,22 @@ const explicitData = process.argv.find(arg => arg.startsWith('--data-dir='));
 const quitOnClose = process.argv.includes('--quit-on-close') || process.env.WORKBENCH_QUIT_ON_CLOSE === '1';
 if (explicitData) app.setPath('userData', path.resolve(explicitData.slice(11)));
 let dataRoot = app.getPath('userData');
-let window, backend, tray = null, trayTimer = null, trayNotified = false, trayPolling = false, trayStatusLabel = '状态：空闲';
+let window, backend, backendStartAttempted = false;
+let tray = null, trayTimer = null, trayNotified = false, trayPolling = false, trayPollFailures = 0, trayStatusLabel = '状态：空闲';
 let origin = '', exiting = false, closing = false;
 let updater, installInFlight=false;
 
 async function installUpdate() {
   if(installInFlight||closing||!updater||updater.busy||updater.state.status==='installing')return;
   installInFlight=true;
-  let file;
+  let file, stoppingForUpdate=false;
   try {
     file=await updater.verifiedInstaller();
     const state=await api('/api/state');
     if(['running','paused','stopping'].includes(state.task.status)||state.nasTransfers||state.cloudTransfers||state.nasCleanups) {
-      const result=await dialog.showMessageBox(window,{type:'question',title:'保存进度并更新',message:'当前还有套图任务，是否保存进度后安装更新？',detail:'更新后可在“批次记录”继续处理。',buttons:['保存并更新','稍后安装'],defaultId:1,cancelId:1});
+      if(typeof showMainWindow==='function')showMainWindow();
+      const parent=window&&(!window.isDestroyed||!window.isDestroyed())?window:undefined;
+      const result=await dialog.showMessageBox(parent,{type:'question',title:'保存进度并更新',message:'当前还有套图任务，是否保存进度后安装更新？',detail:'更新后可在“批次记录”继续处理。',buttons:['保存并更新','稍后安装'],defaultId:1,cancelId:1});
       if(result.response!==0)return;
     }
     updater.set({status:'installing',message:'正在保存进度，请稍候…'});
@@ -35,29 +38,36 @@ async function installUpdate() {
     const wasActive=['running','paused','stopping'].includes(state.task.status);
     await api('/api/control',{action:'prepare-update'});
     const waitDeadline=Date.now()+45000;
-    let latest=await api('/api/state');
+    const budget=()=>Math.max(500,Math.min(3000,waitDeadline-Date.now()));
+    let latest=await api('/api/progress',undefined,budget());
     while(['running','paused','stopping'].includes(latest.task.status)||latest.nasTransfers||latest.cloudTransfers||latest.nasCleanups){
-      if(Date.now()>=waitDeadline)throw new Error('等待套图任务或上传保存进度超时（已超过 45 秒），请稍后手动停止任务后再重试更新。');
-      await new Promise(r=>setTimeout(r,250));
-      latest=await api('/api/state');
+      const left=waitDeadline-Date.now();
+      if(left<=0)throw new Error('等待套图任务或上传保存进度超时（已超过 45 秒），请稍后手动停止任务后再重试更新。');
+      await new Promise(r=>setTimeout(r,Math.min(250,left)));
+      if(waitDeadline-Date.now()<=0)throw new Error('等待套图任务或上传保存进度超时（已超过 45 秒），请稍后手动停止任务后再重试更新。');
+      latest=await api('/api/progress',undefined,budget());
     }
+    latest=await api('/api/state',undefined,budget());
     if(wasActive&&(latest.task.status==='failed'||latest.task.error))throw new Error('任务未能成功保存，请先处理：'+(latest.task.error||latest.task.message));
-    closing=true;await stopBackend(true);
+    stoppingForUpdate=true;closing=true;await stopBackend(true);
     const installer=spawn(file,['/AUTORESTART','/PROFILE="'+dataRoot+'"','/D='+path.dirname(app.getPath('exe'))],{detached:true,stdio:'ignore',windowsHide:false,windowsVerbatimArguments:true});
     await new Promise((resolve,reject)=>{installer.once('spawn',resolve);installer.once('error',reject)});installer.unref();
     if(typeof destroyTray==='function')destroyTray();
     exiting=true;if(window&&(!window.isDestroyed||!window.isDestroyed()))window.destroy();app.quit();
   } catch(error) {
     updater.set({status:'error',message:'安装未启动：'+error.message});
-    if(closing){
+    if(stoppingForUpdate){
       await backendCommand(['--data-root',dataRoot,'--clear-update']).catch(()=>{});
       if(typeof destroyTray==='function')destroyTray();
       dialog.showErrorBox('更新未完成','请重新打开软件重试。原程序和数据仍保留。\n'+error.message);exiting=true;app.quit();
     }
-  } finally {installInFlight=false}
+  } finally {
+    if(!exiting&&stoppingForUpdate)closing=false;
+    installInFlight=false;
+  }
 }
 
-function api(route, body) {
+function api(route, body, timeoutMs = 15000) {
   return new Promise((resolve, reject) => {
     const data = body === undefined ? null : Buffer.from(JSON.stringify(body));
     const req = http.request(origin + route, {method:data?'POST':'GET',headers:data?{
@@ -66,11 +76,15 @@ function api(route, body) {
       response.on('data', chunk=>chunks.push(chunk));
       response.on('end',()=>{try {
         const result=JSON.parse(Buffer.concat(chunks).toString('utf8'));
-        if(response.statusCode>=400||result.error)reject(new Error(result.error||'本地处理未完成'));
+        if(response.statusCode>=400||result.error){
+          const error=new Error(result.error||'本地处理未完成');
+          error.statusCode=response.statusCode;
+          reject(error);
+        }
         else resolve(result);
-      } catch(error){reject(error)}});
+      } catch(error){error.statusCode=response.statusCode;reject(error)}});
     });
-    req.setTimeout(15000,()=>req.destroy(new Error('本地处理响应超时')));
+    req.setTimeout(timeoutMs,()=>req.destroy(new Error('本地处理响应超时')));
     req.on('error',reject);
     if(data)req.write(data);
     req.end();
@@ -138,6 +152,7 @@ function showMainWindow() {
   if (!window || window.isDestroyed()) return;
   if (window.isMinimized()) window.restore();
   if (!window.isVisible()) window.show();
+  if (typeof window.moveTop === 'function') window.moveTop();
   window.focus();
 }
 
@@ -178,14 +193,19 @@ async function refreshTrayStatus() {
   if (!origin || !tray || tray.isDestroyed()) return;
   trayPolling = true;
   try {
-    const progress = await api('/api/progress');
+    const progress = await api('/api/progress', undefined, 3000);
+    trayPollFailures = 0;
     const nextLabel = formatTrayStatus(progress);
     if (nextLabel !== trayStatusLabel) {
       trayStatusLabel = nextLabel;
       updateTrayMenu();
     }
   } catch {
-    // 后台暂不可达时不刷屏，等待下次轮询恢复
+    trayPollFailures += 1;
+    if (trayPollFailures >= 2 && trayStatusLabel !== '状态：后台未连接') {
+      trayStatusLabel = '状态：后台未连接';
+      updateTrayMenu();
+    }
   } finally {
     trayPolling = false;
   }
@@ -227,23 +247,26 @@ function hideToTray() {
 }
 
 async function stopBackend(forUpdate=false) {
-  if (!backend) return;
+  if (!backend && !backendStartAttempted) return;
   if(window&&!window.isDestroyed())window.setTitle('正在保存套图进度，请稍候…');
   await backendCommand(['--data-root',dataRoot,'--stop',...(forUpdate?['--for-update']:[])],305000);
   backend=null;
+  backendStartAttempted=false;
 }
 
 async function quitApplication(options = {}) {
   const {skipConfirm = false, fromBeforeQuit = false} = options;
-  if (exiting || closing) return {ok: false, busy: true};
+  if (exiting || closing || installInFlight) return {ok: false, busy: true};
   closing = true;
   try {
     if (!skipConfirm && origin) {
       let snapshot = null;
       try {
-        snapshot = await api('/api/progress');
-      } catch {
-        snapshot = await api('/api/state').catch(() => null);
+        snapshot = await api('/api/progress', undefined, 2500);
+      } catch (err) {
+        if (err && err.statusCode === 404) {
+          snapshot = await api('/api/state', undefined, 2500).catch(() => null);
+        }
       }
       if (hasActiveWork(snapshot)) {
         showMainWindow();
@@ -273,6 +296,12 @@ async function quitApplication(options = {}) {
     return {ok: true};
   } catch (error) {
     closing = false;
+    if (window && !window.isDestroyed()) {
+      window.setTitle('套图工作台 v' + app.getVersion());
+    }
+    trayStatusLabel = '状态：空闲';
+    trayPollFailures = 0;
+    updateTrayMenu();
     refreshTrayStatus().catch(() => {});
     if (fromBeforeQuit || !skipConfirm) {
       dialog.showErrorBox('工作台后台仍在运行', error.message || String(error));
@@ -322,7 +351,6 @@ else {
     window=new BrowserWindow({width:Math.min(1520,area.width),height:Math.min(960,area.height),minWidth:1060,minHeight:700,
       title:'套图工作台 v'+app.getVersion(),frame:false,show:false,backgroundColor:'#f3f8fe',icon:path.join(__dirname,'app.ico'),
       webPreferences:{preload:path.join(__dirname,'preload.cjs'),nodeIntegration:false,contextIsolation:true,sandbox:true}});
-    setupTray();
     window.webContents.setWindowOpenHandler(({url})=>{
       if(window.webContents.getURL()===origin+'/' && /^https:\/\/images\.htcerp\.app\/asset\/v2\/[a-f0-9]{32}\.jpg$/.test(url))
         shell.openExternal(url).catch(()=>dialog.showErrorBox('打开图片链接失败','请从本批 Excel 中复制图片链接。'));
@@ -334,9 +362,10 @@ else {
     window.on('close',event=>{
       if(exiting)return;
       event.preventDefault();
-      if(closing)return;
-      if(quitOnClose||isUpdateHoldActive()){
-        quitApplication({skipConfirm:isUpdateHoldActive()}).catch(()=>{});
+      if(closing||installInFlight)return;
+      const updateHold=isUpdateHoldActive();
+      if(quitOnClose||updateHold||!tray||tray.isDestroyed()){
+        quitApplication({skipConfirm:updateHold}).catch(()=>{});
         return;
       }
       hideToTray();
@@ -367,24 +396,31 @@ else {
     ipcMain.handle('update-download',async event=>{trusted(event);await updater.download();if(updater.state.status==='ready')await installUpdate();return updater.state});
     ipcMain.handle('update-cancel',event=>{trusted(event);updater.cancel()});
     ipcMain.handle('update-install',event=>{trusted(event);return installUpdate()});
+    backendStartAttempted=true;
     backend=await backendCommand(['--data-root',dataRoot,'--version',app.getVersion()]);
+    if(exiting||closing){
+      await stopBackend(false).catch(()=>{});
+      return;
+    }
     origin=backend.url;
     fs.writeFileSync(path.join(dataRoot,'desktop-status.json'),JSON.stringify({desktop_pid:process.pid,backend_pid:backend.pid,url:origin,instance_id:backend.instanceId}));
+    setupTray();
     startTrayPolling();
     await window.loadURL(origin+'/');
+    if(exiting||closing||window.isDestroyed())return;
     if(!process.argv.includes('--start-hidden'))window.show();
     setTimeout(()=>{if(!closing&&!exiting)updater.check(false)},5000);
   }).catch(async error=>{
     destroyTray();
     await stopBackend(false).catch(()=>{});
-    dialog.showErrorBox('套图工作台未能打开',error.message);
+    if(!exiting)dialog.showErrorBox('套图工作台未能打开',error.message);
     exiting=true;app.quit();
   });
   app.on('window-all-closed',()=>{if(exiting)app.quit()});
   app.on('before-quit',event=>{
     if(exiting)return;
     event.preventDefault();
-    if(closing)return;
+    if(closing||installInFlight)return;
     quitApplication({fromBeforeQuit:true,skipConfirm:isUpdateHoldActive()}).catch(()=>{});
   });
   app.on('will-quit',()=>{destroyTray()});
