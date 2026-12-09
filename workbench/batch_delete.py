@@ -503,7 +503,7 @@ class LocalBatchDeletion:
                         if next(listing, None) is not None:
                             continue
                     os.rmdir(directory)
-            except OSError:
+            except (OSError, ValueError):
                 continue
 
     def preview(self, path):

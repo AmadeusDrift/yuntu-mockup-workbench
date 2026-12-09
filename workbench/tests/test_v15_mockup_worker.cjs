@@ -248,13 +248,12 @@ function assertSourceAndBundleSync() {
     assert.ok(src.includes('hashFileSync'), `${label} must include sync SHA-256 fallback in read()`);
     assert.ok(src.includes('hashFileAsync'), `${label} must include async SHA-256 fallback in source()`);
     const workerSection = label === 'upload.cjs' ? src.slice(src.indexOf('mockup-worker.cjs')) : src;
-    const lstatSyncMatches = workerSection.match(/fs\.lstatSync\(/g) || [];
-    assert.equal(lstatSyncMatches.length, 1, `${label} read() must use a single lstatSync(..., {bigint: true}) call`);
-    assert.ok(
-      workerSection.includes('fs.lstatSync(filename, { bigint: true })') ||
-        workerSection.includes('fs.lstatSync(filename, {bigint: true})'),
-      `${label} must call lstatSync with bigint: true`
-    );
+    const lstatSyncCalls = workerSection.match(/fs\.lstatSync\([^)]*\)/g) || [];
+    assert.ok(lstatSyncCalls.length >= 1, `${label} read() must call fs.lstatSync`);
+    for (const call of lstatSyncCalls) {
+      assert.ok(call.includes('bigint'), `${label} every lstatSync call must use bigint: true, got: ${call}`);
+    }
+    assert.ok(workerSection.includes('after.mtimeNs !== st.mtimeNs'), `${label} read() must re-check lstatSync after hash fallback`);
   }
 }
 
@@ -384,6 +383,43 @@ async function main() {
     const lastLine = cli.stdout.trim().split(/\r?\n/).pop();
     const parsed = JSON.parse(lastLine);
     assert.match(parsed.error, /本批成品已被替换/);
+
+    // Scenario F: fast path invokes fs.lstatSync strictly ONCE per image (no double lstat)
+    const scenF = makeBatchFixture(tmpDir, 'f'.repeat(32), payload);
+    const origLstatSync = fs.lstatSync;
+    let fastLstatCount = 0;
+    fs.lstatSync = function (p, opts) {
+      if (String(p).startsWith(path.join(scenF.batchDir, 'images'))) fastLstatCount++;
+      return origLstatSync.call(fs, p, opts);
+    };
+    try {
+      await runScenario(tmpDir, 'fast-path-single-lstat', { batchDir: scenF.batchDir, expectedRows: 2 });
+      assert.equal(fastLstatCount, 2, 'fast path must call lstatSync exactly once per image');
+    } finally {
+      fs.lstatSync = origLstatSync;
+    }
+
+    // Scenario G: mid-hash TOCTOU mutation during read() fallback triggers post-hash lstatSync rejection
+    const scenG = makeBatchFixture(tmpDir, '1'.repeat(32), payload, { touchBeforeRead: true });
+    const origReadSync = fs.readSync;
+    let bumped = false;
+    fs.readSync = function (...args) {
+      const n = origReadSync.apply(fs, args);
+      if (!bumped && n > 0) {
+        bumped = true;
+        const later = new Date(Date.now() + 240_000);
+        fs.utimesSync(scenG.files[0].imgPath, later, later);
+      }
+      return n;
+    };
+    try {
+      await runScenario(tmpDir, 'read-mid-hash-toctou-reject', {
+        batchDir: scenG.batchDir,
+        expectError: /本批成品已被替换/,
+      });
+    } finally {
+      fs.readSync = origReadSync;
+    }
 
     console.log('ALL_V15_MOCKUP_WORKER_TESTS_PASSED');
   } finally {

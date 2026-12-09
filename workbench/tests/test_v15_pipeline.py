@@ -748,6 +748,213 @@ class V15PipelineTests(unittest.TestCase):
         self.assertFalse(folded_deg)
         self.assertTrue(owners.any())
 
+    # --- 阶段 2 交叉复核回归测试 ---
+
+    def test_hold_timeout_force_kills_stuck_child_and_handles_closed_stdin(self):
+        ident = self._render_local_cloud_batch()
+        cloud = self.app.cloud
+        # Spawn a real Python child that ignores stdin 'pause\n' and stays silent/alive.
+        child = subprocess.Popen(
+            [sys.executable, '-u', '-c', 'import time; time.sleep(60)'],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        self.addCleanup(lambda: child.kill() if child.poll() is None else None)
+
+        started = threading.Event()
+        finished = threading.Event()
+
+        def fake_start(job_id, folder):
+            with cloud.service.lock:
+                cloud.update(job_id, upload='running', deliveryStage='upload', message='')
+                cloud.process = child
+            started.set()
+            return child
+
+        with patch.object(cloud, 'process_exit_timeout', 0.15), \
+                patch.object(cloud, 'process_terminate_timeout', 0.5), \
+                patch.object(cloud, 'stall_timeout', 30.0), \
+                patch.object(cloud, '_start_upload', side_effect=fake_start):
+            def run_transfer():
+                cloud._transfer(ident)
+                finished.set()
+
+            cloud.active = ident
+            t = threading.Thread(target=run_transfer, daemon=True)
+            t.start()
+            self.assertTrue(started.wait(3.0))
+            # Close stdin beforehand so hold() also exercises the ValueError guard.
+            child.stdin.close()
+            cloud.hold(ident)
+            self.assertTrue(finished.wait(5.0), 'hold() timeout timer must break blocked stdout read')
+            t.join(timeout=2.0)
+
+        self.assertIsNotNone(child.poll())
+        self.assertEqual(cloud.jobs[ident]['upload'], 'paused')
+        self.assertIsNone(cloud.active)
+        self.assertEqual(cloud._pause_timers, {})
+
+    def test_read_upload_stall_watchdog_breaks_hung_stdout_and_resets_on_output(self):
+        ident = self._render_local_cloud_batch()
+        cloud = self.app.cloud
+        cloud.update(ident, upload='running')
+
+        # Part A: hung stdout with no output beyond stall_timeout -> force killed & RetryableUploadError
+        hung_child = subprocess.Popen(
+            [sys.executable, '-u', '-c', 'import json, time; print(json.dumps({"confirmed": 1, "completeSets": 0, "partialSets": 1}), flush=True); time.sleep(60)'],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        self.addCleanup(lambda: hung_child.kill() if hung_child.poll() is None else None)
+        cloud.process = hung_child
+        with patch.object(cloud, 'stall_timeout', 0.2), \
+                patch.object(cloud, 'process_terminate_timeout', 0.5):
+            with self.assertRaisesRegex(RetryableUploadError, '长时间无输出'):
+                cloud._read_upload(ident, hung_child)
+        self.assertIsNotNone(hung_child.poll())
+
+        # Part B: healthy child emitting every 0.06s for 0.3s survives stall_timeout=0.18
+        healthy_script = (
+            'import json, time\n'
+            'for i in range(1, 6):\n'
+            '    print(json.dumps({"confirmed": i, "completeSets": 0, "partialSets": 1}), flush=True)\n'
+            '    time.sleep(0.06)\n'
+        )
+        healthy_child = subprocess.Popen(
+            [sys.executable, '-u', '-c', healthy_script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        self.addCleanup(lambda: healthy_child.kill() if healthy_child.poll() is None else None)
+        cloud.process = healthy_child
+        with patch.object(cloud, 'stall_timeout', 0.25):
+            cloud._read_upload(ident, healthy_child)
+        self.assertEqual(healthy_child.returncode, 0)
+        self.assertEqual(cloud.jobs[ident]['confirmed'], 5)
+
+    def test_finish_shutdown_kills_stuck_process_early_while_waiting_for_cleanup(self):
+        class FakeServer:
+            def __init__(self):
+                self.called = threading.Event()
+
+            def shutdown(self):
+                self.called.set()
+
+        srv = FakeServer()
+        stuck = FakeProcess([], returncode=1, pid=51515, hang_terminate=False)
+        cleanup_done = threading.Event()
+
+        def cleanup_worker():
+            time.sleep(0.25)
+            with self.app.lock:
+                self.app.cloud.cleanup_threads.pop('clean-job', None)
+            cleanup_done.set()
+
+        w = threading.Thread(target=cleanup_worker, daemon=True)
+        with self.app.lock:
+            self.app.cloud.process = stuck
+            self.app.cloud.cleanup_threads['clean-job'] = w
+        w.start()
+
+        with patch.object(self.app.cloud, 'process_exit_timeout', 0.05):
+            workbench_server.finish_shutdown(self.app, srv, timeout=3.0)
+
+        self.assertTrue(stuck.terminated, 'Stuck upload process must be terminated after process_exit_timeout')
+        self.assertIsNone(self.app.cloud.process)
+        self.assertTrue(cleanup_done.is_set(), 'finish_shutdown must still wait for cleanup_threads before shutdown')
+        self.assertTrue(srv.called.is_set())
+
+    def test_has_valid_receipt_does_not_delete_urls_json_on_transient_oserror(self):
+        ident = self._render_local_cloud_batch()
+        cloud = self.app.cloud
+        folder = cloud.root / ident
+        _write_valid_receipt(cloud, ident)
+        urls_path = folder / 'urls.json'
+        original_bytes = urls_path.read_bytes()
+
+        real_read_bytes = Path.read_bytes
+
+        def flaky_read_bytes(p, *args, **kwargs):
+            if p == urls_path:
+                raise PermissionError('Antivirus briefly locking urls.json')
+            return real_read_bytes(p, *args, **kwargs)
+
+        with patch.object(Path, 'read_bytes', flaky_read_bytes):
+            with self.assertRaises(RetryableUploadError):
+                cloud._has_valid_receipt(ident, folder)
+
+        # urls.json MUST remain untouched on transient OSError!
+        self.assertTrue(urls_path.is_file())
+        self.assertEqual(urls_path.read_bytes(), original_bytes)
+
+    def test_is_auth_error_tightened_against_false_positives(self):
+        false_cases = [
+            ('本批文件已缺失或变化: C:/art/SKU-401/01.jpg', None, None),
+            ('SKU-401 上传异常', 500, None),
+            ('上传签名已过期', 403, 'signature-expired'),
+            ('上传签名已过期', 403, None),
+            ('存储拒绝上传授权（HTTP 401），请检查存储签名或权限', 401, 'auth'),
+            ('您的套餐已过期，无权上传', 403, None),
+            ('账号已禁用', 403, None),
+            ('无上传权限', 403, None),
+            ('deviceProof mismatch', 403, None),
+            ('local error 401', 401, 'local'),
+        ]
+        for detail, status, kind in false_cases:
+            with self.subTest(expected_false=(detail, status, kind)):
+                self.assertFalse(CloudExports._is_auth_error(detail, status=status, kind=kind))
+
+        true_cases = [
+            ('请求失败 401', None, None),
+            ('云图服务：401', None, None),
+            ('登录已过期', None, None),
+            ('未登录', 401, None),
+            ('Token expired', 403, None),
+            ('会话已过期', 403, None),
+            ('HTTP 403 Unauthorized', None, None),
+        ]
+        for detail, status, kind in true_cases:
+            with self.subTest(expected_true=(detail, status, kind)):
+                self.assertTrue(CloudExports._is_auth_error(detail, status=status, kind=kind))
+
+    def test_cleanup_empty_dirs_swallows_value_error_and_completes_delete(self):
+        self.app.batch(['a'], self.source, self.output, self.settings)
+        self._wait_idle()
+        group = Path(self.app.history[0]['path'])
+        report = self.app.batch_cleanup.preview(str(group))
+
+        real_pin = batch_delete._pin_parents
+
+        def fail_pin_in_cleanup(stack, path):
+            # Trigger ValueError only during empty dir cleanup (after files are deleted)
+            if not list(group.rglob('*.png')):
+                raise ValueError('目录包含链接或路径已经改变')
+            return real_pin(stack, path)
+
+        with patch.object(batch_delete, '_pin_parents', side_effect=fail_pin_in_cleanup):
+            reply = self.app.batch_cleanup.delete(report['path'], report['token'])
+
+        self.assertTrue(reply['ok'])
+        self.assertEqual(reply['deletedCount'], 9)
+        self.assertFalse(self.app.history)
+
+    def test_stop_closing_flushes_dirty_jobs_safely_on_oserror(self):
+        ident = self._render_local_cloud_batch()
+        cloud = self.app.cloud
+        cloud.update(ident, upload='running')
+        cloud.update(ident, persist=False, confirmed=3)
+        self.assertIn(ident, cloud._dirty_jobs)
+
+        with patch.object(engine, 'write_json', side_effect=OSError('simulated disk full')):
+            cloud.stop(closing=True)
+        self.assertNotIn(ident, cloud._dirty_jobs)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -214,14 +214,31 @@ def create_server(service, port=0, identity=None):
 
 
 def finish_shutdown(service, server, timeout=30.0):
-    deadline = time.monotonic() + timeout
-    while (service.control or service.nas.uploading or service.cloud.active
-           or service.nas.cleanup_threads or getattr(service.cloud, 'cleanup_threads', None)):
-        if time.monotonic() >= deadline:
-            proc = getattr(service.cloud, 'process', None)
-            if proc is not None and hasattr(service.cloud, '_terminate_process'):
+    now = time.monotonic()
+    deadline = now + timeout
+    proc_timeout = min(timeout, float(getattr(service.cloud, 'process_exit_timeout', 10.0)))
+    proc_deadline = now + proc_timeout
+    while True:
+        with service.lock:
+            busy = bool(
+                service.control
+                or service.nas.uploading
+                or service.cloud.active
+                or service.nas.cleanup_threads
+                or getattr(service.cloud, 'cleanup_threads', None)
+            )
+            has_proc = getattr(service.cloud, 'process', None) is not None
+        if not busy and not has_proc:
+            break
+        current = time.monotonic()
+        if has_proc and current >= proc_deadline:
+            if hasattr(service.cloud, '_cleanup_process'):
                 with suppress(Exception):
-                    service.cloud._terminate_process(proc)
+                    service.cloud._cleanup_process()
+        if current >= deadline:
+            if hasattr(service.cloud, '_cleanup_process'):
+                with suppress(Exception):
+                    service.cloud._cleanup_process()
             break
         time.sleep(.1)
     server.shutdown()

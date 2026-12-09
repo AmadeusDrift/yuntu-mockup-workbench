@@ -2681,10 +2681,14 @@ async function uploadBatch(root, auth) {
             if (!relative || relative.split(path.sep)[0] === ".." || path.isAbsolute(relative) || path.extname(filename).toLowerCase() !== ".jpg" || fs.realpathSync.native(filename).toLowerCase() !== filename.toLowerCase())
               throw Error("\u672C\u6279 JPG \u4E0D\u5728\u539F\u4FDD\u5B58\u76EE\u5F55\u5185");
           }
-          const st = fs.lstatSync(filename, { bigint: true });
+          let st = fs.lstatSync(filename, { bigint: true });
           if (!st.isFile() || st.size !== BigInt(r.size)) throw Error("\u672C\u6279\u6587\u4EF6\u5DF2\u7F3A\u5931\u6216\u53D8\u5316");
           if (st.mtimeNs.toString() !== r.modified) {
             if (hashFileSync(filename) !== r.sha) throw Error("\u672C\u6279\u6210\u54C1\u5DF2\u88AB\u66FF\u6362");
+            const after = fs.lstatSync(filename, { bigint: true });
+            if (!after.isFile() || after.size !== BigInt(r.size) || after.mtimeNs !== st.mtimeNs)
+              throw Error("\u672C\u6279\u6210\u54C1\u5DF2\u88AB\u66FF\u6362");
+            st = after;
           }
           const existing = known.get(id);
           if (existing && (existing.sha256 !== r.sha || existing.size !== r.size || existing.relativePath !== r.file))

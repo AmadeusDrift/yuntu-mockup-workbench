@@ -157,10 +157,14 @@ async function uploadBatch(root, auth) {
                path.extname(filename).toLowerCase()!=='.jpg' || fs.realpathSync.native(filename).toLowerCase()!==filename.toLowerCase())
               throw Error('本批 JPG 不在原保存目录内');
           }
-          const st = fs.lstatSync(filename, {bigint: true});
+          let st = fs.lstatSync(filename, {bigint: true});
           if (!st.isFile() || st.size !== BigInt(r.size)) throw Error('本批文件已缺失或变化');
           if (st.mtimeNs.toString() !== r.modified) {
             if (hashFileSync(filename) !== r.sha) throw Error('本批成品已被替换');
+            const after = fs.lstatSync(filename, {bigint: true});
+            if (!after.isFile() || after.size !== BigInt(r.size) || after.mtimeNs !== st.mtimeNs)
+              throw Error('本批成品已被替换');
+            st = after;
           }
           const existing = known.get(id);
           if (existing && (existing.sha256 !== r.sha || existing.size !== r.size || existing.relativePath !== r.file))
