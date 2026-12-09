@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld('desktop', Object.freeze({
   window: Object.freeze({
     state:()=>ipcRenderer.invoke('window-state'),
     action:action=>ipcRenderer.invoke('window-action',action),
+    quit:()=>ipcRenderer.invoke('window-quit'),
     onState:callback=>{const handler=(_event,state)=>callback(state);ipcRenderer.on('window-state',handler);return ()=>ipcRenderer.removeListener('window-state',handler)}
   }),
   choose: (kind) => ipcRenderer.invoke('choose', kind),

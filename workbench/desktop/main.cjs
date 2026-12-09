@@ -1,5 +1,5 @@
 'use strict';
-const {app, BrowserWindow, ipcMain, dialog, Menu, screen, shell} = require('electron');
+const {app, BrowserWindow, ipcMain, dialog, Menu, Tray, nativeImage, screen, shell} = require('electron');
 const {spawn, execFile} = require('node:child_process');
 const {promisify} = require('node:util');
 const fs = require('node:fs');
@@ -12,9 +12,11 @@ app.setName('套图工作台');
 app.setAppUserModelId('com.yuntu.mockup.workbench');
 app.commandLine.appendSwitch('force-renderer-accessibility');
 const explicitData = process.argv.find(arg => arg.startsWith('--data-dir='));
+const quitOnClose = process.argv.includes('--quit-on-close') || process.env.WORKBENCH_QUIT_ON_CLOSE === '1';
 if (explicitData) app.setPath('userData', path.resolve(explicitData.slice(11)));
 let dataRoot = app.getPath('userData');
-let window, backend, origin = '', exiting = false, closing = false;
+let window, backend, tray = null, trayTimer = null, trayNotified = false, trayPolling = false, trayStatusLabel = '状态：空闲';
+let origin = '', exiting = false, closing = false;
 let updater, installInFlight=false;
 
 async function installUpdate() {
@@ -32,17 +34,24 @@ async function installUpdate() {
     // Require a successful task stop before handing over to the installer.
     const wasActive=['running','paused','stopping'].includes(state.task.status);
     await api('/api/control',{action:'prepare-update'});
+    const waitDeadline=Date.now()+45000;
     let latest=await api('/api/state');
-    while(['running','paused','stopping'].includes(latest.task.status)||latest.nasTransfers||latest.cloudTransfers){await new Promise(r=>setTimeout(r,250));latest=await api('/api/state')}
+    while(['running','paused','stopping'].includes(latest.task.status)||latest.nasTransfers||latest.cloudTransfers||latest.nasCleanups){
+      if(Date.now()>=waitDeadline)throw new Error('等待套图任务或上传保存进度超时（已超过 45 秒），请稍后手动停止任务后再重试更新。');
+      await new Promise(r=>setTimeout(r,250));
+      latest=await api('/api/state');
+    }
     if(wasActive&&(latest.task.status==='failed'||latest.task.error))throw new Error('任务未能成功保存，请先处理：'+(latest.task.error||latest.task.message));
     closing=true;await stopBackend(true);
     const installer=spawn(file,['/AUTORESTART','/PROFILE="'+dataRoot+'"','/D='+path.dirname(app.getPath('exe'))],{detached:true,stdio:'ignore',windowsHide:false,windowsVerbatimArguments:true});
     await new Promise((resolve,reject)=>{installer.once('spawn',resolve);installer.once('error',reject)});installer.unref();
-    exiting=true;window.destroy();app.quit();
+    if(typeof destroyTray==='function')destroyTray();
+    exiting=true;if(window&&(!window.isDestroyed||!window.isDestroyed()))window.destroy();app.quit();
   } catch(error) {
     updater.set({status:'error',message:'安装未启动：'+error.message});
     if(closing){
       await backendCommand(['--data-root',dataRoot,'--clear-update']).catch(()=>{});
+      if(typeof destroyTray==='function')destroyTray();
       dialog.showErrorBox('更新未完成','请重新打开软件重试。原程序和数据仍保留。\n'+error.message);exiting=true;app.quit();
     }
   } finally {installInFlight=false}
@@ -73,11 +82,203 @@ function trusted(event) {
       event.senderFrame.url !== origin + '/') throw new Error('操作来源无效');
 }
 
+function hasActiveWork(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') return false;
+  const status = snapshot.task && snapshot.task.status;
+  return ['running', 'paused', 'stopping'].includes(status)
+    || Boolean(snapshot.nasTransfers)
+    || Boolean(snapshot.cloudTransfers)
+    || Boolean(snapshot.nasCleanups);
+}
+
+function formatTrayStatus(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') return '状态：空闲';
+  const status = snapshot.task && snapshot.task.status;
+  const uploading = Boolean(snapshot.nasTransfers || snapshot.cloudTransfers);
+  const cleaning = Boolean(snapshot.nasCleanups);
+  if (status === 'stopping') return '状态：正在停止…';
+  if (status === 'running') return uploading ? '状态：套图与上传中…' : '状态：套图中…';
+  if (status === 'paused') return '状态：已暂停';
+  if (uploading) return '状态：上传中…';
+  if (cleaning) return '状态：正在清理…';
+  return '状态：空闲';
+}
+
+function isActiveMarker(filePath) {
+  try {
+    const marker = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return typeof marker.until === 'number' && marker.until * 1000 > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function isUpdateHoldActive() {
+  try {
+    const exeDir = path.dirname(app.getPath('exe'));
+    return isActiveMarker(path.join(dataRoot, 'backend-update.json'))
+      || isActiveMarker(path.join(exeDir, '.workbench-mcp-update.json'));
+  } catch {
+    return false;
+  }
+}
+
+function createTrayIcon() {
+  const iconPath = path.join(__dirname, 'app.ico');
+  try {
+    if (fs.existsSync(iconPath)) {
+      const image = nativeImage.createFromPath(iconPath);
+      if (image && !image.isEmpty()) return image;
+    }
+  } catch {}
+  return nativeImage.createEmpty();
+}
+
+function showMainWindow() {
+  if (!window || window.isDestroyed()) return;
+  if (window.isMinimized()) window.restore();
+  if (!window.isVisible()) window.show();
+  window.focus();
+}
+
+function buildTrayMenu() {
+  return Menu.buildFromTemplate([
+    {label: '显示套图工作台', click: () => showMainWindow()},
+    {label: trayStatusLabel, enabled: false},
+    {type: 'separator'},
+    {label: '保存进度并彻底退出', click: () => { quitApplication().catch(() => {}); }}
+  ]);
+}
+
+function updateTrayMenu() {
+  if (!tray || tray.isDestroyed()) return;
+  try {
+    tray.setToolTip(`套图工作台 v${app.getVersion()} - ${trayStatusLabel}`);
+    tray.setContextMenu(buildTrayMenu());
+  } catch {}
+}
+
+function destroyTray() {
+  if (trayTimer) {
+    clearInterval(trayTimer);
+    trayTimer = null;
+  }
+  if (tray && !tray.isDestroyed()) {
+    try { tray.destroy(); } catch {}
+  }
+  tray = null;
+}
+
+async function refreshTrayStatus() {
+  if (trayPolling || closing || exiting) return;
+  if (!installInFlight && isUpdateHoldActive()) {
+    quitApplication({skipConfirm: true}).catch(() => {});
+    return;
+  }
+  if (!origin || !tray || tray.isDestroyed()) return;
+  trayPolling = true;
+  try {
+    const progress = await api('/api/progress');
+    const nextLabel = formatTrayStatus(progress);
+    if (nextLabel !== trayStatusLabel) {
+      trayStatusLabel = nextLabel;
+      updateTrayMenu();
+    }
+  } catch {
+    // 后台暂不可达时不刷屏，等待下次轮询恢复
+  } finally {
+    trayPolling = false;
+  }
+}
+
+function setupTray() {
+  if (tray && !tray.isDestroyed()) return;
+  try {
+    tray = new Tray(createTrayIcon());
+    tray.on('click', () => showMainWindow());
+    tray.on('double-click', () => showMainWindow());
+    updateTrayMenu();
+  } catch {
+    tray = null;
+  }
+}
+
+function startTrayPolling() {
+  if (trayTimer) return;
+  refreshTrayStatus().catch(() => {});
+  trayTimer = setInterval(() => { refreshTrayStatus().catch(() => {}); }, 4000);
+  if (typeof trayTimer.unref === 'function') trayTimer.unref();
+}
+
+function hideToTray() {
+  if (!window || window.isDestroyed()) return;
+  window.hide();
+  refreshTrayStatus().catch(() => {});
+  if (!trayNotified && tray && !tray.isDestroyed() && typeof tray.displayBalloon === 'function') {
+    trayNotified = true;
+    try {
+      tray.displayBalloon({
+        iconType: 'info',
+        title: '套图工作台已最小化到托盘',
+        content: '程序正在系统托盘继续运行。点击右下角图标可恢复窗口，右键可保存进度并彻底退出。'
+      });
+    } catch {}
+  }
+}
+
 async function stopBackend(forUpdate=false) {
   if (!backend) return;
   if(window&&!window.isDestroyed())window.setTitle('正在保存套图进度，请稍候…');
   await backendCommand(['--data-root',dataRoot,'--stop',...(forUpdate?['--for-update']:[])],305000);
   backend=null;
+}
+
+async function quitApplication(options = {}) {
+  const {skipConfirm = false, fromBeforeQuit = false} = options;
+  if (exiting || closing) return {ok: false, busy: true};
+  closing = true;
+  try {
+    if (!skipConfirm && origin) {
+      let snapshot = null;
+      try {
+        snapshot = await api('/api/progress');
+      } catch {
+        snapshot = await api('/api/state').catch(() => null);
+      }
+      if (hasActiveWork(snapshot)) {
+        showMainWindow();
+        const parent = window && !window.isDestroyed() ? window : undefined;
+        const result = await dialog.showMessageBox(parent, {
+          type: 'question',
+          title: '保存进度并彻底退出',
+          message: '当前还有套图或上传任务正在运行，是否保存进度并彻底退出？',
+          detail: '确认后将停止后台任务并保存当前批次进度，然后完全退出套图工作台。',
+          buttons: ['保存并退出', '取消'],
+          defaultId: 1,
+          cancelId: 1
+        });
+        if (result.response !== 0) {
+          closing = false;
+          return {ok: false, canceled: true};
+        }
+      }
+    }
+    trayStatusLabel = '状态：正在保存进度并退出…';
+    updateTrayMenu();
+    await stopBackend(false);
+    destroyTray();
+    exiting = true;
+    if (window && !window.isDestroyed()) window.destroy();
+    app.quit();
+    return {ok: true};
+  } catch (error) {
+    closing = false;
+    refreshTrayStatus().catch(() => {});
+    if (fromBeforeQuit || !skipConfirm) {
+      dialog.showErrorBox('工作台后台仍在运行', error.message || String(error));
+    }
+    throw error;
+  }
 }
 
 function seedData() {
@@ -107,7 +308,7 @@ async function backendCommand(args,timeout=50000) {
 
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
-  app.on('second-instance',()=>{if(window){if(window.isMinimized())window.restore();window.show();window.focus()}});
+  app.on('second-instance',()=>showMainWindow());
   app.whenReady().then(async()=>{
     if(fs.existsSync(path.join(path.dirname(app.getPath('exe')),'.workbench-update.json')))throw new Error('上次更新尚未完成。请关闭软件，重新运行安装包，恢复完成后再打开。');
     if(!explicitData){
@@ -121,6 +322,7 @@ else {
     window=new BrowserWindow({width:Math.min(1520,area.width),height:Math.min(960,area.height),minWidth:1060,minHeight:700,
       title:'套图工作台 v'+app.getVersion(),frame:false,show:false,backgroundColor:'#f3f8fe',icon:path.join(__dirname,'app.ico'),
       webPreferences:{preload:path.join(__dirname,'preload.cjs'),nodeIntegration:false,contextIsolation:true,sandbox:true}});
+    setupTray();
     window.webContents.setWindowOpenHandler(({url})=>{
       if(window.webContents.getURL()===origin+'/' && /^https:\/\/images\.htcerp\.app\/asset\/v2\/[a-f0-9]{32}\.jpg$/.test(url))
         shell.openExternal(url).catch(()=>dialog.showErrorBox('打开图片链接失败','请从本批 Excel 中复制图片链接。'));
@@ -131,11 +333,16 @@ else {
     window.webContents.on('will-navigate',(event,url)=>{if(url!==origin+'/')event.preventDefault()});
     window.on('close',event=>{
       if(exiting)return;
-      if(closing){event.preventDefault();return;}
-      exiting=true;
+      event.preventDefault();
+      if(closing)return;
+      if(quitOnClose||isUpdateHoldActive()){
+        quitApplication({skipConfirm:isUpdateHoldActive()}).catch(()=>{});
+        return;
+      }
+      hideToTray();
     });
     const windowState=()=>({maximized:window.isMaximized(),minimized:window.isMinimized(),version:app.getVersion()});
-    for(const name of ['maximize','unmaximize','minimize','restore'])window.on(name,()=>window.webContents.send('window-state',windowState()));
+    for(const name of ['maximize','unmaximize','minimize','restore'])window.on(name,()=>{if(window&&!window.isDestroyed())window.webContents.send('window-state',windowState())});
     ipcMain.handle('window-state',event=>{trusted(event);return windowState()});
     ipcMain.handle('window-action',(event,action)=>{
       trusted(event);
@@ -144,6 +351,7 @@ else {
       else if(action==='close')window.close();
       else throw new Error('未知窗口操作');
     });
+    ipcMain.handle('window-quit',event=>{trusted(event);return quitApplication()});
     ipcMain.handle('choose',async(event,kind)=>{
       trusted(event);
       if(!['folder','psd','image','images'].includes(kind))throw new Error('选择类型无效');
@@ -162,20 +370,22 @@ else {
     backend=await backendCommand(['--data-root',dataRoot,'--version',app.getVersion()]);
     origin=backend.url;
     fs.writeFileSync(path.join(dataRoot,'desktop-status.json'),JSON.stringify({desktop_pid:process.pid,backend_pid:backend.pid,url:origin,instance_id:backend.instanceId}));
+    startTrayPolling();
     await window.loadURL(origin+'/');
     if(!process.argv.includes('--start-hidden'))window.show();
     setTimeout(()=>{if(!closing&&!exiting)updater.check(false)},5000);
   }).catch(async error=>{
+    destroyTray();
+    await stopBackend(false).catch(()=>{});
     dialog.showErrorBox('套图工作台未能打开',error.message);
     exiting=true;app.quit();
   });
   app.on('window-all-closed',()=>{if(exiting)app.quit()});
   app.on('before-quit',event=>{
-    if(exiting)return;event.preventDefault();
+    if(exiting)return;
+    event.preventDefault();
     if(closing)return;
-    closing=true;
-    stopBackend().then(()=>{exiting=true;app.quit()}).catch(error=>{
-      closing=false;dialog.showErrorBox('工作台后台仍在运行',error.message);
-    });
+    quitApplication({fromBeforeQuit:true,skipConfirm:isUpdateHoldActive()}).catch(()=>{});
   });
+  app.on('will-quit',()=>{destroyTray()});
 }
