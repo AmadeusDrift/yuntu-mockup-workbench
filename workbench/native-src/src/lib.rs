@@ -1,3 +1,4 @@
+pub mod artwork;
 pub mod blend;
 pub mod codec;
 pub mod ffi;

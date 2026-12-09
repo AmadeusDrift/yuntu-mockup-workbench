@@ -839,6 +839,116 @@ class RustEngineUnitTests(unittest.TestCase):
                     deadline += 1
             self.assertTrue(closed_flags, 'Service.overview must close Renderer in finally')
 
+    def test_artwork_session_direct_png_load_iccp_jpg_and_corrupt_fallback(self):
+        from PIL import ImageCms, UnidentifiedImageError
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            w, h = 120, 120
+            Image.new('RGBA', (w, h), (235, 230, 225, 255)).save(root / 'bg.png')
+            manifest = root / 'template.json'
+            engine.write_json(manifest, {
+                'version': 5, 'workbench': True,
+                'scenes': [
+                    {'name': 's1', 'width': w, 'height': h, 'ops': [
+                        {'kind': 'static', 'asset': 'bg.png'},
+                        {'kind': 'slot', 'native_size': [80, 80], 'quad': [[10, 10], [90, 10], [90, 90], [10, 90]]},
+                    ]},
+                    {'name': 's2', 'width': w, 'height': h, 'ops': [
+                        {'kind': 'static', 'asset': 'bg.png'},
+                        {'kind': 'slot', 'native_size': [80, 80], 'quad': [[20, 20], [100, 20], [100, 100], [20, 100]]},
+                    ]},
+                ],
+            })
+
+            # 1. Standard PNG -> direct Rust load + multi-scene session reuse + border-AA/trim/brightness parity
+            art_png = root / 'art.png'
+            make_rich_artwork((140, 100), transparent=True).save(art_png)
+            # 2. JPG -> RustFallbackNeeded -> Pillow load + RustArtworkSession.from_image
+            art_jpg = root / 'art.jpg'
+            make_rich_artwork((140, 100), transparent=False).convert('RGB').save(art_jpg, format='JPEG', quality=95)
+            # 3. PNG with embedded ICC profile -> RustFallbackNeeded -> Pillow ImageCms path
+            art_icc = root / 'art_icc.png'
+            srgb_bytes = ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
+            make_rich_artwork((100, 100), transparent=True).save(art_icc, icc_profile=srgb_bytes)
+            # 4. Corrupt / non-image file -> falls back to Pillow -> raises UnidentifiedImageError / OSError
+            art_bad = root / 'corrupt.png'
+            art_bad.write_bytes(b'not_an_image_at_all')
+            art_trunc = root / 'trunc.png'
+            art_trunc.write_bytes(b'\x89PNG\r\n\x1a\nnot_a_valid_png')
+
+            with self.assertRaises(rust_engine.RustFallbackNeeded):
+                rust_engine.RustArtworkSession.from_file(art_jpg)
+            with self.assertRaises(rust_engine.RustFallbackNeeded):
+                rust_engine.RustArtworkSession.from_file(art_icc)
+            with self.assertRaises(rust_engine.RustFallbackNeeded):
+                rust_engine.RustArtworkSession.from_file(art_bad)
+            with self.assertRaises(rust_engine.RustFallbackNeeded):
+                rust_engine.RustArtworkSession.from_file(art_trunc)
+
+            renderer = engine.Renderer(manifest, lazy_python_assets=True)
+            self.addCleanup(renderer.close)
+            cfg = dict(width=0, height=0, ppi=72, quality=85, fit='contain', fit_policy=2,
+                       trim=True, brightness=12, orientation='original', rotation=0, format='jpg')
+
+            for src_path in (art_png, art_jpg, art_icc):
+                with self.subTest(src=src_path.name):
+                    rust_out = dict(renderer.render(src_path, dict(cfg, engine_mode='auto')))
+                    py_out = dict(renderer.render(src_path, dict(cfg, engine_mode='python')))
+                    for name in rust_out:
+                        self.assertGreaterEqual(compute_psnr(rust_out[name], py_out[name]), 45.0)
+                        self.assertGreaterEqual(compute_ssim(rust_out[name], py_out[name]), 0.999)
+                        rust_out[name].close()
+                        py_out[name].close()
+
+            with self.assertRaises(UnidentifiedImageError):
+                list(renderer.render(art_bad, dict(cfg, engine_mode='auto')))
+            with self.assertRaises(OSError):
+                list(renderer.render(art_trunc, dict(cfg, engine_mode='auto')))
+
+            # Early generator close must cleanly free RustArtworkSession without leak
+            closed_sessions = []
+            orig_close = rust_engine.RustArtworkSession.close
+            def spy_close(sess):
+                closed_sessions.append(True)
+                return orig_close(sess)
+            with patch.object(rust_engine.RustArtworkSession, 'close', spy_close):
+                gen = renderer.render(art_png, dict(cfg, engine_mode='auto'))
+                _, first_img = next(gen)
+                first_img.close()
+                gen.close()
+            self.assertTrue(closed_sessions, 'RustArtworkSession must close on early generator close')
+
+    def test_lazy_python_assets_skip_pil_loading_on_rust_and_load_on_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            Image.new('RGBA', (64, 64), (220, 215, 210, 255)).save(root / 'bg.png')
+            manifest = root / 'template.json'
+            engine.write_json(manifest, {
+                'version': 5, 'workbench': True,
+                'scenes': [{'name': 's1', 'width': 64, 'height': 64, 'ops': [
+                    {'kind': 'static', 'asset': 'bg.png'},
+                    {'kind': 'slot', 'native_size': [48, 48], 'quad': [[8, 8], [56, 8], [56, 56], [8, 56]]},
+                ]}],
+            })
+            art_path = root / 'art.png'
+            make_rich_artwork((48, 48), transparent=True).save(art_path)
+
+            renderer = engine.Renderer(manifest, lazy_python_assets=True)
+            self.addCleanup(renderer.close)
+            self.assertFalse(renderer._python_assets_loaded)
+
+            # Pure Rust render must NOT trigger Python PIL template asset loading
+            out = list(renderer.render(art_path, dict(width=0, height=0, ppi=72, quality=85, fit='auto', format='jpg', engine_mode='auto')))
+            for _, im in out:
+                im.close()
+            self.assertFalse(renderer._python_assets_loaded, 'Pure Rust path must keep Python PIL assets unloaded')
+
+            # scaled_preview() or Python fallback transparently loads assets on demand
+            preview = renderer.scaled_preview(32)
+            self.assertTrue(renderer._python_assets_loaded)
+            self.assertIn('bg.png', preview.assets)
+            self.assertEqual(preview.assets['bg.png'].size, (32, 32))
+
 
 if __name__ == '__main__':
     unittest.main()
