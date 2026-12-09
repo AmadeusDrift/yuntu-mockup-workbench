@@ -9,6 +9,7 @@ import threading
 import webbrowser
 import time
 import uuid
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, unquote
@@ -16,6 +17,7 @@ from urllib.parse import urlsplit, unquote
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bootstrap
 from backend_process import AUTOMATION_ROUTE, app_version, updating
+from cloud_export import AuthExpiredUploadError, RetryableUploadError
 import engine
 from service import Service
 import artwork_adjust_service
@@ -206,14 +208,38 @@ def create_server(service, port=0, identity=None):
                 else:
                     return self.reply({'error': '接口不存在'}, 404)
                 self.reply(result)
-            except (ValueError, KeyError, OSError, TypeError) as exc:
+            except (ValueError, KeyError, OSError, TypeError, RetryableUploadError, AuthExpiredUploadError) as exc:
                 self.reply({'error': str(exc)}, 400)
     return ThreadingHTTPServer(('127.0.0.1', port), Handler)
 
 
-def finish_shutdown(service, server):
-    while (service.control or service.nas.uploading or service.cloud.active
-           or service.nas.cleanup_threads):
+def finish_shutdown(service, server, timeout=30.0):
+    now = time.monotonic()
+    deadline = now + timeout
+    proc_timeout = min(timeout, float(getattr(service.cloud, 'process_exit_timeout', 10.0)))
+    proc_deadline = now + proc_timeout
+    while True:
+        with service.lock:
+            busy = bool(
+                service.control
+                or service.nas.uploading
+                or service.cloud.active
+                or service.nas.cleanup_threads
+                or getattr(service.cloud, 'cleanup_threads', None)
+            )
+            has_proc = getattr(service.cloud, 'process', None) is not None
+        if not busy and not has_proc:
+            break
+        current = time.monotonic()
+        if has_proc and current >= proc_deadline:
+            if hasattr(service.cloud, '_cleanup_process'):
+                with suppress(Exception):
+                    service.cloud._cleanup_process()
+        if current >= deadline:
+            if hasattr(service.cloud, '_cleanup_process'):
+                with suppress(Exception):
+                    service.cloud._cleanup_process()
+            break
         time.sleep(.1)
     server.shutdown()
 

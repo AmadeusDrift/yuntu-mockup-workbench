@@ -183,7 +183,8 @@ def _top_left(a,b):
 def _raster_triangle(positions,uv,umaps,vmaps,owners,offsets):
     width,height=umaps.shape[2],umaps.shape[1]
     a,b,c=positions
-    determinant=np.cross(b-a,c-a).item()
+    ab,ac=b-a,c-a
+    determinant=float(ab[...,0]*ac[...,1]-ab[...,1]*ac[...,0])
     if abs(determinant)<1e-10:return False
     folded=determinant<0
     if folded:
