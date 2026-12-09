@@ -156,32 +156,44 @@ def engine_info(settings=None) -> dict:
     }
 
 
-def _ops_supported(ops) -> bool:
+def _inspect_ops(ops):
+    supported = True
+    has_slot = False
+    has_static_shadow = False
     for op in ops:
         if not isinstance(op, dict):
-            return False
+            return False, False, False
         kind = op.get('kind')
         if kind not in ('static', 'slot', 'group', 'clipstack'):
-            return False
+            return False, False, False
         if op.get('dimension_axis') or op.get('unmatched_asset'):
-            return False
+            return False, False, False
         blend = op.get('blend', 'normal')
         if blend == 'pass_through':
             if kind != 'group':
-                return False
+                return False, False, False
         elif not isinstance(blend, str) or blend not in SUPPORTED_MODES:
-            return False
+            return False, False, False
+        if kind == 'static' and op.get('shadow'):
+            has_static_shadow = True
         if kind == 'slot':
+            has_slot = True
             if (op.get('warp') or op.get('gaussian_filter') or op.get('stake')
                     or op.get('artwork_role') or op.get('preview_native_size')):
-                return False
+                return False, False, False
         if kind in ('group', 'clipstack'):
-            if not _ops_supported(op.get('ops', ())):
-                return False
+            ok, sub_slot, sub_shadow = _inspect_ops(op.get('ops', ()))
+            if not ok:
+                return False, False, False
+            has_slot = has_slot or sub_slot
+            has_static_shadow = has_static_shadow or sub_shadow
         if op.get('base_op'):
-            if not _ops_supported((op['base_op'],)):
-                return False
-    return True
+            ok, sub_slot, sub_shadow = _inspect_ops((op['base_op'],))
+            if not ok:
+                return False, False, False
+            has_slot = has_slot or sub_slot
+            has_static_shadow = has_static_shadow or sub_shadow
+    return supported, has_slot, has_static_shadow
 
 
 def can_render_scene(template_data, scene, artwork, settings=None) -> bool:
@@ -204,7 +216,14 @@ def can_render_scene(template_data, scene, artwork, settings=None) -> bool:
         return False
     if not isinstance(scene, dict):
         return False
-    return _ops_supported(scene.get('ops', ()))
+    ok, has_slot, has_static_shadow = _inspect_ops(scene.get('ops', ()))
+    if not ok:
+        return False
+    # Static-only scenes with drop shadows already have exact pre-baked Pillow
+    # shadow bitmaps in Renderer._static_layers; keep bit-exact Python output.
+    if has_static_shadow and not has_slot:
+        return False
+    return True
 
 
 class RustTemplateHandle:
