@@ -38,11 +38,12 @@ class CompatibilityTests(unittest.TestCase):
 
     def test_v4_blocked_report_is_invalidated_for_recheck(self):
         item = template()
-        stale = dict(version=4, key=compatibility.key(item), status='blocked',
-                     issues=[{'scene': 's', 'message': 'old blocker'}], warnings=[])
-        item['compatibility'] = stale
-        self.assertIsNone(compatibility.current(item))
-        compatibility.require(item)
+        for old_version in (4, 5):
+            stale = dict(version=old_version, key=compatibility.key(item), status='blocked',
+                         issues=[{'scene': 's', 'message': 'old blocker'}], warnings=[])
+            item['compatibility'] = stale
+            self.assertIsNone(compatibility.current(item))
+            compatibility.require(item)
 
     def test_inactive_clipped_unknown_effect_does_not_block(self):
         from types import SimpleNamespace as NS

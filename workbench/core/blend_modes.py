@@ -9,7 +9,47 @@ from PIL import Image, ImageChops
 
 SUPPORTED_MODES = frozenset(('normal', 'multiply', 'screen', 'soft_light', 'darken',
     'lighten', 'overlay', 'hard_light', 'difference', 'exclusion',
-    'linear_dodge', 'linear_burn', 'color_dodge', 'color_burn'))
+    'linear_dodge', 'linear_burn', 'color_dodge', 'color_burn',
+    'linear_light', 'vivid_light', 'pin_light', 'hard_mix', 'subtract', 'divide',
+    'darker_color', 'lighter_color', 'hue', 'saturation', 'color', 'luminosity'))
+
+
+def _lum(rgb):
+    return (np.float32(0.30) * rgb[:, :, 0:1]
+            + np.float32(0.59) * rgb[:, :, 1:2]
+            + np.float32(0.11) * rgb[:, :, 2:3])
+
+
+def _sat(rgb):
+    return np.max(rgb, axis=2, keepdims=True) - np.min(rgb, axis=2, keepdims=True)
+
+
+def _clip_color(rgb):
+    lum = _lum(rgb)
+    low = np.min(rgb, axis=2, keepdims=True)
+    high = np.max(rgb, axis=2, keepdims=True)
+    under = low < np.float32(0.0)
+    if np.any(under):
+        denom = lum - low
+        scale = np.divide(lum, denom, out=np.zeros_like(lum), where=denom > np.float32(0.0))
+        rgb = np.where(under, lum + (rgb - lum) * scale, rgb)
+    over = high > np.float32(1.0)
+    if np.any(over):
+        denom = high - lum
+        scale = np.divide(np.float32(1.0) - lum, denom, out=np.zeros_like(lum), where=denom > np.float32(0.0))
+        rgb = np.where(over, lum + (rgb - lum) * scale, rgb)
+    return np.clip(rgb, np.float32(0.0), np.float32(1.0))
+
+
+def _set_lum(rgb, lum):
+    return _clip_color(rgb + (lum - _lum(rgb)))
+
+
+def _set_sat(rgb, sat):
+    low = np.min(rgb, axis=2, keepdims=True)
+    span = np.max(rgb, axis=2, keepdims=True) - low
+    factor = np.divide(sat, span, out=np.zeros_like(span), where=span > np.float32(0.0))
+    return (rgb - low) * factor
 
 
 def composite_rgba(backdrop, source, mode='normal', chunk_rows=128):
@@ -87,6 +127,40 @@ def composite_rgba(backdrop, source, mode='normal', chunk_rows=128):
             elif mode == 'color_burn':
                 blended = np.where(cb == 1, 1, 1-np.minimum(1, np.divide(1-cb, cs,
                     out=np.ones_like(cb), where=cs > 0)))
+            elif mode == 'linear_light':
+                blended = np.clip(cb + np.float32(2.0) * cs - np.float32(1.0), np.float32(0.0), np.float32(1.0))
+            elif mode == 'vivid_light':
+                burn = np.float32(1.0) - np.minimum(np.float32(1.0), np.divide(
+                    np.float32(1.0) - cb, np.float32(2.0) * cs, out=np.ones_like(cb), where=cs > 0))
+                dodge = np.minimum(np.float32(1.0), np.divide(
+                    cb, np.float32(2.0) * (np.float32(1.0) - cs), out=np.ones_like(cb), where=cs < 1))
+                blended = np.where(cs == 0, np.float32(0.0), np.where(cs == 1, np.float32(1.0),
+                    np.where(cs <= np.float32(0.5), burn, dodge)))
+            elif mode == 'pin_light':
+                blended = np.where(cs <= np.float32(0.5), np.minimum(cb, np.float32(2.0) * cs),
+                    np.maximum(cb, np.float32(2.0) * cs - np.float32(1.0)))
+            elif mode == 'hard_mix':
+                b_u8 = b[top:bottom, :, :3]
+                total = b_u8.astype(np.uint16) + s[top:bottom, :, :3].astype(np.uint16)
+                blended = np.where((total > 255) | ((total == 255) & (b_u8 > 127)),
+                    np.float32(1.0), np.float32(0.0))
+            elif mode == 'subtract':
+                blended = np.maximum(np.float32(0.0), cb - cs)
+            elif mode == 'divide':
+                blended = np.where(cb == 0, np.float32(0.0), np.minimum(np.float32(1.0), np.divide(
+                    cb, cs, out=np.ones_like(cb), where=cs > 0)))
+            elif mode == 'darker_color':
+                blended = np.where(_lum(cs) < _lum(cb), cs, cb)
+            elif mode == 'lighter_color':
+                blended = np.where(_lum(cs) > _lum(cb), cs, cb)
+            elif mode == 'hue':
+                blended = _set_lum(_set_sat(cs, _sat(cb)), _lum(cb))
+            elif mode == 'saturation':
+                blended = _set_lum(_set_sat(cb, _sat(cs)), _lum(cb))
+            elif mode == 'color':
+                blended = _set_lum(cs, _lum(cb))
+            elif mode == 'luminosity':
+                blended = _set_lum(cb, _lum(cs))
             premultiplied = cb * ab * (1.0 - a) + cs * a * (1.0 - ab) + blended * a * ab
         rgb = np.divide(premultiplied, alpha, out=np.zeros_like(premultiplied), where=alpha > 0)
         result[top:bottom, :, :3] = np.rint(np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
