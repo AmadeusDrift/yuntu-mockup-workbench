@@ -11,6 +11,7 @@ from pathlib import Path
 from string import Formatter
 
 import engine
+import rust_engine
 import catalog
 import compatibility
 import artwork_adjust_service
@@ -93,6 +94,7 @@ class Service:
                                     'cloudUploadQueue': self.cloud.upload_queue(),
                                     'cloudTransfers': bool(self.cloud.active or self.cloud.waiting or self.cloud.retry_timers),
                                     'task': self.task, 'queue': self.queue.summary(),
+                                    'renderEngine': rust_engine.engine_info(self.preferences.get('settings')),
                                     'snapshot_id': self._snapshot_id})
 
     def state(self):

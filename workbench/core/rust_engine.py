@@ -1,0 +1,436 @@
+"""Optional Rust native mockup engine (`htc_native_core.dll`) FFI bridge.
+
+Provides lazy, thread-safe DLL loading, template handle preloading, single-FFI
+scene compositing (ctypes automatically releases the GIL), fast PNG encoding
+with pHYs DPI metadata, Win32 worker thread priority tuning, and transparent
+per-scene capability checks with seamless Python fallback.
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import threading
+from pathlib import Path
+from PIL import Image
+
+from blend_modes import SUPPORTED_MODES
+
+_ENGINE_VERSION_FALLBACK = '1.5.0'
+_DLL_PATH = Path(__file__).resolve().parent.parent / 'native' / 'htc_native_core.dll'
+_ERR_BUF_SIZE = 512
+
+_LOAD_LOCK = threading.Lock()
+_LOAD_ATTEMPTED = False
+_LIB = None
+_ENGINE_INFO_CACHE = None
+
+_THREAD_PRIORITY_BELOW_NORMAL = -1
+_THREAD_PRIORITY_NORMAL = 0
+
+
+class RustEngineError(RuntimeError):
+    """Raised when the native Rust engine reports an error."""
+
+
+class _HtcBuffer(ctypes.Structure):
+    _fields_ = [
+        ('ptr', ctypes.c_void_p),
+        ('len', ctypes.c_size_t),
+        ('cap', ctypes.c_size_t),
+    ]
+
+
+def _configure_prototypes(lib: ctypes.CDLL) -> None:
+    lib.htc_engine_info.argtypes = []
+    lib.htc_engine_info.restype = _HtcBuffer
+
+    lib.htc_free_buffer.argtypes = [_HtcBuffer]
+    lib.htc_free_buffer.restype = None
+
+    lib.htc_template_load.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    lib.htc_template_load.restype = ctypes.c_int32
+
+    lib.htc_template_free.argtypes = [ctypes.c_void_p]
+    lib.htc_template_free.restype = None
+
+    lib.htc_render_scene_rgba.argtypes = [
+        ctypes.c_void_p,                  # template_handle
+        ctypes.c_uint32,                  # scene_index
+        ctypes.c_void_p,                  # artwork_rgba
+        ctypes.c_uint32,                  # artwork_w
+        ctypes.c_uint32,                  # artwork_h
+        ctypes.c_char_p,                  # params_json
+        ctypes.c_size_t,                  # params_len
+        ctypes.c_void_p,                  # out_buf
+        ctypes.c_size_t,                  # out_cap
+        ctypes.POINTER(ctypes.c_uint32),  # out_w
+        ctypes.POINTER(ctypes.c_uint32),  # out_h
+        ctypes.POINTER(ctypes.c_uint32),  # out_channels
+        ctypes.POINTER(ctypes.c_size_t),  # out_len
+        ctypes.c_char_p,                  # err_buf
+        ctypes.c_size_t,                  # err_cap
+    ]
+    lib.htc_render_scene_rgba.restype = ctypes.c_int32
+
+    lib.htc_encode_png_fast.argtypes = [
+        ctypes.c_void_p,                  # pixels
+        ctypes.c_uint32,                  # width
+        ctypes.c_uint32,                  # height
+        ctypes.c_uint32,                  # channels
+        ctypes.c_uint32,                  # dpi
+        ctypes.POINTER(_HtcBuffer),       # out_buf
+        ctypes.c_char_p,                  # err_buf
+        ctypes.c_size_t,                  # err_cap
+    ]
+    lib.htc_encode_png_fast.restype = ctypes.c_int32
+
+
+def _load_library():
+    global _LOAD_ATTEMPTED, _LIB, _ENGINE_INFO_CACHE
+    if _LOAD_ATTEMPTED:
+        return _LIB
+    with _LOAD_LOCK:
+        if _LOAD_ATTEMPTED:
+            return _LIB
+        _LOAD_ATTEMPTED = True
+        if not _DLL_PATH.is_file():
+            return None
+        try:
+            lib = ctypes.CDLL(str(_DLL_PATH))
+            _configure_prototypes(lib)
+            buf = lib.htc_engine_info()
+            try:
+                if not buf.ptr or not buf.len:
+                    return None
+                raw = ctypes.string_at(buf.ptr, buf.len)
+                info = json.loads(raw.decode('utf-8'))
+                if not isinstance(info, dict) or not info.get('version'):
+                    return None
+            finally:
+                lib.htc_free_buffer(buf)
+            _ENGINE_INFO_CACHE = info
+            _LIB = lib
+            return _LIB
+        except Exception:
+            _LIB = None
+            _ENGINE_INFO_CACHE = None
+            return None
+
+
+def is_available() -> bool:
+    """Return True if `htc_native_core.dll` is loaded and healthy."""
+    return _load_library() is not None
+
+
+def engine_version() -> str:
+    _load_library()
+    if isinstance(_ENGINE_INFO_CACHE, dict) and _ENGINE_INFO_CACHE.get('version'):
+        return str(_ENGINE_INFO_CACHE['version'])
+    return _ENGINE_VERSION_FALLBACK
+
+
+def engine_info(settings=None) -> dict:
+    """Return the read-only `renderEngine` status structure for `/api/state` and `/api/progress`."""
+    settings = settings if isinstance(settings, dict) else {}
+    mode = settings.get('engine_mode', 'auto')
+    if mode not in ('auto', 'python'):
+        mode = 'auto'
+    perf_mode = settings.get('performance_mode', 'balanced')
+    if perf_mode not in ('balanced', 'turbo'):
+        perf_mode = 'balanced'
+    available = is_available()
+    active = 'rust' if (available and mode != 'python') else 'python'
+    return {
+        'available': available,
+        'active': active,
+        'version': engine_version(),
+        'mode': mode,
+        'performanceMode': perf_mode,
+    }
+
+
+def _ops_supported(ops) -> bool:
+    for op in ops:
+        if not isinstance(op, dict):
+            return False
+        kind = op.get('kind')
+        if kind not in ('static', 'slot', 'group', 'clipstack'):
+            return False
+        if op.get('dimension_axis') or op.get('unmatched_asset'):
+            return False
+        blend = op.get('blend', 'normal')
+        if blend != 'pass_through' and blend not in SUPPORTED_MODES:
+            return False
+        if kind == 'slot':
+            if (op.get('warp') or op.get('gaussian_filter') or op.get('stake')
+                    or op.get('artwork_role') or op.get('preview_native_size')):
+                return False
+        if kind in ('group', 'clipstack'):
+            if not _ops_supported(op.get('ops', ())):
+                return False
+        if op.get('base_op'):
+            if not _ops_supported((op['base_op'],)):
+                return False
+    return True
+
+
+def can_render_scene(template_data, scene, artwork, settings=None) -> bool:
+    """Decide whether one scene can be rendered by the Rust engine.
+
+    Any unsupported PSD feature, triptych artwork, accessory option, legacy
+    version <= 3 cache, or `engine_mode == 'python'` seamlessly returns False
+    so the caller falls back to the pure-Python renderer.
+    """
+    if not is_available():
+        return False
+    opts = settings if isinstance(settings, dict) else {}
+    if opts.get('engine_mode', 'auto') == 'python':
+        return False
+    if not isinstance(template_data, dict) or template_data.get('version', 0) <= 3:
+        return False
+    if isinstance(artwork, dict):
+        return False
+    if opts.get('acrylic') or opts.get('match_hanging'):
+        return False
+    if not isinstance(scene, dict):
+        return False
+    return _ops_supported(scene.get('ops', ()))
+
+
+class RustTemplateHandle:
+    """Thread-safe wrapper around a preloaded Rust `LoadedTemplate` handle."""
+
+    def __init__(self, manifest_path):
+        lib = _load_library()
+        if lib is None:
+            raise RustEngineError('Rust native engine is unavailable')
+        self._lib = lib
+        self._lock = threading.Lock()
+        self._in_flight = 0
+        self._closing = False
+        self._handle = ctypes.c_void_p()
+
+        path_bytes = str(Path(manifest_path).resolve()).encode('utf-8')
+        err_buf = ctypes.create_string_buffer(_ERR_BUF_SIZE)
+        rc = lib.htc_template_load(
+            path_bytes,
+            len(path_bytes),
+            ctypes.byref(self._handle),
+            err_buf,
+            _ERR_BUF_SIZE,
+        )
+        if rc != 0 or not self._handle.value:
+            msg = err_buf.value.decode('utf-8', errors='replace') or f'htc_template_load failed ({rc})'
+            self._handle = ctypes.c_void_p()
+            raise RustEngineError(msg)
+
+    @property
+    def is_open(self) -> bool:
+        with self._lock:
+            return bool(self._handle.value) and not self._closing
+
+    def close(self) -> None:
+        handle_to_free = None
+        with self._lock:
+            self._closing = True
+            if self._in_flight == 0 and self._handle.value:
+                handle_to_free = self._handle
+                self._handle = ctypes.c_void_p()
+        if handle_to_free is not None and self._lib is not None:
+            self._lib.htc_template_free(handle_to_free)
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def render_scene(
+        self,
+        scene_index: int,
+        scene: dict,
+        artwork,
+        *,
+        fit: str = 'auto',
+        fit_policy: int = 2,
+        orientation: str = 'original',
+        rotation: float = 0.0,
+        scale: float = 100.0,
+        offset_x: float = 0.0,
+        offset_y: float = 0.0,
+        trim: bool = False,
+        brightness: int = 0,
+        target_width: int = 0,
+        target_height: int = 0,
+        output_format: str = 'rgba',
+        normal_print_blend: bool = True,
+        allow_placement_overflow: bool | None = None,
+    ) -> Image.Image:
+        with self._lock:
+            if self._closing or not self._handle.value:
+                raise RustEngineError('RustTemplateHandle is closed')
+            self._in_flight += 1
+            handle = self._handle
+
+        try:
+            if artwork is None:
+                art_bytes = None
+                art_ptr = ctypes.c_void_p(0)
+                art_w = 0
+                art_h = 0
+            else:
+                rgba = artwork if artwork.mode == 'RGBA' else artwork.convert('RGBA')
+                try:
+                    art_w, art_h = rgba.size
+                    art_bytes = rgba.tobytes('raw', 'RGBA')
+                finally:
+                    if rgba is not artwork:
+                        rgba.close()
+                art_ptr = ctypes.cast(ctypes.c_char_p(art_bytes), ctypes.c_void_p)
+
+            fmt = 'rgb' if output_format in ('jpg', 'rgb') else 'rgba'
+            channels = 3 if fmt == 'rgb' else 4
+            expect_w = target_width if (target_width > 0 and target_height > 0) else int(scene['width'])
+            expect_h = target_height if (target_width > 0 and target_height > 0) else int(scene['height'])
+            cap = expect_w * expect_h * channels
+            out_buf = bytearray(cap)
+            out_array = (ctypes.c_ubyte * cap).from_buffer(out_buf)
+
+            payload = {
+                'fit': fit,
+                'fit_policy': int(fit_policy),
+                'orientation': orientation,
+                'rotation': float(rotation),
+                'scale': float(scale),
+                'offset_x': float(offset_x),
+                'offset_y': float(offset_y),
+                'trim': bool(trim),
+                'brightness': int(brightness),
+                'target_width': int(target_width),
+                'target_height': int(target_height),
+                'output_format': fmt,
+                'normal_print_blend': bool(normal_print_blend),
+            }
+            if allow_placement_overflow is not None:
+                payload['allow_placement_overflow'] = bool(allow_placement_overflow)
+            params_bytes = json.dumps(payload, separators=(',', ':')).encode('utf-8')
+
+            out_w = ctypes.c_uint32(0)
+            out_h = ctypes.c_uint32(0)
+            out_ch = ctypes.c_uint32(0)
+            out_len = ctypes.c_size_t(0)
+            err_buf = ctypes.create_string_buffer(_ERR_BUF_SIZE)
+
+            rc = self._lib.htc_render_scene_rgba(
+                handle,
+                int(scene_index),
+                art_ptr,
+                int(art_w),
+                int(art_h),
+                params_bytes,
+                len(params_bytes),
+                ctypes.addressof(out_array),
+                cap,
+                ctypes.byref(out_w),
+                ctypes.byref(out_h),
+                ctypes.byref(out_ch),
+                ctypes.byref(out_len),
+                err_buf,
+                _ERR_BUF_SIZE,
+            )
+            # Release buffer export before handing `out_buf` to Pillow.
+            del out_array
+            if rc != 0:
+                msg = err_buf.value.decode('utf-8', errors='replace') or f'htc_render_scene_rgba failed ({rc})'
+                raise RustEngineError(msg)
+
+            mode = 'RGB' if out_ch.value == 3 else 'RGBA'
+            # Zero-copy view into `out_buf`, keeping buffer alive via Pillow image reference.
+            return Image.frombuffer(mode, (int(out_w.value), int(out_h.value)), out_buf, 'raw', mode, 0, 1)
+        finally:
+            handle_to_free = None
+            with self._lock:
+                self._in_flight -= 1
+                if self._closing and self._in_flight == 0 and self._handle.value:
+                    handle_to_free = self._handle
+                    self._handle = ctypes.c_void_p()
+            if handle_to_free is not None:
+                self._lib.htc_template_free(handle_to_free)
+
+
+def encode_png_fast_bytes(image: Image.Image, dpi: int = 72) -> bytes:
+    """Encode a Pillow RGB/RGBA image via Rust `htc_encode_png_fast` (fdeflate + pHYs DPI)."""
+    lib = _load_library()
+    if lib is None:
+        raise RustEngineError('Rust native engine is unavailable')
+    if image.mode in ('RGB', 'RGBA'):
+        prepared = image
+    else:
+        prepared = image.convert('RGBA')
+    try:
+        channels = 3 if prepared.mode == 'RGB' else 4
+        raw = prepared.tobytes('raw', prepared.mode)
+        w, h = prepared.size
+    finally:
+        if prepared is not image:
+            prepared.close()
+
+    ptr = ctypes.cast(ctypes.c_char_p(raw), ctypes.c_void_p)
+    out_buf = _HtcBuffer()
+    err_buf = ctypes.create_string_buffer(_ERR_BUF_SIZE)
+    rc = lib.htc_encode_png_fast(
+        ptr,
+        int(w),
+        int(h),
+        int(channels),
+        int(max(0, dpi)),
+        ctypes.byref(out_buf),
+        err_buf,
+        _ERR_BUF_SIZE,
+    )
+    try:
+        if rc != 0 or not out_buf.ptr or not out_buf.len:
+            msg = err_buf.value.decode('utf-8', errors='replace') or f'htc_encode_png_fast failed ({rc})'
+            raise RustEngineError(msg)
+        return ctypes.string_at(out_buf.ptr, out_buf.len)
+    finally:
+        if out_buf.ptr:
+            lib.htc_free_buffer(out_buf)
+
+
+def save_png_fast(image: Image.Image, path, dpi: int = 72) -> None:
+    """Write a fast Rust-encoded PNG with exact pHYs DPI metadata."""
+    data = encode_png_fast_bytes(image, dpi=dpi)
+    with open(path, 'wb') as stream:
+        stream.write(data)
+
+
+def set_current_thread_below_normal() -> bool:
+    """Lower current worker thread priority to Win32 THREAD_PRIORITY_BELOW_NORMAL (-1)."""
+    if os.name != 'nt':
+        return False
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetCurrentThread()
+        return bool(kernel32.SetThreadPriority(handle, _THREAD_PRIORITY_BELOW_NORMAL))
+    except Exception:
+        return False
+
+
+def set_current_thread_normal() -> bool:
+    """Restore current worker thread priority to Win32 THREAD_PRIORITY_NORMAL (0)."""
+    if os.name != 'nt':
+        return False
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetCurrentThread()
+        return bool(kernel32.SetThreadPriority(handle, _THREAD_PRIORITY_NORMAL))
+    except Exception:
+        return False
