@@ -84,16 +84,26 @@ export function createTaskQueue({state, current, locked, request, choose, refres
       </section><section class="queue-board" aria-label="运行顺序"><div id="queue-list"></div></section></div></div>`;
   }
 
+  function isCloudActive(job) {
+    if (!job.cloudId) return false;
+    const uploadQueue = state().cloudUploadQueue || {};
+    if (uploadQueue.activeId === job.cloudId) return true;
+    if ((uploadQueue.waitingIds || []).includes(job.cloudId)) return true;
+    const cloud = (state().cloudJobs || []).find(item => item.exportId === job.cloudId);
+    return Boolean(cloud && ['waiting', 'running', 'retrying', 'assembling'].includes(cloud.upload));
+  }
+
   function row(job, rank, pending, task, entry) {
     const active = job.status === 'running';
     const ordered = job.status === 'pending';
     const live = active && task.queue_id === job.id;
+    const cloudBusy = isCloudActive(job);
     const display = queueDisplayStatus(job);
     const status = live && task.status === 'paused' ? '已暂停' : live && task.status === 'stopping' ? '正在停止' : statusText[display];
     const names = job.templates.join('、');
     const samples = job.samples.join('、') + (job.count > job.samples.length ? ' 等' : '');
     const title = esc(names);
-    const cleanup = !active && !job.nas && !job.exportId ? batchDeletion.button(entry||{path:'queue:'+job.id}) : '';
+    const cleanup = !active && !cloudBusy && !job.nas && !job.exportId ? batchDeletion.button(entry||{path:'queue:'+job.id}) : '';
     const button = (action, label, text, disabled=false) => `<button type="button" data-queue="${action}" data-job="${esc(job.id)}" title="${esc(label)}" aria-label="${esc(label+' · '+names)}" ${disabled?'data-unavailable disabled':''}>${text}</button>`;
     let actions = '';
     if (ordered) actions = button('up','上移','↑',job.id===pending[0]?.id) + button('down','下移','↓',job.id===pending.at(-1)?.id) + button('remove','移除配对','移除');
@@ -105,10 +115,11 @@ export function createTaskQueue({state, current, locked, request, choose, refres
       if (!['done','uploading','delivery_stopped'].includes(job.status) && (!job.retryFailedCount || ['stopped','interrupted'].includes(job.status)))
         actions += button('retry','重新排队并继续本组','重新排队');
       if (!job.nas && job.results.length) actions += button('open','打开输出文件夹','打开结果');
-      if(job.status!=='uploading')actions += button('remove','移除队列记录','移除记录');
+      if (job.status !== 'uploading' && !cloudBusy) actions += button('remove','移除队列记录','移除记录');
     }
     if(job.cloudId)actions+='<button data-transfer-id="'+esc(job.cloudId)+'">查看进度</button>';
     if(job.nas)actions += nasExport.actions(job.nas);
+    const cloudHint = cloudBusy && !active && job.status !== 'uploading' ? '<small>云图上传/重连中，请先在导出进度暂停后再移除</small>' : '';
     return `<article class="queue-row" data-job-row="${esc(job.id)}" data-status="${esc(display)}">
       <span class="queue-rank" aria-label="${ordered?'等待顺序 '+rank:esc(status)}">${ordered?String(rank).padStart(2,'0'):active?'▶':display==='done'?'✓':'·'}</span>
       <div class="queue-pair"><strong title="${title}">${title}</strong>
@@ -119,14 +130,15 @@ export function createTaskQueue({state, current, locked, request, choose, refres
         ${live?`<div class="queue-progress"><progress max="${task.total||1}" ${task.total?`value="${task.progress}"`:''} aria-label="本组进度"></progress><small>${esc(task.message)}</small></div>`:''}
         ${job.message?`<p class="queue-message">${esc(job.message)}</p>`:''}
         ${job.failureSamples?.length?`<details class="queue-failures"><summary>失败原因 · ${job.retryFailedCount} 项</summary><ul>${job.failureSamples.map(f=>`<li>${esc([f.template,f.source].filter(Boolean).join(' / '))}　${esc(f.error)}</li>`).join('')}</ul>${job.retryFailedCount>job.failureSamples.length?'<small>完整清单见处理记录.csv。</small>':''}</details>`:''}</div>
-      <div class="queue-row-tools"><span class="queue-status">${esc(status)}</span>${job.nas?`<small>${esc(nasExport.label(job.nas))}</small>`:''}<div>${actions}</div></div></article>`;
+      <div class="queue-row-tools"><span class="queue-status">${esc(status)}</span>${job.nas?`<small>${esc(nasExport.label(job.nas))}</small>`:cloudHint}<div>${actions}</div></div></article>`;
   }
 
   function paintList() {
     const host = el('queue-list');
     if (!host) return;
     const q = queue(), task = state().task;
-    const key = JSON.stringify([q,task.queue_id,task.status,task.progress,task.total,task.message]);
+    const cloudSig = [state().cloudUploadQueue, (state().cloudJobs||[]).map(j=>[j.exportId,j.upload])];
+    const key = JSON.stringify([q,task.queue_id,task.status,task.progress,task.total,task.message,cloudSig]);
     if (key === signature) return;
     signature = key;
     const open = [...host.querySelectorAll('.queue-details[open]')].map(d=>d.closest('[data-job-row]').dataset.jobRow);

@@ -57,7 +57,8 @@ function estimateEta(trackKey, done, total, active){
 
 function pruneTrackers(validIds){
   for(const key of etaTrackers.keys()){
-    const id=key.split(':')[0];
+    const split=key.lastIndexOf(':');
+    const id=split>=0?key.slice(0,split):key;
     if(!validIds.has(id))etaTrackers.delete(key);
   }
 }
@@ -140,7 +141,7 @@ function progressView(state, selection, esc) {
     if(j.render==='queued')return pendingRenders.includes(j.exportId)?'等待套图 · 第 '+(pendingRenders.indexOf(j.exportId)+1)+' 位':'准备套图';
     if(j.local||['queued','interrupted'].includes(j.render))return renderLabels[renderState(j)]||'等待套图';
     if(j.upload==='ready')return 'Excel 已就绪';
-    if(isExcelBlocked(j))return 'Excel 被占用 · 待重试';
+    if(isExcelBlocked(j))return /占用/.test(j.message||'')?'Excel 被占用 · 待重试':'Excel 待重新生成';
     if(isExporting(j))return '正在生成 Excel';
     if(j.upload==='waiting'&&!j.generated&&j.render==='running')return renderLabels[renderState(j)];
     return uploadLabel(j);
@@ -149,18 +150,20 @@ function progressView(state, selection, esc) {
   function buildNotice(j, context, draining){
     const rState=renderState(j);
     if(isExcelBlocked(j)){
+      const locked=/占用/.test(j.message||'');
       return {
         tone:'warning',
-        title:'Excel 文件被占用，可一键重试',
+        title:locked?'Excel 文件被占用，可一键重试':'Excel 生成未完成，可一键重试',
         body:j.message||'目标表格可能正被 WPS / Excel 打开，请关闭后点击「仅重新生成表格」，已上传的云图无需重新传输。'
       };
     }
     if(j.upload==='retrying'){
       const attempt=j.retryAttempt?`第 ${j.retryAttempt} 次自动重连`:'自动重连中';
       let timing='';
-      if(j.retryAt){
-        const remain=Math.max(0,Math.ceil(j.retryAt-Date.now()/1000));
-        timing=remain>0?`约 ${formatDuration(remain)}后自动续传（${clock.format(j.retryAt*1000)}）`:'即将自动续传…';
+      const retryTs=Number(j.retryAt);
+      if(Number.isFinite(retryTs)&&retryTs>0){
+        const remain=Math.max(0,Math.ceil(retryTs-Date.now()/1000));
+        timing=remain>0?`约 ${formatDuration(remain)}后自动续传（${clock.format(retryTs*1000)}）`:'即将自动续传…';
       }
       return {
         tone:'warning',

@@ -179,13 +179,17 @@ function icon(name) {
 }
 function engineStatusInfo() {
   const re = state.renderEngine && typeof state.renderEngine === 'object' ? state.renderEngine : null;
-  const mode = re?.mode || settings.engine_mode || 'auto';
-  const perf = re?.performanceMode || settings.performance_mode || 'balanced';
+  const mode = initialized
+    ? (settings.engine_mode || re?.mode || 'auto')
+    : (re?.mode || settings.engine_mode || 'auto');
+  const perf = initialized
+    ? (settings.performance_mode || re?.performanceMode || 'balanced')
+    : (re?.performanceMode || settings.performance_mode || 'balanced');
   const perfLabel = perf === 'turbo' ? '极速全速' : '均衡推荐';
   const perfShort = perf === 'turbo' ? '全速' : '均衡';
   let label = '本地引擎', tone = 'auto', version = '';
   if (re) {
-    const rustActive = re.active === 'rust' || (re.available && mode === 'auto' && re.active !== 'python');
+    const rustActive = Boolean(re.available) && mode !== 'python';
     label = rustActive ? 'Rust 极速' : '兼容模式';
     tone = rustActive ? 'rust' : 'compat';
     version = re.version ? `v${re.version}` : '';
@@ -213,13 +217,25 @@ function renderServiceStatus() {
 }
 function paintServiceStatus() {
   const host = $('.sidebar .service');
-  if (host) host.innerHTML = renderServiceStatus();
+  if (host) {
+    const next = renderServiceStatus();
+    if (host.dataset.serviceMarkup !== next) {
+      const hadFocus = host.contains(document.activeElement);
+      host.innerHTML = next;
+      host.dataset.serviceMarkup = next;
+      if (hadFocus) host.querySelector('.engine-pill')?.focus({preventScroll:true});
+    }
+  }
   const inline = $('#engine-inline-status');
-  if (inline) inline.textContent = engineDetailLine();
+  if (inline) {
+    const line = engineDetailLine();
+    if (inline.textContent !== line) inline.textContent = line;
+  }
 }
 function renderShell() {
   closeHistoryMenu();
-  app.innerHTML = `<div class="app"><aside class="sidebar"><div class="brand"><span class="brand-mark">${icon('grid')}</span><b>套图工作台</b></div><nav aria-label="主导航">${[['workbench','grid'],['queue','queue'],['progress','download'],['adjust','image'],['templates','layers'],['history','history'],['cache','cache']].map(([key,symbol]) => `<button type="button" data-page="${key}" class="${page===key?'active':''}" title="${titles[key]}" aria-label="${titles[key]}" ${page===key?'aria-current="page"':''}><span class="nav-symbol" aria-hidden="true">${icon(symbol)}</span><span class="nav-text">${titles[key]}</span>${key==='queue'?'<small data-queue-count hidden></small>':''}</button>`).join('')}</nav><div class="service">${renderServiceStatus()}</div></aside><div class="workspace"><header class="topbar"><span>套图工具 <em>/</em> <strong>${titles[page]}</strong></span><div class="top-actions"></div></header><main data-surface="${page}"><div id="connection"></div><div id="task-panel"></div><div id="page-content"></div></main></div></div>`;
+  app.innerHTML = `<div class="app"><aside class="sidebar"><div class="brand"><span class="brand-mark">${icon('grid')}</span><b>套图工作台</b></div><nav aria-label="主导航">${[['workbench','grid'],['queue','queue'],['progress','download'],['adjust','image'],['templates','layers'],['history','history'],['cache','cache']].map(([key,symbol]) => `<button type="button" data-page="${key}" class="${page===key?'active':''}" title="${titles[key]}" aria-label="${titles[key]}" ${page===key?'aria-current="page"':''}><span class="nav-symbol" aria-hidden="true">${icon(symbol)}</span><span class="nav-text">${titles[key]}</span>${key==='queue'?'<small data-queue-count hidden></small>':''}</button>`).join('')}</nav><div class="service"></div></aside><div class="workspace"><header class="topbar"><span>套图工具 <em>/</em> <strong>${titles[page]}</strong></span><div class="top-actions"></div></header><main data-surface="${page}"><div id="connection"></div><div id="task-panel"></div><div id="page-content"></div></main></div></div>`;
+  paintServiceStatus();
   updateQueueCount();
   renderPage(); renderTask();
 }
@@ -986,7 +1002,7 @@ function updateImageZoomLabel() {
   if (fitBtn) fitBtn.setAttribute('aria-pressed', String(imageZoomMode === 'fit'));
   if (actualBtn) actualBtn.setAttribute('aria-pressed', String(imageZoomMode === 'actual'));
 }
-function applyImageZoom(mode, scale = 1) {
+function applyImageZoom(mode, scale = 1, resetLabelOnly = false) {
   const img = $('#large-image'), stage = $('#image-stage');
   if (!img || !stage) return;
   imageZoomMode = mode;
@@ -997,7 +1013,16 @@ function applyImageZoom(mode, scale = 1) {
     img.style.height = '';
     stage.scrollLeft = 0;
     stage.scrollTop = 0;
-    updateImageZoomLabel();
+    if (resetLabelOnly) {
+      const label = $('#image-zoom-label');
+      if (label) label.textContent = '适应';
+      const fitBtn = document.querySelector('[data-image-zoom="fit"]');
+      const actualBtn = document.querySelector('[data-image-zoom="actual"]');
+      if (fitBtn) fitBtn.setAttribute('aria-pressed', 'true');
+      if (actualBtn) actualBtn.setAttribute('aria-pressed', 'false');
+    } else {
+      updateImageZoomLabel();
+    }
     return;
   }
   const nw = img.naturalWidth || img.clientWidth || 1;
@@ -1020,7 +1045,7 @@ function showImage(index) {
   imageIndex=Math.max(0,Math.min(imageItems.length-1,index));
   const item=imageItems[imageIndex];if(!item)return;
   const img=$('#large-image');
-  applyImageZoom('fit');
+  applyImageZoom('fit', 1, true);
   img.src=item.url;img.alt=item.title||'套图大图预览';
   $('#image-title').textContent=`${item.title||'图片预览'} · ${imageIndex+1} / ${imageItems.length}`;
   $('#previous-image').disabled=imageIndex===0;$('#next-image').disabled=imageIndex===imageItems.length-1;
@@ -1054,7 +1079,14 @@ function persistPreferences(snapshot=settings){
   clearTimeout(preferenceTimer);
   const body={...nasExport.preferences(),input:input.trim(),remember_output:rememberOutput,placement_scope:placementScope,settings:structuredClone(snapshot),limit:Number(limit)};
   if(output.trim()||outputPathEdited)body.output=output.trim();
-  preferenceRequest=preferenceRequest.catch(()=>{}).then(()=>request('/api/preferences',body));
+  preferenceRequest=preferenceRequest.catch(()=>{}).then(async()=>{
+    const result=await request('/api/preferences',body);
+    if(result?.renderEngine&&typeof result.renderEngine==='object'){
+      state.renderEngine=result.renderEngine;
+      paintServiceStatus();
+    }
+    return result;
+  });
   return preferenceRequest;
 }
 function saveFinishedEdit(){
@@ -1427,7 +1459,19 @@ app.addEventListener('change',async (event)=> {
   if(field.dataset.placement){field.value=placement[field.dataset.placement];saveFinishedEdit();paintQualityFields();queueEditorPreview(false);return;}
   if(field.id==='editor-scene'){editorSceneIndex=Number(field.value);sceneEditing.closePicker();paintQualityFields();paintEditor();updateLocks();observeEditor();return;}
   if(field.dataset.setting&&!['input_layout','input_exclude','export_scope','engine_mode','performance_mode'].includes(field.dataset.setting))queueEditorPreview(false);
-  if(['engine_mode','performance_mode'].includes(field.dataset.setting))paintServiceStatus();
+  if(['engine_mode','performance_mode'].includes(field.dataset.setting)){
+    settings[field.dataset.setting]=field.value;
+    if(state.renderEngine&&typeof state.renderEngine==='object'){
+      const mode=settings.engine_mode||'auto';
+      const perf=settings.performance_mode||'balanced';
+      state.renderEngine={...state.renderEngine,mode,performanceMode:perf,active:state.renderEngine.available&&mode!=='python'?'rust':'python'};
+    }
+    paintServiceStatus();
+    try{
+      validateSettings();
+      persistPreferences().then(result=>{if(!result?.renderEngine)void refresh();}).catch(error=>notify('设置未能保存：'+error.message,true));
+    }catch(error){notify(error.message,true);}
+  }
   if(field.dataset.setting==='fit')updateWorkflow();
   if(field.dataset.namingMode) {
     const key=field.dataset.namingMode,custom=field.value==='custom';
@@ -1546,7 +1590,7 @@ $('#image-dialog').addEventListener('click',event=>{
   else if(action==='in')stepImageZoom(1.25);
   else if(action==='out')stepImageZoom(0.8);
 });
-$('#image-dialog').addEventListener('close',()=>{imageDrag=null;applyImageZoom('fit');});
+$('#image-dialog').addEventListener('close',()=>{imageDrag=null;$('#image-stage')?.classList.remove('panning');applyImageZoom('fit', 1, true);});
 $('#large-image').addEventListener('load',()=>{if($('#image-dialog')?.open)updateImageZoomLabel();});
 $('#large-image').addEventListener('dblclick',()=>{applyImageZoom(imageZoomMode==='fit'?'actual':'fit');});
 $('#image-stage').addEventListener('wheel',event=>{
@@ -1576,6 +1620,7 @@ const finishImagePan=event=>{
 };
 $('#image-stage').addEventListener('pointerup',finishImagePan);
 $('#image-stage').addEventListener('pointercancel',finishImagePan);
+$('#image-stage').addEventListener('lostpointercapture',finishImagePan);
 $('#previous-image').addEventListener('click',()=>showImage(imageIndex-1));
 $('#next-image').addEventListener('click',()=>showImage(imageIndex+1));
 $('#image-dialog').addEventListener('keydown',event=>{
