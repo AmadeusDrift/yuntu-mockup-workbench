@@ -46,7 +46,7 @@ async function wait(fn,label,timeout=45000){
 async function verify(){
   const log=fs.openSync(path.join(run,'desktop.log'),'w');
   const env={...process.env,WORKBENCH_NAS_ROOT:share};delete env.ELECTRON_RUN_AS_NODE;
-  const child=spawn(exe,['--data-dir='+profile,'--remote-debugging-port=0'],{env,windowsHide:true,stdio:['ignore',log,log]});
+  const child=spawn(exe,['--data-dir='+profile,'--remote-debugging-port=0','--quit-on-close'],{env,windowsHide:true,stdio:['ignore',log,log]});
   let ws;
   try{
     const status=await wait(()=>{

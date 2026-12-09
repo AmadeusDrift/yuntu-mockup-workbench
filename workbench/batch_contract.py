@@ -20,7 +20,8 @@ EXPORT_MODES = {'cloud': '边套边传', 'local': '先套后传'}
 EXPORT_MODE_ERROR = '请选择边套边传（cloud）或先套后传（local）'
 RENDER_SETTINGS = {'width', 'height', 'ppi', 'quality', 'trim', 'fit_policy', 'brightness', 'fit',
                    'orientation', 'rotation', 'scale', 'offset_x', 'offset_y', 'artwork_placements', 'format',
-                   'artwork_scene_placements', 'acrylic', 'acrylic_width', 'match_hanging', 'attachment_points', 'stake_point'}
+                   'artwork_scene_placements', 'acrylic', 'acrylic_width', 'match_hanging', 'attachment_points', 'stake_point',
+                   'engine_mode', 'performance_mode'}
 
 
 def _read(path):
@@ -168,7 +169,8 @@ def plan_batch(service, manifest_path):
     files = [(Path(path), size, stamp) for path, size, stamp in plan['files']]
     if mode == 'cloud':
         plan['cloud'] = service.cloud.prepare({k: export[k] for k in ('product',) if k in export}, plan, files, persistent=True)
-    identity = dict(output=output, settings=settings, rows=rows, versions=versions, digests=digests,
+    identity_settings = {k: v for k, v in settings.items() if k not in ('engine_mode', 'performance_mode')}
+    identity = dict(output=output, settings=identity_settings, rows=rows, versions=versions, digests=digests,
                     templates=[(t['id'], t['path'], t['digest']) for t in templates], mode=mode,
                     destination={k: v for k, v in plan.get(mode, {}).items() if k not in ('exportId', 'batchId', 'rows')})
     plan_id = hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()).hexdigest()

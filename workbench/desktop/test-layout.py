@@ -34,7 +34,7 @@ ops=[dict(kind='slot',artwork_role=role,native_size=[20,20],quad=[[i*20,0],[(i+1
 version=json.loads((root/'workbench/desktop/package.json').read_text(encoding='utf-8'))['version']
 target=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else root/('release/套图工作台-v'+version)
 env=dict(os.environ);env.pop('ELECTRON_RUN_AS_NODE',None)
-log=(run/'desktop.log').open('wb');process=subprocess.Popen([str(target/'套图工作台.exe'),'--data-dir='+str(data),'--remote-debugging-port=9342'],env=env,stdout=log,stderr=log)
+log=(run/'desktop.log').open('wb');process=subprocess.Popen([str(target/'套图工作台.exe'),'--data-dir='+str(data),'--remote-debugging-port=9342','--quit-on-close'],env=env,stdout=log,stderr=log)
 try:
  for _ in range(150):
   if (data/'desktop-status.json').exists():break

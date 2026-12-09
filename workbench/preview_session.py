@@ -31,6 +31,8 @@ def memory_bytes(renderer):
 
 def close_renderer(renderer):
     if renderer is not None:
+        if hasattr(renderer, 'close'):
+            renderer.close()
         for image in renderer_images(renderer):
             image.close()
         renderer.assets.clear()
