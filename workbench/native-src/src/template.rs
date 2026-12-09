@@ -144,13 +144,24 @@ fn parse_shadow(v: Option<&Value>) -> Result<Option<ShadowSpec>, String> {
     if c.len() < 3 {
         return Err("shadow color needs 3 channels".to_string());
     }
-    let color = [
-        c[0].as_u64().ok_or("shadow color r")? as u8,
-        c[1].as_u64().ok_or("shadow color g")? as u8,
-        c[2].as_u64().ok_or("shadow color b")? as u8,
-    ];
+    let mut color = [0u8; 3];
+    for i in 0..3 {
+        let ch = c[i].as_u64().ok_or("shadow color channel invalid")?;
+        if ch > 255 {
+            return Err("shadow color channel out of range".to_string());
+        }
+        color[i] = ch as u8;
+    }
     if !dx.is_finite() || !dy.is_finite() || !blur.is_finite() || !spread.is_finite() || !opacity.is_finite() {
         return Err("non-finite shadow parameter".to_string());
+    }
+    if !(0.0..=512.0).contains(&blur)
+        || !(0.0..=256.0).contains(&spread)
+        || !(-8192.0..=8192.0).contains(&dx)
+        || !(-8192.0..=8192.0).contains(&dy)
+        || !(0.0..=100.0).contains(&opacity)
+    {
+        return Err("shadow parameter out of range".to_string());
     }
     Ok(Some(ShadowSpec { dx, dy, blur, spread, opacity, color }))
 }
@@ -171,6 +182,9 @@ fn parse_blend_if(v: Option<&Value>) -> Result<Option<[u8; 4]>, String> {
             return Err("blend_if element out of range".to_string());
         }
         out[i] = n as u8;
+    }
+    if !(out[0] <= out[1] && out[1] <= out[2] && out[2] <= out[3]) {
+        return Err("blend_if sliders must be non-decreasing".to_string());
     }
     Ok(Some(out))
 }
@@ -285,6 +299,10 @@ fn compile_op(
     let mask = op.get("mask").and_then(|v| v.as_str()).map(|s| s.to_string());
     let blend_if = parse_blend_if(op.get("blend_if"))?;
     let blend_str = op.get("blend").and_then(|v| v.as_str()).unwrap_or("normal");
+    if blend_str == "pass_through" && kind != "group" {
+        *scene_supported = false;
+        return Ok(CompiledOp::Unsupported("pass_through_non_group".to_string()));
+    }
     let blend = match BlendMode::from_name(blend_str) {
         Some(m) => m,
         None => {
@@ -294,14 +312,35 @@ fn compile_op(
     };
     let shadow = parse_shadow(op.get("shadow"))?;
 
+    let validate_mask = |m_opt: &Option<String>| -> Result<Option<&GrayBuf>, String> {
+        match m_opt {
+            Some(m_name) => {
+                let m_buf = mask_assets
+                    .get(m_name)
+                    .ok_or_else(|| format!("mask asset not loaded: {m_name}"))?;
+                if m_buf.w != scene_w || m_buf.h != scene_h {
+                    return Err(format!(
+                        "mask {m_name} dimensions {}x{} != scene {scene_w}x{scene_h}",
+                        m_buf.w, m_buf.h
+                    ));
+                }
+                Ok(Some(m_buf))
+            }
+            None => Ok(None),
+        }
+    };
+
     match kind {
         "static" => {
             let asset_name = op.get("asset").and_then(|v| v.as_str()).ok_or("static missing asset")?;
             let asset = rgba_assets.get(asset_name).ok_or("static asset not loaded")?;
-            let mask_ref = match &mask {
-                Some(m) => Some(mask_assets.get(m).ok_or("static mask not loaded")?),
-                None => None,
-            };
+            if asset.w != scene_w || asset.h != scene_h {
+                return Err(format!(
+                    "static asset {asset_name} dimensions {}x{} != scene {scene_w}x{scene_h}",
+                    asset.w, asset.h
+                ));
+            }
+            let mask_ref = validate_mask(&mask)?;
             let has_shadow = shadow.is_some();
             let prep = prepare_static_op(asset, mask_ref, opacity, shadow.as_ref())?;
             let idx = prepared_statics.len();
@@ -322,12 +361,16 @@ fn compile_op(
                 *scene_supported = false;
                 return Ok(CompiledOp::Unsupported("slot_feature".to_string()));
             }
+            let _ = validate_mask(&mask)?;
             let ns = op.get("native_size").and_then(|v| v.as_array()).ok_or("slot missing native_size")?;
             if ns.len() != 2 {
                 return Err("slot native_size invalid".to_string());
             }
             let nw = ns[0].as_u64().ok_or("slot native width")? as usize;
             let nh = ns[1].as_u64().ok_or("slot native height")? as usize;
+            if nw == 0 || nh == 0 || nw > 16_384 || nh > 16_384 {
+                return Err(format!("slot native_size out of range: {nw}x{nh}"));
+            }
             let preview_native_size = if let Some(pns) = op.get("preview_native_size").and_then(|v| v.as_array()) {
                 if pns.len() != 2 {
                     return Err("slot preview_native_size invalid".to_string());
@@ -373,6 +416,7 @@ fn compile_op(
             })
         }
         "group" => {
+            let _ = validate_mask(&mask)?;
             let child_vals = op.get("ops").and_then(|v| v.as_array()).ok_or("group missing ops")?;
             let mut children = Vec::with_capacity(child_vals.len());
             for child in child_vals {
@@ -398,6 +442,7 @@ fn compile_op(
             })
         }
         "clipstack" => {
+            let _ = validate_mask(&mask)?;
             let (base, is_slot_base) = if let Some(base_op_val) = op.get("base_op") {
                 let slot_base = base_op_val.get("kind").and_then(|v| v.as_str()) == Some("slot");
                 let compiled_base = compile_op(
@@ -412,8 +457,14 @@ fn compile_op(
                 (ClipBase::DynamicOp(Box::new(compiled_base)), slot_base)
             } else {
                 let base_name = op.get("base").and_then(|v| v.as_str()).ok_or("clipstack missing base")?;
-                if !rgba_assets.contains_key(base_name) {
-                    return Err(format!("clipstack base asset missing: {base_name}"));
+                let base_asset = rgba_assets
+                    .get(base_name)
+                    .ok_or_else(|| format!("clipstack base asset missing: {base_name}"))?;
+                if base_asset.w != scene_w || base_asset.h != scene_h {
+                    return Err(format!(
+                        "clipstack base {base_name} dimensions {}x{} != scene {scene_w}x{scene_h}",
+                        base_asset.w, base_asset.h
+                    ));
                 }
                 (ClipBase::StaticAsset(base_name.to_string()), false)
             };
@@ -541,4 +592,137 @@ pub fn load_template(manifest_path: &Path) -> Result<LoadedTemplate, String> {
         mask_assets,
         prepared_statics,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::encode_png_fast;
+    use serde_json::json;
+
+    #[test]
+    fn test_parse_blend_if_monotonic_validation() {
+        assert!(parse_blend_if(Some(&json!([0, 50, 200, 255]))).is_ok());
+        assert!(parse_blend_if(Some(&json!([50, 50, 50, 50]))).is_ok());
+        assert!(parse_blend_if(Some(&json!([100, 50, 200, 255]))).is_err());
+        assert!(parse_blend_if(Some(&json!([0, 200, 100, 255]))).is_err());
+        assert!(parse_blend_if(Some(&json!([0, 50, 255, 200]))).is_err());
+    }
+
+    #[test]
+    fn test_parse_shadow_bounds_validation() {
+        assert!(parse_shadow(Some(&json!({
+            "dx": 4.0, "dy": -4.0, "blur": 12.0, "spread": 2.0, "opacity": 50.0, "color": [0, 0, 0]
+        }))).is_ok());
+        assert!(parse_shadow(Some(&json!({
+            "dx": 0.0, "dy": 0.0, "blur": 9999.0, "spread": 0.0, "opacity": 50.0, "color": [0, 0, 0]
+        }))).is_err());
+        assert!(parse_shadow(Some(&json!({
+            "dx": 0.0, "dy": 0.0, "blur": -1.0, "spread": 0.0, "opacity": 50.0, "color": [0, 0, 0]
+        }))).is_err());
+        assert!(parse_shadow(Some(&json!({
+            "dx": 99999.0, "dy": 0.0, "blur": 5.0, "spread": 0.0, "opacity": 50.0, "color": [0, 0, 0]
+        }))).is_err());
+        assert!(parse_shadow(Some(&json!({
+            "dx": 0.0, "dy": 0.0, "blur": 5.0, "spread": 0.0, "opacity": 120.0, "color": [0, 0, 0]
+        }))).is_err());
+        assert!(parse_shadow(Some(&json!({
+            "dx": 0.0, "dy": 0.0, "blur": 5.0, "spread": 0.0, "opacity": 50.0, "color": [300, 0, 0]
+        }))).is_err());
+    }
+
+    #[test]
+    fn test_dimension_mismatch_and_non_group_pass_through() {
+        let dir = std::env::temp_dir().join(format!("htc_tpl_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let rgba_8x8 = encode_png_fast(&vec![255u8; 8 * 8 * 4], 8, 8, 4, 72).unwrap();
+        let rgba_4x4 = encode_png_fast(&vec![255u8; 4 * 4 * 4], 4, 4, 4, 72).unwrap();
+        fs::write(dir.join("ok.png"), &rgba_8x8).unwrap();
+        fs::write(dir.join("bad_mask.png"), &rgba_4x4).unwrap();
+
+        // 1. Mismatched mask on group must return Err instead of panicking during render
+        let manifest_bad_mask = json!({
+            "version": 5,
+            "scenes": [{
+                "name": "s0",
+                "width": 8,
+                "height": 8,
+                "ops": [{
+                    "kind": "group",
+                    "blend": "normal",
+                    "opacity": 255,
+                    "mask": "bad_mask.png",
+                    "ops": [{"kind": "static", "asset": "ok.png", "blend": "normal", "opacity": 255}]
+                }]
+            }]
+        });
+        let mpath = dir.join("t_bad_mask.json");
+        fs::write(&mpath, manifest_bad_mask.to_string()).unwrap();
+        assert!(load_template(&mpath).is_err());
+
+        // 2. Mismatched static asset dimensions must return Err
+        let manifest_bad_static = json!({
+            "version": 5,
+            "scenes": [{
+                "name": "s0",
+                "width": 8,
+                "height": 8,
+                "ops": [{"kind": "static", "asset": "bad_mask.png", "blend": "normal", "opacity": 255}]
+            }]
+        });
+        let mpath2 = dir.join("t_bad_static.json");
+        fs::write(&mpath2, manifest_bad_static.to_string()).unwrap();
+        assert!(load_template(&mpath2).is_err());
+
+        // 3. Mismatched clipstack base dimensions must return Err
+        let manifest_bad_clip = json!({
+            "version": 5,
+            "scenes": [{
+                "name": "s0",
+                "width": 8,
+                "height": 8,
+                "ops": [{
+                    "kind": "clipstack",
+                    "base": "bad_mask.png",
+                    "blend": "normal",
+                    "opacity": 255,
+                    "ops": [{"kind": "static", "asset": "ok.png", "blend": "normal", "opacity": 255}]
+                }]
+            }]
+        });
+        let mpath3 = dir.join("t_bad_clip.json");
+        fs::write(&mpath3, manifest_bad_clip.to_string()).unwrap();
+        assert!(load_template(&mpath3).is_err());
+
+        // 4. Non-group node with blend="pass_through" must mark scene unsupported
+        let manifest_pt_static = json!({
+            "version": 5,
+            "scenes": [{
+                "name": "s0",
+                "width": 8,
+                "height": 8,
+                "ops": [{"kind": "static", "asset": "ok.png", "blend": "pass_through", "opacity": 255}]
+            }]
+        });
+        let mpath4 = dir.join("t_pt_static.json");
+        fs::write(&mpath4, manifest_pt_static.to_string()).unwrap();
+        let tpl = load_template(&mpath4).unwrap();
+        assert!(!tpl.scenes[0].supported);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parallel_guard_restores_on_unwind() {
+        assert!(crate::use_rayon());
+        let res = std::panic::catch_unwind(|| {
+            let _g = crate::ParallelGuard::new(false);
+            assert!(!crate::use_rayon());
+            panic!("boom");
+        });
+        assert!(res.is_err());
+        assert!(crate::use_rayon());
+    }
 }

@@ -1,11 +1,16 @@
 """Comprehensive v1.5.0 Rust native mockup engine verification suite."""
 from concurrent.futures import ThreadPoolExecutor
+import copy
+import gc
 import json
 import math
+import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
+import weakref
 
 import numpy as np
 from PIL import Image, ImageDraw, JpegImagePlugin
@@ -140,6 +145,15 @@ class RustEngineUnitTests(unittest.TestCase):
             engine.settings_checked(dict(base, engine_mode='gpu'))
         with self.assertRaises(ValueError):
             engine.settings_checked(dict(base, performance_mode='ludicrous'))
+        for bad in (['auto'], {'k': 'v'}, 123, True, None):
+            with self.assertRaises(ValueError):
+                engine.settings_checked(dict(base, engine_mode=bad))
+            with self.assertRaises(ValueError):
+                engine.settings_checked(dict(base, performance_mode=bad))
+        # engine_info must also tolerate malformed non-string values safely
+        safe_info = rust_engine.engine_info({'engine_mode': ['bad'], 'performance_mode': {'x': 1}})
+        self.assertEqual(safe_info['mode'], 'auto')
+        self.assertEqual(safe_info['performanceMode'], 'balanced')
 
     def test_matches_identity_ignores_engine_and_performance_mode_changes(self):
         base_settings = engine.settings_checked(dict(width=0, height=0, ppi=72, quality=80, fit='auto', format='jpg'))
@@ -522,6 +536,308 @@ class RustEngineUnitTests(unittest.TestCase):
                 finally:
                     renderer.close()
             self.assertGreater(tested_scenes, 0)
+
+    def test_p0_mismatched_mask_and_asset_dimensions_do_not_crash_python(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            Image.new('RGBA', (16, 16), (100, 120, 140, 255)).save(root / 'ok.png')
+            Image.new('RGBA', (8, 8), (255, 0, 0, 255)).save(root / 'small_rgba.png')
+            Image.new('L', (8, 8), 200).save(root / 'small_mask.png')
+
+            bad_manifests = [
+                ('group_mask', {
+                    'version': 5, 'workbench': True,
+                    'scenes': [{'name': 's', 'width': 16, 'height': 16, 'ops': [
+                        {'kind': 'group', 'mask': 'small_mask.png', 'ops': [
+                            {'kind': 'static', 'asset': 'ok.png'},
+                        ]},
+                    ]}],
+                }),
+                ('static_asset', {
+                    'version': 5, 'workbench': True,
+                    'scenes': [{'name': 's', 'width': 16, 'height': 16, 'ops': [
+                        {'kind': 'static', 'asset': 'small_rgba.png'},
+                    ]}],
+                }),
+                ('clipstack_base', {
+                    'version': 5, 'workbench': True,
+                    'scenes': [{'name': 's', 'width': 16, 'height': 16, 'ops': [
+                        {'kind': 'clipstack', 'base': 'small_rgba.png', 'ops': [
+                            {'kind': 'static', 'asset': 'ok.png'},
+                        ]},
+                    ]}],
+                }),
+                ('slot_mask', {
+                    'version': 5, 'workbench': True,
+                    'scenes': [{'name': 's', 'width': 16, 'height': 16, 'ops': [
+                        {'kind': 'slot', 'native_size': [16, 16], 'quad': [[0, 0], [16, 0], [16, 16], [0, 16]], 'mask': 'small_mask.png'},
+                    ]}],
+                }),
+            ]
+            for label, data in bad_manifests:
+                with self.subTest(case=label):
+                    mpath = root / f'{label}.json'
+                    engine.write_json(mpath, data)
+                    with self.assertRaises(rust_engine.RustEngineError):
+                        rust_engine.RustTemplateHandle(mpath)
+
+    def test_p0_renderer_zero_reference_cycle_and_close_semantics(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            Image.new('RGBA', (32, 32), (200, 200, 200, 255)).save(root / 'bg.png')
+            manifest = root / 'template.json'
+            engine.write_json(manifest, {
+                'version': 5, 'workbench': True,
+                'scenes': [{'name': 's', 'width': 32, 'height': 32, 'ops': [
+                    {'kind': 'static', 'asset': 'bg.png'},
+                    {'kind': 'slot', 'native_size': [24, 24], 'quad': [[4, 4], [28, 4], [28, 28], [4, 28]]},
+                ]}],
+            })
+            renderer = engine.Renderer(manifest)
+            art = Image.new('RGBA', (24, 24), (255, 80, 40, 255))
+            # Force Rust handle creation
+            im = renderer.render_scene(renderer.data['scenes'][0], art, 'stretch', {})
+            im.close()
+            handle = renderer._rust_handle
+            self.assertIsNotNone(handle)
+            self.assertTrue(handle.is_open)
+
+            # Shallow copy (like scaled_preview) must NOT own or close the handle
+            shallow = copy.copy(renderer)
+            self.assertIsNone(shallow._get_rust_handle())
+            shallow.close()
+            self.assertTrue(handle.is_open)
+            del shallow
+
+            # After close(), handle is closed and _get_rust_handle returns None
+            renderer.close()
+            self.assertFalse(handle.is_open)
+            self.assertIsNone(renderer._get_rust_handle())
+
+            # Zero self-reference cycle: weakref must clear without needing cyclic leaks
+            ref = weakref.ref(renderer)
+            del handle
+            del renderer
+            gc.collect()
+            self.assertIsNone(ref(), 'Renderer leaked due to self-reference cycle')
+
+    def test_p0_fixed_images_thread_safety_and_engine_mode_key(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            Image.new('RGBA', (32, 32), (210, 220, 230, 255)).save(root / 'fixed.png')
+            Image.new('RGBA', (32, 32), (180, 180, 180, 255)).save(root / 'bg.png')
+            manifest = root / 'template.json'
+            engine.write_json(manifest, {
+                'version': 5, 'workbench': True,
+                'scenes': [
+                    {'name': 'fixed_s', 'width': 32, 'height': 32, 'fixed': True, 'ops': [{'kind': 'static', 'asset': 'fixed.png'}]},
+                    {'name': 'dyn_s', 'width': 32, 'height': 32, 'ops': [
+                        {'kind': 'static', 'asset': 'bg.png'},
+                        {'kind': 'slot', 'native_size': [24, 24], 'quad': [[4, 4], [28, 4], [28, 28], [4, 28]]},
+                    ]},
+                ],
+            })
+            art_path = root / 'art.png'
+            Image.new('RGBA', (24, 24), (200, 50, 90, 255)).save(art_path)
+            renderer = engine.Renderer(manifest)
+            self.addCleanup(renderer.close)
+
+            def render_once(idx):
+                mode = 'auto' if idx % 2 == 0 else 'python'
+                cfg = dict(width=0, height=0, ppi=72, quality=85, fit='stretch', format='png', engine_mode=mode)
+                imgs = list(renderer.render(art_path, cfg))
+                self.assertEqual(len(imgs), 2)
+                for _, img in imgs:
+                    img.close()
+                return True
+
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                results = list(pool.map(render_once, range(24)))
+            self.assertTrue(all(results))
+            self.assertEqual(len(renderer._fixed_settings), 5)
+
+    @unittest.skipUnless(os.name == 'nt', 'Win32 thread priority API only on Windows')
+    def test_p1_windows_thread_priority_below_normal_and_restore(self):
+        observed = {}
+
+        def worker():
+            observed['initial'] = rust_engine.get_current_thread_priority()
+            observed['set_low_ok'] = rust_engine.set_current_thread_below_normal()
+            observed['after_low'] = rust_engine.get_current_thread_priority()
+            observed['set_norm_ok'] = rust_engine.set_current_thread_normal()
+            observed['after_norm'] = rust_engine.get_current_thread_priority()
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join(timeout=10)
+        self.assertFalse(t.is_alive())
+        self.assertTrue(observed['set_low_ok'])
+        self.assertEqual(observed['after_low'], -1)
+        self.assertTrue(observed['set_norm_ok'])
+        self.assertEqual(observed['after_norm'], 0)
+
+    def test_p1_non_group_pass_through_falls_back_to_python(self):
+        tpl = {'version': 5, 'workbench': True}
+        art = Image.new('RGBA', (32, 32), (180, 90, 60, 255))
+        # Group with pass_through is supported
+        self.assertTrue(rust_engine.can_render_scene(
+            tpl,
+            {'width': 32, 'height': 32, 'ops': [{'kind': 'group', 'blend': 'pass_through', 'ops': [{'kind': 'static', 'asset': 'a.png'}]}]},
+            art,
+            {'engine_mode': 'auto'},
+        ))
+        # Non-group nodes with pass_through must return False
+        for bad_op in (
+            {'kind': 'static', 'asset': 'a.png', 'blend': 'pass_through'},
+            {'kind': 'slot', 'native_size': [32, 32], 'quad': [[0, 0], [32, 0], [32, 32], [0, 32]], 'blend': 'pass_through'},
+            {'kind': 'clipstack', 'base': 'a.png', 'blend': 'pass_through', 'ops': []},
+        ):
+            with self.subTest(kind=bad_op['kind']):
+                self.assertFalse(rust_engine.can_render_scene(tpl, {'width': 32, 'height': 32, 'ops': [bad_op]}, art, {'engine_mode': 'auto'}))
+
+        # Rust FFI also rejects non-group pass_through directly, while Renderer falls back cleanly
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            Image.new('RGBA', (32, 32), (120, 140, 160, 255)).save(root / 'bg.png')
+            manifest = root / 'template.json'
+            engine.write_json(manifest, {
+                'version': 5, 'workbench': True,
+                'scenes': [{'name': 's', 'width': 32, 'height': 32, 'ops': [
+                    {'kind': 'static', 'asset': 'bg.png', 'blend': 'pass_through'},
+                ]}],
+            })
+            handle = rust_engine.RustTemplateHandle(manifest)
+            try:
+                with self.assertRaises(rust_engine.RustEngineError):
+                    handle.render_scene(0, {'width': 32, 'height': 32}, None)
+            finally:
+                handle.close()
+
+            renderer = engine.Renderer(manifest)
+            self.addCleanup(renderer.close)
+            with self.assertRaises(ValueError):
+                renderer.render_scene(renderer.data['scenes'][0], art, 'stretch', {})
+
+    def test_p1_full_fallback_template_keeps_two_workers_and_balanced_matches_turbo(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / 'input'; src.mkdir()
+            cache = root / 'cache'; cache.mkdir()
+            Image.new('RGBA', (24, 24), (100, 150, 200, 255)).save(src / 'a.png')
+            Image.new('RGBA', (24, 24), (240, 240, 240, 255)).save(cache / 'bg.png')
+            # Template whose only scene uses an adjustment layer (100% Python fallback)
+            fallback_manifest = cache / 'fallback.json'
+            engine.write_json(fallback_manifest, {
+                'version': 5, 'workbench': True,
+                'scenes': [{'name': '1', 'width': 24, 'height': 24, 'slots': 0, 'ops': [
+                    {'kind': 'static', 'asset': 'bg.png'},
+                    {'kind': 'adjustment', 'lut': list(range(256))},
+                ]}],
+            })
+            base = dict(width=0, height=0, ppi=72, quality=85, fit='stretch', format='jpg')
+            seen = []
+            orig_tpe = parallel_batch.ThreadPoolExecutor
+            def spy_tpe(*args, **kwargs):
+                seen.append((kwargs.get('max_workers'), kwargs.get('initializer')))
+                return orig_tpe(*args, **kwargs)
+            with patch.object(parallel_batch, 'ThreadPoolExecutor', spy_tpe):
+                out_fb = root / 'out_fb'; out_fb.mkdir()
+                engine.batch(fallback_manifest, src, out_fb, dict(base, engine_mode='auto', performance_mode='turbo'))
+            self.assertEqual(seen, [(2, None)])
+            with self.assertRaises(ValueError):
+                engine.batch(fallback_manifest, src, root / 'out_fb_bad', dict(base, engine_mode='auto'), workers=3)
+
+            # Balanced vs turbo on a multi-layer Rust scene must produce identical pixels
+            rust_manifest = cache / 'rust.json'
+            Image.new('RGBA', (128, 128), (220, 215, 210, 255)).save(cache / 'bg128.png')
+            engine.write_json(rust_manifest, {
+                'version': 5, 'workbench': True,
+                'scenes': [{'name': '1', 'width': 128, 'height': 128, 'slots': 1, 'ops': [
+                    {'kind': 'static', 'asset': 'bg128.png'},
+                    {
+                        'kind': 'slot', 'native_size': [96, 96],
+                        'quad': [[16, 16], [112, 16], [112, 112], [16, 112]],
+                        'blend': 'multiply', 'opacity': 230,
+                        'shadow': {'dx': 3.0, 'dy': 4.0, 'blur': 8.0, 'spread': 1.0, 'opacity': 50.0, 'color': [0, 0, 0]},
+                    },
+                ]}],
+            })
+            art = make_rich_artwork((96, 96), transparent=True)
+            renderer = engine.Renderer(rust_manifest)
+            self.addCleanup(renderer.close)
+            img_bal = renderer.render_scene(renderer.data['scenes'][0], art, 'auto', {}, placement={'performance_mode': 'balanced'})
+            img_tur = renderer.render_scene(renderer.data['scenes'][0], art, 'auto', {}, placement={'performance_mode': 'turbo'})
+            self.assertEqual(img_bal.tobytes(), img_tur.tobytes())
+            img_bal.close()
+            img_tur.close()
+
+    def test_service_save_preferences_resume_and_overview_cleanup(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            app = Service(root / 'data')
+            base_settings = dict(app.preferences['settings'], engine_mode='python', performance_mode='turbo')
+            res = app.save_preferences({'settings': base_settings})
+            self.assertTrue(res['ok'])
+            self.assertEqual(res['renderEngine']['active'], 'python')
+            self.assertEqual(res['renderEngine']['mode'], 'python')
+            self.assertEqual(res['renderEngine']['performanceMode'], 'turbo')
+
+            # Resume injects current engine_mode/performance_mode onto legacy batch settings
+            batch_dir = root / 'legacy_batch'
+            batch_dir.mkdir()
+            legacy_settings = engine.settings_checked(dict(width=0, height=0, ppi=72, quality=85, fit='auto', format='jpg'))
+            engine.write_json(batch_dir / '运行状态.json', {
+                'identity': {
+                    'input': str(root / 'art'),
+                    'settings': legacy_settings,
+                    'files': [['a.png', 10, 100]],
+                },
+                'records': {},
+            })
+            app.history = [{
+                'path': str(batch_dir),
+                'template_ids': ['tpl1'],
+                'output': str(root / 'out'),
+            }]
+            captured = {}
+            def fake_batch(ids, inp, out, st, limit, resume=None, scene_selection=None):
+                captured['settings'] = dict(st)
+                return {'ok': True}
+            with patch.object(app, 'batch', side_effect=fake_batch):
+                app.resume(str(batch_dir))
+            self.assertEqual(captured['settings']['engine_mode'], 'python')
+            self.assertEqual(captured['settings']['performance_mode'], 'turbo')
+
+            # Service.overview() closes its Renderer in finally even if rendering fails
+            tpl_dir = root / 'tpl_ov'; tpl_dir.mkdir()
+            Image.new('RGBA', (32, 32), (200, 200, 200, 255)).save(tpl_dir / 'bg.png')
+            ov_manifest = tpl_dir / 'template.json'
+            engine.write_json(ov_manifest, {
+                'version': 5, 'workbench': True,
+                'scenes': [{'name': 's1', 'width': 32, 'height': 32, 'ops': [{'kind': 'static', 'asset': 'bg.png'}]}],
+            })
+            art_file = root / 'ov_art.png'
+            Image.new('RGBA', (24, 24), (255, 0, 0, 255)).save(art_file)
+            app.templates = [{
+                'id': 'ov1', 'name': 'ov_tpl', 'path': str(tpl_dir / 'dummy.psd'),
+                'digest': '0' * 64, 'scenes': [{'id': 's1', 'name': 's1', 'mode': 'fixed'}],
+            }]
+            closed_flags = []
+            orig_close = engine.Renderer.close
+            def spy_close(self_r):
+                closed_flags.append(True)
+                return orig_close(self_r)
+            with patch.object(app, 'manifest', return_value=ov_manifest), \
+                 patch('service.compatibility.require', return_value=None), \
+                 patch.object(engine.Renderer, 'render', side_effect=RuntimeError('boom')), \
+                 patch.object(engine.Renderer, 'close', spy_close):
+                app.overview('ov1', [str(art_file)], engine.settings_checked(dict(width=0, height=0, ppi=72, quality=85, fit='auto', format='jpg')))
+                # Wait for background task thread to finish
+                deadline = 0
+                while app.task['status'] == 'running' and deadline < 200:
+                    threading.Event().wait(0.02)
+                    deadline += 1
+            self.assertTrue(closed_flags, 'Service.overview must close Renderer in finally')
 
 
 if __name__ == '__main__':

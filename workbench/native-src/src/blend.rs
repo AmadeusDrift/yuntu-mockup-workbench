@@ -452,7 +452,7 @@ pub fn composite_rgba_fused(
         }
     };
 
-    if npix >= 65_536 {
+    if crate::use_rayon() && npix >= 65_536 {
         backdrop[..expected]
             .par_chunks_exact_mut(row_bytes)
             .enumerate()
@@ -533,7 +533,7 @@ pub fn blend_pass_through_in_place(
         }
     };
 
-    if npix >= 65_536 {
+    if crate::use_rayon() && npix >= 65_536 {
         backdrop[..expected]
             .par_chunks_exact_mut(row_bytes)
             .enumerate()

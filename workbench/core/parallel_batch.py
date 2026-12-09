@@ -388,26 +388,9 @@ def matches_identity(saved, current, records):
 def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=None,control=None,progress=lambda *args:None,workers=None,flat_output=None,input_files=None,on_product=None,explicit_output=None,failed_only=False):
     start=time.perf_counter()
     explicit_workers = workers is not None
-    if explicit_workers and (isinstance(workers,bool) or not isinstance(workers,int)):
+    if explicit_workers and (isinstance(workers,bool) or not isinstance(workers,int) or workers < 1 or workers > 4):
         raise ValueError('并行套数只能为1或2。')
     settings=api.settings_checked(settings);control=control or api.Control()
-    import rust_engine
-    use_rust = (
-        getattr(api, '__name__', '') == 'engine'
-        and settings.get('engine_mode', 'auto') != 'python'
-        and rust_engine.is_available()
-    )
-    perf_mode = settings.get('performance_mode', 'balanced')
-    if explicit_workers:
-        if use_rust:
-            if workers not in (1, 2, 3, 4):
-                raise ValueError('并行套数只能为1到4。')
-        elif workers not in (1, 2):
-            raise ValueError('并行套数只能为1或2。')
-        effective_workers = workers
-    else:
-        effective_workers = (4 if perf_mode == 'turbo' else 3) if use_rust else WORKERS
-    below_normal = use_rust and perf_mode != 'turbo'
     if failed_only and not resume:
         raise ValueError('重跑失败项需要原批次记录')
     source=Path(input_folder).resolve()
@@ -444,7 +427,30 @@ def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=No
               'files':[[input_key(path),size,mtime] for path,size,mtime in files]}
     if explicit_output:
         identity.update(digests=explicit_output['digests'], output_names=plans)
-    if any(path.is_dir() for path,_,_ in files):validate_roles(template_data)
+    is_triptych = any(path.is_dir() for path,_,_ in files)
+    if is_triptych:validate_roles(template_data)
+    import rust_engine
+    use_rust = (
+        getattr(api, '__name__', '') == 'engine'
+        and settings.get('engine_mode', 'auto') != 'python'
+        and rust_engine.is_available()
+        and not is_triptych
+        and any(
+            rust_engine.can_render_scene(template_data, sc, None, settings)
+            for sc in template_data.get('scenes', ())
+        )
+    )
+    perf_mode = settings.get('performance_mode', 'balanced')
+    if explicit_workers:
+        if use_rust:
+            if workers not in (1, 2, 3, 4):
+                raise ValueError('并行套数只能为1到4。')
+        elif workers not in (1, 2):
+            raise ValueError('并行套数只能为1或2。')
+        effective_workers = workers
+    else:
+        effective_workers = (4 if perf_mode == 'turbo' else 3) if use_rust else WORKERS
+    below_normal = use_rust and perf_mode != 'turbo'
     if flat_output is None:
         dest = Path(resume) if resume else api.unique_dir(output_folder,'高速套图')
     with batch_lock(dest):

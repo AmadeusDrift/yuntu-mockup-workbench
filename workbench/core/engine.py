@@ -939,12 +939,14 @@ class Renderer:
         self.warp_maps={}
         self._fixed_images={}
         self._fixed_settings=None
+        self._fixed_lock=threading.Lock()
         self._static_layers={}
         self.allow_placement_overflow=bool(self.data.get('workbench'))
-        self._rust_owner=self
+        self._rust_owner=id(self)
         self._rust_lock=threading.Lock()
         self._rust_handle=None
         self._rust_load_failed=False
+        self._rust_closed=False
         from accessory import accessory_asset_names
         def walk(ops):
             for op in ops:
@@ -972,11 +974,20 @@ class Renderer:
         for scene in self.data['scenes']:walk(scene['ops'])
 
     def close(self):
-        if getattr(self, '_rust_owner', None) is not self:
+        if getattr(self, '_rust_owner', None) != id(self):
             return
-        handle = getattr(self, '_rust_handle', None)
-        if handle is not None:
+        lock = getattr(self, '_rust_lock', None)
+        handle = None
+        if lock is not None:
+            with lock:
+                self._rust_closed = True
+                handle = getattr(self, '_rust_handle', None)
+                self._rust_handle = None
+        else:
+            self._rust_closed = True
+            handle = getattr(self, '_rust_handle', None)
             self._rust_handle = None
+        if handle is not None:
             handle.close()
 
     def __del__(self):
@@ -986,18 +997,13 @@ class Renderer:
             pass
 
     def _get_rust_handle(self):
-        if getattr(self, '_rust_owner', None) is not self:
-            return None
-        handle = self._rust_handle
-        if handle is not None:
-            return handle
-        if self._rust_load_failed:
+        if getattr(self, '_rust_owner', None) != id(self):
             return None
         with self._rust_lock:
+            if self._rust_closed or self._rust_load_failed:
+                return None
             if self._rust_handle is not None:
                 return self._rust_handle
-            if self._rust_load_failed:
-                return None
             import rust_engine
             if not rust_engine.is_available():
                 self._rust_load_failed = True
@@ -1016,7 +1022,9 @@ class Renderer:
         return None
 
     def _can_use_rust(self, scene, artwork, settings=None):
-        if getattr(self, '_rust_owner', None) is not self:
+        if getattr(self, '_rust_owner', None) != id(self):
+            return False
+        if getattr(self, '_rust_closed', False):
             return False
         if fit_image is not _DEFAULT_FIT_IMAGE or prepare_cover_artwork is not _DEFAULT_PREPARE_COVER_ARTWORK:
             return False
@@ -1051,6 +1059,7 @@ class Renderer:
             output_format=output_format,
             normal_print_blend=bool(opts.get('normal_print_blend', False)),
             allow_placement_overflow=bool(self.allow_placement_overflow),
+            performance_mode=opts.get('performance_mode', 'balanced'),
         )
 
     def scaled_preview(self, max_edge=720):
@@ -1281,16 +1290,26 @@ class Renderer:
 
     def _render_images(self,artwork,settings,prepared,scene_indices=None):
         from artwork_selection import for_scene
-        fixed_settings=(settings['fit'],settings['width'],settings['height'],settings['format'])
-        if fixed_settings!=self._fixed_settings:
-            self._fixed_images.clear()
-            self._fixed_settings=fixed_settings
+        fixed_settings=(settings['fit'],settings['width'],settings['height'],settings['format'],settings.get('engine_mode','auto'))
+        fixed_lock=getattr(self,'_fixed_lock',None)
+        if fixed_lock is None:
+            fixed_lock=threading.Lock()
+            self._fixed_lock=fixed_lock
+        with fixed_lock:
+            if fixed_settings!=self._fixed_settings:
+                self._fixed_images.clear()
+                self._fixed_settings=fixed_settings
         for scene_index,scene in enumerate(self.data['scenes']):
             if scene_indices is not None and scene_index not in scene_indices:continue
             fixed=bool(self.data.get('workbench') and scene.get('fixed'))
-            if fixed and scene_index in self._fixed_images:
-                yield scene['name'],self._fixed_images[scene_index].copy()
-                continue
+            if fixed:
+                cached=None
+                with fixed_lock:
+                    if self._fixed_settings==fixed_settings and scene_index in self._fixed_images:
+                        cached=self._fixed_images[scene_index].copy()
+                if cached is not None:
+                    yield scene['name'],cached
+                    continue
             scene_settings=for_scene(settings,scene)
             target=(settings['width'],settings['height'])
             im=None
@@ -1323,7 +1342,13 @@ class Renderer:
                     if alpha.getextrema()==(255,255):im=im.convert('RGB')
                     else:
                         white=Image.new('RGB',im.size,'white');white.paste(im,mask=alpha);im=white
-            if fixed:self._fixed_images[scene_index]=im.copy()
+            if fixed:
+                copied=im.copy()
+                with fixed_lock:
+                    if self._fixed_settings==fixed_settings:
+                        self._fixed_images[scene_index]=copied
+                    else:
+                        copied.close()
             yield scene['name'],im
 
 
@@ -1358,9 +1383,9 @@ def settings_checked(settings):
     if s.get('output_layout') == 'flat' and 'flat_naming' in s:
         from export_naming import checked_flat_naming
         s['flat_naming'] = checked_flat_naming(s['flat_naming'], safe_name)
-    if 'engine_mode' in s and s['engine_mode'] not in ENGINE_MODES:
+    if 'engine_mode' in s and (not isinstance(s['engine_mode'], str) or s['engine_mode'] not in ENGINE_MODES):
         raise ValueError('渲染引擎模式无效')
-    if 'performance_mode' in s and s['performance_mode'] not in PERFORMANCE_MODES:
+    if 'performance_mode' in s and (not isinstance(s['performance_mode'], str) or s['performance_mode'] not in PERFORMANCE_MODES):
         raise ValueError('性能模式无效')
     return s
 

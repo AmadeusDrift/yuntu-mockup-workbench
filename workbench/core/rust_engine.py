@@ -140,10 +140,10 @@ def engine_info(settings=None) -> dict:
     """Return the read-only `renderEngine` status structure for `/api/state` and `/api/progress`."""
     settings = settings if isinstance(settings, dict) else {}
     mode = settings.get('engine_mode', 'auto')
-    if mode not in ('auto', 'python'):
+    if not isinstance(mode, str) or mode not in ('auto', 'python'):
         mode = 'auto'
     perf_mode = settings.get('performance_mode', 'balanced')
-    if perf_mode not in ('balanced', 'turbo'):
+    if not isinstance(perf_mode, str) or perf_mode not in ('balanced', 'turbo'):
         perf_mode = 'balanced'
     available = is_available()
     active = 'rust' if (available and mode != 'python') else 'python'
@@ -166,7 +166,10 @@ def _ops_supported(ops) -> bool:
         if op.get('dimension_axis') or op.get('unmatched_asset'):
             return False
         blend = op.get('blend', 'normal')
-        if blend != 'pass_through' and blend not in SUPPORTED_MODES:
+        if blend == 'pass_through':
+            if kind != 'group':
+                return False
+        elif not isinstance(blend, str) or blend not in SUPPORTED_MODES:
             return False
         if kind == 'slot':
             if (op.get('warp') or op.get('gaussian_filter') or op.get('stake')
@@ -272,6 +275,7 @@ class RustTemplateHandle:
         output_format: str = 'rgba',
         normal_print_blend: bool = True,
         allow_placement_overflow: bool | None = None,
+        performance_mode: str = 'balanced',
     ) -> Image.Image:
         with self._lock:
             if self._closing or not self._handle.value:
@@ -303,6 +307,7 @@ class RustTemplateHandle:
             out_buf = bytearray(cap)
             out_array = (ctypes.c_ubyte * cap).from_buffer(out_buf)
 
+            perf = performance_mode if isinstance(performance_mode, str) and performance_mode in ('balanced', 'turbo') else 'balanced'
             payload = {
                 'fit': fit,
                 'fit_policy': int(fit_policy),
@@ -317,6 +322,7 @@ class RustTemplateHandle:
                 'target_height': int(target_height),
                 'output_format': fmt,
                 'normal_print_blend': bool(normal_print_blend),
+                'performance_mode': perf,
             }
             if allow_placement_overflow is not None:
                 payload['allow_placement_overflow'] = bool(allow_placement_overflow)
@@ -412,25 +418,66 @@ def save_png_fast(image: Image.Image, path, dpi: int = 72) -> None:
         stream.write(data)
 
 
+_KERNEL32 = None
+_KERNEL32_LOCK = threading.Lock()
+_THREAD_PRIORITY_ERROR_RETURN = 0x7FFFFFFF
+
+
+def _get_kernel32():
+    global _KERNEL32
+    if os.name != 'nt':
+        return None
+    if _KERNEL32 is not None:
+        return _KERNEL32
+    with _KERNEL32_LOCK:
+        if _KERNEL32 is not None:
+            return _KERNEL32
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        k32.GetCurrentThread.argtypes = []
+        k32.GetCurrentThread.restype = wintypes.HANDLE
+        k32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+        k32.SetThreadPriority.restype = wintypes.BOOL
+        k32.GetThreadPriority.argtypes = [wintypes.HANDLE]
+        k32.GetThreadPriority.restype = ctypes.c_int
+        _KERNEL32 = k32
+        return _KERNEL32
+
+
+def get_current_thread_priority() -> int | None:
+    """Return current Win32 thread priority, or None on non-Windows/error."""
+    k32 = _get_kernel32()
+    if k32 is None:
+        return None
+    try:
+        handle = k32.GetCurrentThread()
+        val = int(k32.GetThreadPriority(handle))
+        if val == _THREAD_PRIORITY_ERROR_RETURN:
+            return None
+        return val
+    except Exception:
+        return None
+
+
 def set_current_thread_below_normal() -> bool:
     """Lower current worker thread priority to Win32 THREAD_PRIORITY_BELOW_NORMAL (-1)."""
-    if os.name != 'nt':
+    k32 = _get_kernel32()
+    if k32 is None:
         return False
     try:
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.GetCurrentThread()
-        return bool(kernel32.SetThreadPriority(handle, _THREAD_PRIORITY_BELOW_NORMAL))
+        handle = k32.GetCurrentThread()
+        return bool(k32.SetThreadPriority(handle, _THREAD_PRIORITY_BELOW_NORMAL))
     except Exception:
         return False
 
 
 def set_current_thread_normal() -> bool:
     """Restore current worker thread priority to Win32 THREAD_PRIORITY_NORMAL (0)."""
-    if os.name != 'nt':
+    k32 = _get_kernel32()
+    if k32 is None:
         return False
     try:
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.GetCurrentThread()
-        return bool(kernel32.SetThreadPriority(handle, _THREAD_PRIORITY_NORMAL))
+        handle = k32.GetCurrentThread()
+        return bool(k32.SetThreadPriority(handle, _THREAD_PRIORITY_NORMAL))
     except Exception:
         return False

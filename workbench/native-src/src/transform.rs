@@ -281,7 +281,7 @@ pub fn transform_affine_rgba(
         }
     };
 
-    if dw * dh >= 16_384 {
+    if crate::use_rayon() && dw * dh >= 16_384 {
         dst.par_chunks_exact_mut(row_bytes)
             .enumerate()
             .for_each(|(y, out_row)| process_row(y, out_row));
@@ -384,7 +384,7 @@ pub fn project_perspective_rgba(
         }
     };
 
-    if (x1 - x0) * (y1 - y0) >= 16_384 {
+    if crate::use_rayon() && (x1 - x0) * (y1 - y0) >= 16_384 {
         dst[y0 * row_bytes..y1 * row_bytes]
             .par_chunks_exact_mut(row_bytes)
             .enumerate()
@@ -438,7 +438,7 @@ fn box_blur_h(src: &[f32], dst: &mut [f32], w: usize, h: usize, radius: usize) {
             out_row[x] = acc * inv;
         }
     };
-    if w * h >= 32_768 {
+    if crate::use_rayon() && w * h >= 32_768 {
         dst.par_chunks_exact_mut(w).enumerate().for_each(|(y, r)| run(y, r));
     } else {
         for (y, r) in dst.chunks_exact_mut(w).enumerate() {
@@ -455,38 +455,40 @@ fn box_blur_v(src: &[f32], dst: &mut [f32], w: usize, h: usize, radius: usize) {
     let inv = 1.0 / (2 * radius + 1) as f32;
     let strip = 64usize;
     let n_strips = (w + strip - 1) / strip;
-    let cols: Vec<Vec<f32>> = (0..n_strips)
-        .into_par_iter()
-        .map(|s| {
-            let x0 = s * strip;
-            let x1 = (x0 + strip).min(w);
-            let sw = x1 - x0;
-            let mut buf = vec![0.0f32; sw * h];
-            let mut acc = vec![0.0f32; sw];
+    let run_strip = |s: usize| {
+        let x0 = s * strip;
+        let x1 = (x0 + strip).min(w);
+        let sw = x1 - x0;
+        let mut buf = vec![0.0f32; sw * h];
+        let mut acc = vec![0.0f32; sw];
+        for i in 0..sw {
+            acc[i] = src[x0 + i] * (radius as f32 + 1.0);
+        }
+        for k in 1..=radius {
+            let ry = k.min(h - 1) * w + x0;
             for i in 0..sw {
-                acc[i] = src[x0 + i] * (radius as f32 + 1.0);
+                acc[i] += src[ry + i];
             }
-            for k in 1..=radius {
-                let ry = k.min(h - 1) * w + x0;
-                for i in 0..sw {
-                    acc[i] += src[ry + i];
-                }
-            }
+        }
+        for i in 0..sw {
+            buf[i] = acc[i] * inv;
+        }
+        for y in 1..h {
+            let add_y = y.saturating_add(radius).min(h - 1) * w + x0;
+            let sub_y = y.saturating_sub(radius + 1) * w + x0;
+            let dst_y = y * sw;
             for i in 0..sw {
-                buf[i] = acc[i] * inv;
+                acc[i] += src[add_y + i] - src[sub_y + i];
+                buf[dst_y + i] = acc[i] * inv;
             }
-            for y in 1..h {
-                let add_y = (y + radius).min(h - 1) * w + x0;
-                let sub_y = y.saturating_sub(radius + 1) * w + x0;
-                let dst_y = y * sw;
-                for i in 0..sw {
-                    acc[i] += src[add_y + i] - src[sub_y + i];
-                    buf[dst_y + i] = acc[i] * inv;
-                }
-            }
-            buf
-        })
-        .collect();
+        }
+        buf
+    };
+    let cols: Vec<Vec<f32>> = if crate::use_rayon() && w * h >= 32_768 {
+        (0..n_strips).into_par_iter().map(run_strip).collect()
+    } else {
+        (0..n_strips).map(run_strip).collect()
+    };
     for (s, buf) in cols.into_iter().enumerate() {
         let x0 = s * strip;
         let x1 = (x0 + strip).min(w);
@@ -519,7 +521,7 @@ fn gaussian_blur_1ch(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
         }
         let mut tmp = vec![0.0f32; w * h];
         let max_x = w as isize - 1;
-        tmp.par_chunks_exact_mut(w).enumerate().for_each(|(y, out_row)| {
+        let run_h = |y: usize, out_row: &mut [f32]| {
             let in_row = &src[y * w..(y + 1) * w];
             for x in 0..w {
                 let mut acc = 0.0f32;
@@ -529,10 +531,17 @@ fn gaussian_blur_1ch(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
                 }
                 out_row[x] = acc;
             }
-        });
+        };
+        if crate::use_rayon() && w * h >= 32_768 {
+            tmp.par_chunks_exact_mut(w).enumerate().for_each(|(y, out_row)| run_h(y, out_row));
+        } else {
+            for (y, out_row) in tmp.chunks_exact_mut(w).enumerate() {
+                run_h(y, out_row);
+            }
+        }
         let mut out = vec![0.0f32; w * h];
         let max_y = h as isize - 1;
-        out.par_chunks_exact_mut(w).enumerate().for_each(|(y, out_row)| {
+        let run_v = |y: usize, out_row: &mut [f32]| {
             out_row.fill(0.0);
             for k in 0..kernel.len() {
                 let sy = (y as isize + k as isize - r as isize).clamp(0, max_y) as usize;
@@ -542,7 +551,14 @@ fn gaussian_blur_1ch(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
                     out_row[x] += s_row[x] * kw;
                 }
             }
-        });
+        };
+        if crate::use_rayon() && w * h >= 32_768 {
+            out.par_chunks_exact_mut(w).enumerate().for_each(|(y, out_row)| run_v(y, out_row));
+        } else {
+            for (y, out_row) in out.chunks_exact_mut(w).enumerate() {
+                run_v(y, out_row);
+            }
+        }
         return out;
     }
 
@@ -571,11 +587,11 @@ fn max_filter_1ch(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
         return src.to_vec();
     }
     let mut tmp = vec![0u8; w * h];
-    tmp.par_chunks_exact_mut(w).enumerate().for_each(|(y, out_row)| {
+    let run_h = |y: usize, out_row: &mut [u8]| {
         let in_row = &src[y * w..(y + 1) * w];
         for x in 0..w {
             let lo = x.saturating_sub(radius);
-            let hi = (x + radius + 1).min(w);
+            let hi = x.saturating_add(radius).saturating_add(1).min(w);
             let mut m = 0u8;
             for &v in &in_row[lo..hi] {
                 if v > m {
@@ -584,11 +600,18 @@ fn max_filter_1ch(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
             }
             out_row[x] = m;
         }
-    });
+    };
+    if crate::use_rayon() && w * h >= 32_768 {
+        tmp.par_chunks_exact_mut(w).enumerate().for_each(|(y, out_row)| run_h(y, out_row));
+    } else {
+        for (y, out_row) in tmp.chunks_exact_mut(w).enumerate() {
+            run_h(y, out_row);
+        }
+    }
     let mut out = vec![0u8; w * h];
-    out.par_chunks_exact_mut(w).enumerate().for_each(|(y, out_row)| {
+    let run_v = |y: usize, out_row: &mut [u8]| {
         let lo = y.saturating_sub(radius);
-        let hi = (y + radius + 1).min(h);
+        let hi = y.saturating_add(radius).saturating_add(1).min(h);
         out_row.fill(0);
         for sy in lo..hi {
             let s_row = &tmp[sy * w..(sy + 1) * w];
@@ -598,7 +621,14 @@ fn max_filter_1ch(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
                 }
             }
         }
-    });
+    };
+    if crate::use_rayon() && w * h >= 32_768 {
+        out.par_chunks_exact_mut(w).enumerate().for_each(|(y, out_row)| run_v(y, out_row));
+    } else {
+        for (y, out_row) in out.chunks_exact_mut(w).enumerate() {
+            run_v(y, out_row);
+        }
+    }
     out
 }
 
@@ -642,13 +672,14 @@ pub fn add_drop_shadow_in_place(
     }
 
     let spread_r = if spread > 0.0 { (spread.ceil() as usize).min(128) } else { 0 };
-    let sigma = ((blur - spread).max(0.0) / 2.0) as f32;
-    let pad = spread_r + (sigma * 3.0).ceil() as usize + 3;
+    let sigma = ((blur - spread).max(0.0) / 2.0).min(256.0) as f32;
+    let blur_pad = ((sigma * 3.0).ceil() as usize).min(768);
+    let pad = spread_r.saturating_add(blur_pad).saturating_add(3);
 
     let rx0 = x0.saturating_sub(pad);
     let ry0 = y0.saturating_sub(pad);
-    let rx1 = (x1 + pad).min(w);
-    let ry1 = (y1 + pad).min(h);
+    let rx1 = x1.saturating_add(pad).min(w);
+    let ry1 = y1.saturating_add(pad).min(h);
     let rw = rx1 - rx0;
     let rh = ry1 - ry0;
 
@@ -726,7 +757,7 @@ pub fn add_drop_shadow_in_place(
         }
     };
 
-    if (tx1 - tx0) * (ty1 - ty0) >= 16_384 {
+    if crate::use_rayon() && (tx1 - tx0) * (ty1 - ty0) >= 16_384 {
         canvas[ty0 * row_bytes..ty1 * row_bytes]
             .par_chunks_exact_mut(row_bytes)
             .enumerate()

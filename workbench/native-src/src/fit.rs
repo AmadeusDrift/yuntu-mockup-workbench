@@ -131,7 +131,7 @@ pub fn adjust_brightness_in_place(rgba: &mut [u8], amount: i32) {
         let adjusted = (value as f64) + (amount as f64) * 4.0 * pos * (1.0 - pos);
         lut[value] = adjusted.round_ties_even().clamp(0.0, 255.0) as u8;
     }
-    if rgba.len() >= 262_144 {
+    if crate::use_rayon() && rgba.len() >= 262_144 {
         rgba.par_chunks_exact_mut(4).for_each(|p| {
             p[0] = lut[p[0] as usize];
             p[1] = lut[p[1] as usize];
@@ -510,12 +510,12 @@ pub fn fit_image(
             resize_rgba_simd(fit_data, fw, fh, tw, th, ResizeFilter::Lanczos3, crop)
         }
         "contain" => {
-            let (rw, rh) = if fw * th == fh * tw {
+            let (rw, rh) = if (fw as u128) * (th as u128) == (fh as u128) * (tw as u128) {
                 (tw, th)
             } else if (fw as f64 / fh as f64) > (tw as f64 / th as f64) {
-                (tw, ((fh as f64 / fw as f64 * tw as f64).round_ties_even() as usize).max(1))
+                (tw, ((fh as f64 / fw as f64 * tw as f64).round_ties_even() as usize).clamp(1, th))
             } else {
-                (((fw as f64 / fh as f64 * th as f64).round_ties_even() as usize).max(1), th)
+                (((fw as f64 / fh as f64 * th as f64).round_ties_even() as usize).clamp(1, tw), th)
             };
             let placed = resize_rgba_simd(fit_data, fw, fh, rw, rh, ResizeFilter::Lanczos3, None)?;
             if rw == tw && rh == th {
@@ -657,12 +657,12 @@ pub fn placed_artwork_sample(
                 (rw, rh, (twf - rw) / 2.0, (thf - rh) / 2.0)
             }
             "contain" => {
-                let (rw, rh) = if cur.w * th == cur.h * tw {
+                let (rw, rh) = if (cur.w as u128) * (th as u128) == (cur.h as u128) * (tw as u128) {
                     (tw, th)
                 } else if (w / h) > (twf / thf) {
-                    (tw, ((h / w * twf).round_ties_even() as usize).max(1))
+                    (tw, ((h / w * twf).round_ties_even() as usize).clamp(1, th))
                 } else {
-                    (((w / h * thf).round_ties_even() as usize).max(1), th)
+                    (((w / h * thf).round_ties_even() as usize).clamp(1, tw), th)
                 };
                 (rw as f64, rh as f64, ((tw - rw) / 2) as f64, ((th - rh) / 2) as f64)
             }
@@ -760,9 +760,9 @@ pub fn resize_canvas_contain_rgba(
         return Ok(RgbaBuf { w: tw, h: th, data: src.to_vec() });
     }
     let (rw, rh) = if (sw as f64 / sh as f64) > (tw as f64 / th as f64) {
-        (tw, ((sh as f64 / sw as f64 * tw as f64).round_ties_even() as usize).max(1))
+        (tw, ((sh as f64 / sw as f64 * tw as f64).round_ties_even() as usize).clamp(1, th))
     } else {
-        (((sw as f64 / sh as f64 * th as f64).round_ties_even() as usize).max(1), th)
+        (((sw as f64 / sh as f64 * th as f64).round_ties_even() as usize).clamp(1, tw), th)
     };
     let fitted = resize_rgba_simd(src, sw, sh, rw, rh, ResizeFilter::CatmullRom, None)?;
     if rw == tw && rh == th {
@@ -809,7 +809,7 @@ pub fn flatten_rgba_to_rgb_white(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
             }
         }
     };
-    if npix >= 65_536 {
+    if crate::use_rayon() && npix >= 65_536 {
         rgb.par_chunks_exact_mut(w * 3)
             .enumerate()
             .for_each(|(y, r)| process_row(y, r));

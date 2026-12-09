@@ -46,6 +46,8 @@ pub struct RenderParams {
     #[serde(default = "default_true")]
     pub normal_print_blend: bool,
     pub allow_placement_overflow: Option<bool>,
+    #[serde(default = "default_performance_mode")]
+    pub performance_mode: String,
 }
 
 fn default_fit() -> String { "auto".to_string() }
@@ -54,6 +56,7 @@ fn default_orientation() -> String { "original".to_string() }
 fn default_scale() -> f64 { 100.0 }
 fn default_format() -> String { "rgba".to_string() }
 fn default_true() -> bool { true }
+fn default_performance_mode() -> String { "balanced".to_string() }
 
 pub struct RenderOutput {
     pub width: usize,
@@ -483,6 +486,10 @@ pub fn render_scene(
     if !want_rgb && !want_rgba {
         return Err(format!("invalid output_format: {}", params.output_format));
     }
+    if !matches!(params.performance_mode.as_str(), "balanced" | "turbo") {
+        return Err(format!("invalid performance_mode: {}", params.performance_mode));
+    }
+    let _parallel_guard = crate::ParallelGuard::new(params.performance_mode == "turbo");
 
     // Optional artwork trim & brightness preprocessing
     let art_buf: Option<RgbaBuf> = match artwork_rgba {

@@ -44,6 +44,9 @@ pub fn compute_gray_bbox(data: &[u8], w: usize, h: usize) -> Option<[usize; 4]> 
     }
 }
 
+pub const MAX_PNG_DIM: usize = 8192;
+pub const MAX_PNG_PIXELS: usize = 32_000_000;
+
 fn decode_png_raw(path: &Path) -> Result<(usize, usize, png::ColorType, Vec<u8>), String> {
     let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut decoder = png::Decoder::new(BufReader::new(file));
@@ -51,9 +54,35 @@ fn decode_png_raw(path: &Path) -> Result<(usize, usize, png::ColorType, Vec<u8>)
     let mut reader = decoder
         .read_info()
         .map_err(|e| format!("png header {}: {e}", path.display()))?;
+    let header_w = reader.info().width as usize;
+    let header_h = reader.info().height as usize;
+    if header_w == 0 || header_h == 0 || header_w > MAX_PNG_DIM || header_h > MAX_PNG_DIM {
+        return Err(format!(
+            "png dimensions out of bounds ({header_w}x{header_h}): {}",
+            path.display()
+        ));
+    }
+    let header_npix = header_w
+        .checked_mul(header_h)
+        .ok_or_else(|| format!("png dimensions overflow: {}", path.display()))?;
+    if header_npix > MAX_PNG_PIXELS {
+        return Err(format!(
+            "png pixel count exceeds limit ({header_w}x{header_h}): {}",
+            path.display()
+        ));
+    }
+    let max_bytes = header_npix
+        .checked_mul(4)
+        .ok_or_else(|| format!("png byte size overflow: {}", path.display()))?;
     let buf_size = reader
         .output_buffer_size()
         .ok_or_else(|| format!("png buffer size overflow: {}", path.display()))?;
+    if buf_size > max_bytes {
+        return Err(format!(
+            "png buffer size exceeds limit ({buf_size} > {max_bytes}): {}",
+            path.display()
+        ));
+    }
     let mut buf = vec![0u8; buf_size];
     let info = reader
         .next_frame(&mut buf)
@@ -65,30 +94,42 @@ fn decode_png_raw(path: &Path) -> Result<(usize, usize, png::ColorType, Vec<u8>)
 pub fn decode_png_rgba(path: &Path) -> Result<RgbaBuf, String> {
     let (w, h, color_type, raw) = decode_png_raw(path)?;
     let npix = w.checked_mul(h).ok_or("png dimensions overflow")?;
+    let rgba_bytes = npix.checked_mul(4).ok_or("png rgba byte size overflow")?;
     let data = match color_type {
         png::ColorType::Rgba => {
-            if raw.len() < npix * 4 {
+            if raw.len() < rgba_bytes {
                 return Err("truncated RGBA png".to_string());
             }
             raw
         }
         png::ColorType::Rgb => {
-            let mut out = Vec::with_capacity(npix * 4);
-            for p in raw.chunks_exact(3) {
+            let need = npix.checked_mul(3).ok_or("png rgb byte size overflow")?;
+            if raw.len() < need {
+                return Err("truncated RGB png".to_string());
+            }
+            let mut out = Vec::with_capacity(rgba_bytes);
+            for p in raw[..need].chunks_exact(3) {
                 out.extend_from_slice(&[p[0], p[1], p[2], 255]);
             }
             out
         }
         png::ColorType::GrayscaleAlpha => {
-            let mut out = Vec::with_capacity(npix * 4);
-            for p in raw.chunks_exact(2) {
+            let need = npix.checked_mul(2).ok_or("png ga byte size overflow")?;
+            if raw.len() < need {
+                return Err("truncated GrayscaleAlpha png".to_string());
+            }
+            let mut out = Vec::with_capacity(rgba_bytes);
+            for p in raw[..need].chunks_exact(2) {
                 out.extend_from_slice(&[p[0], p[0], p[0], p[1]]);
             }
             out
         }
         png::ColorType::Grayscale => {
-            let mut out = Vec::with_capacity(npix * 4);
-            for &g in &raw {
+            if raw.len() < npix {
+                return Err("truncated Grayscale png".to_string());
+            }
+            let mut out = Vec::with_capacity(rgba_bytes);
+            for &g in &raw[..npix] {
                 out.extend_from_slice(&[g, g, g, 255]);
             }
             out
@@ -109,23 +150,35 @@ pub fn decode_png_gray(path: &Path) -> Result<GrayBuf, String> {
             raw
         }
         png::ColorType::GrayscaleAlpha => {
+            let need = npix.checked_mul(2).ok_or("png ga byte size overflow")?;
+            if raw.len() < need {
+                return Err("truncated GrayscaleAlpha png".to_string());
+            }
             let mut out = Vec::with_capacity(npix);
-            for p in raw.chunks_exact(2) {
+            for p in raw[..need].chunks_exact(2) {
                 out.push(p[0]);
             }
             out
         }
         png::ColorType::Rgb => {
+            let need = npix.checked_mul(3).ok_or("png rgb byte size overflow")?;
+            if raw.len() < need {
+                return Err("truncated RGB png".to_string());
+            }
             let mut out = Vec::with_capacity(npix);
-            for p in raw.chunks_exact(3) {
+            for p in raw[..need].chunks_exact(3) {
                 let l = ((p[0] as u32 * 19595 + p[1] as u32 * 38470 + p[2] as u32 * 7471 + 32768) >> 16).min(255) as u8;
                 out.push(l);
             }
             out
         }
         png::ColorType::Rgba => {
+            let need = npix.checked_mul(4).ok_or("png rgba byte size overflow")?;
+            if raw.len() < need {
+                return Err("truncated RGBA png".to_string());
+            }
             let mut out = Vec::with_capacity(npix);
-            for p in raw.chunks_exact(4) {
+            for p in raw[..need].chunks_exact(4) {
                 let l = ((p[0] as u32 * 19595 + p[1] as u32 * 38470 + p[2] as u32 * 7471 + 32768) >> 16).min(255) as u8;
                 out.push(l);
             }
