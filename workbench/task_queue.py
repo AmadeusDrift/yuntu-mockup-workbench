@@ -153,8 +153,13 @@ class TaskQueue:
         if job['status'] == 'running':
             raise ValueError('这组任务已经开始运行')
         if action == 'remove':
-            if job.get('cloudId') in [self.service.cloud.active, *self.service.cloud.waiting] and job.get('cloudId'):
-                raise ValueError('请先暂停或完成本批云图上传')
+            cloud_id = job.get('cloudId')
+            if cloud_id:
+                cloud = self.service.cloud
+                if (cloud_id == cloud.active or cloud_id in cloud.waiting
+                        or cloud_id in cloud.retry_timers
+                        or cloud.jobs.get(cloud_id, {}).get('upload') == 'retrying'):
+                    raise ValueError('请先暂停或完成本批云图上传')
             if job.get('exportId') and (job['exportId'] in self.service.nas.pending_uploads
                                         or job['exportId'] == self.service.nas.active_upload):
                 raise ValueError('请先停止或完成本批上传，再移除记录')

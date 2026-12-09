@@ -1,11 +1,13 @@
 """One append-only render ledger and one native Yuntu upload task per export."""
 import hashlib
+import http.client
 import json
 import os
 import re
 import secrets
 import shutil
 import sqlite3
+import ssl
 import subprocess
 import threading
 import time
@@ -25,9 +27,53 @@ from nas_spool import Ledger
 RUNTIME = Path(__file__).resolve().parent / 'cloud-runtime'
 PSD_OPERATOR = 'mockup-psd'
 PSD_GROUP = 'mockup-carousel'
+EXCEL_LOCKED_MESSAGE = '图片已全部上传到云图，但汇总表格正被 Excel/WPS 占用；请关闭表格后点击“仅重新生成表格”。'
+
+_AUTH_401_RE = re.compile(
+    r'(?:^|[^\d])401(?:[^\d]|$)|unauthorized|unauthenticated|'
+    r'未登录|登录(?:已)?过期|登录失效|会话(?:已)?过期|会话失效|'
+    r'令牌(?:已)?过期|令牌(?:无效|失效)|token\s*(?:expired|invalid|revoked)|'
+    r'(?:invalid|expired)\s*token|jwt\s*(?:expired|invalid)|'
+    r'认证(?:已)?过期|认证失效|身份(?:已)?过期|请重新登录',
+    re.I,
+)
+_AUTH_403_EXPIRED_RE = re.compile(
+    r'过期|expired|token|令牌|unauthorized|unauthenticated|会话|登录|认证失效|jwt',
+    re.I,
+)
+_NON_RETRYABLE_UPLOAD_RE = re.compile(
+    r'本批成品已被替换|本批文件已缺失或变化|成品发生变化|源文件已变化|源图片已变化|'
+    r'断点记录与套图成品不符|本批成品目录已移动|本批成品路径已改变|本批 JPG 不在原保存目录内|'
+    r'本批缺少已登记成品|云图批次或账号不符|云图批次身份不一致|本批业务账号已变化|'
+    r'本批套图数量与图位设置不一致|图片编号超出本批范围|云图套图任务无效|尚无已完成的套图|'
+    r'存储拒绝上传授权|无权限|权限不足|无上传权限|账号已禁用|permission denied|'
+    r'\b(?:EACCES|EPERM|ENOENT|EISDIR|ENOTDIR|ENOSPC|EDQUOT)\b|磁盘空间不足|'
+    r'参数无效|参数错误|请求参数|invalid param|bad request|上传地址不受信任|'
+    r'本机设备标识异常|本机服务地址异常|上传请求头无效|校验值与本机记录不符|无法读取源文件|'
+    r'(?:HTTP|请求失败|返回|status)\s*[:=]?\s*(?:400|403|404|405|409|410|413|415|422)\b',
+    re.I,
+)
+_RETRYABLE_UPLOAD_RE = re.compile(
+    r'fetch failed|ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|'
+    r'ENETUNREACH|EHOSTUNREACH|EPIPE|ERR_STREAM_PREMATURE_CLOSE|ERR_SOCKET_CONNECTION_TIMEOUT|'
+    r'ERR_TLS_|UND_ERR|socket hang up|socket closed|other side closed|connection reset|'
+    r'connection aborted|connection refused|connection closed|network error|network timeout|'
+    r'timed?\s*out|tls|ssl|handshake|premature close|unexpected eof|disconnected|'
+    r'too many requests|bad gateway|service unavailable|gateway timeout|internal server error|'
+    r'request timeout|rate limit|网络连接失败|网络上传失败|存储连接中断|上传服务连接超时|'
+    r'连接存储超时|传输时限|没有传输进展|请求超时|连接超时|读取超时|网络异常|网络中断|断流|'
+    r'连接被重置|连接已断开|暂时无法连接|稍后重试|上传签名已过期|限流|服务器繁忙|'
+    r'(?:HTTP|请求失败|返回|status|code)\s*[:=]?\s*(?:408|429|500|502|503|504)\b|'
+    r'\b(?:408\s+request|429\s+too\s+many|500\s+internal|502\s+bad|503\s+service|504\s+gateway)\b',
+    re.I,
+)
 
 
 class RetryableUploadError(Exception):
+    pass
+
+
+class AuthExpiredUploadError(Exception):
     pass
 
 
@@ -108,7 +154,14 @@ def assemble(folder, batch, origin, destination=None):
 
 
 class CloudExports:
-    retry_delays = (2, 8, 30)
+    retry_delays = (2, 5, 15, 30, 60)
+    excel_retry_delays = (0.3, 0.8)
+    persist_interval = 0.8
+    process_terminate_timeout = 5.0
+    process_exit_timeout = 10.0
+    max_auth_refreshes = 2
+    auth_refresh_delay = 0.5
+    state_fields = frozenset({'render', 'upload', 'deliveryStage', 'cleanup', 'retryAt', 'workbookPath'})
 
     def __init__(self, service):
         self.service = service
@@ -120,9 +173,14 @@ class CloudExports:
         self.jobs = {}
         self.waiting = []
         self.retry_timers = {}
+        self.cleanup_threads = {}
         self.live_telemetry = None
         self.active = self.process = None
         self.sessions = {}
+        self._session_epochs = {}
+        self._last_persisted = {}
+        self._dirty_jobs = set()
+        self._auth_failed_jobs = set()
         self.auth_lock = threading.Lock()
         self.closed = False
         self.checked_service = None
@@ -134,6 +192,8 @@ class CloudExports:
             job = read_json(path)
             if job['exportId'] != path.parent.name or not re.fullmatch('[a-f0-9]{32}', path.parent.name):
                 continue
+            job.setdefault('retryAttempt', 0)
+            job.setdefault('retryAt', None)
             sealed = (path.parent / 'items.json').is_file()
             if job['render'] == 'running':
                 job['render'] = 'complete' if sealed else 'interrupted'
@@ -156,6 +216,46 @@ class CloudExports:
             self.jobs[path.parent.name] = job
         self.waiting.sort(key=lambda ident: self.jobs[ident]['created'])
 
+    @staticmethod
+    def _is_auth_error(detail, *, status=None, kind=None):
+        text = str(detail or '')
+        if kind == 'auth' or '存储拒绝上传授权' in text:
+            return False
+        if status == 401:
+            return True
+        if status == 403:
+            return bool(_AUTH_403_EXPIRED_RE.search(text))
+        if _AUTH_401_RE.search(text):
+            return True
+        if re.search(r'(?:^|[^\d])403(?:[^\d]|$)', text) and _AUTH_403_EXPIRED_RE.search(text):
+            return True
+        return False
+
+    @staticmethod
+    def _is_retryable_upload_error(failure, *, status=None, kind=None):
+        if failure is None:
+            return True
+        if kind in ('local', 'auth'):
+            return False
+        if status in (400, 403, 404, 405, 409, 410, 413, 415, 422):
+            return False
+        text = str(failure)
+        if _NON_RETRYABLE_UPLOAD_RE.search(text):
+            return False
+        if status in (408, 429, 500, 502, 503, 504) or kind in ('network', 'timeout'):
+            return True
+        return bool(_RETRYABLE_UPLOAD_RE.search(text))
+
+    def invalidate_session(self, operator=None):
+        with self.auth_lock:
+            if operator is None:
+                for key in list(self.sessions):
+                    self._session_epochs[key] = self._session_epochs.get(key, 0) + 1
+                self.sessions.clear()
+            else:
+                self.sessions.pop(operator, None)
+                self._session_epochs[operator] = self._session_epochs.get(operator, 0) + 1
+
     def _call(self, endpoint, payload=None):
         body = json.dumps(payload).encode() if payload is not None else None
         req = request.Request(self.api + '/api/' + endpoint, data=body,
@@ -166,9 +266,12 @@ class CloudExports:
                 return json.load(response)
         except error.HTTPError as exc:
             try:
-                detail = json.load(exc)['error']
-            except (KeyError, ValueError):
+                body_data = json.load(exc)
+                detail = body_data['error'] if isinstance(body_data, dict) and 'error' in body_data else str(exc.code)
+            except (KeyError, ValueError, TypeError, OSError):
                 detail = str(exc.code)
+            if self._is_auth_error(detail, status=exc.code):
+                raise AuthExpiredUploadError('云图服务：' + str(detail)) from exc
             failure = RetryableUploadError if exc.code in (408, 429, 500, 502, 503, 504) else ValueError
             raise failure('云图服务：' + str(detail)) from exc
 
@@ -187,18 +290,21 @@ class CloudExports:
             raise ValueError('请选择云图运营')
         with self.auth_lock:
             entry = self.sessions.get(operator)
-            if not entry or time.monotonic() - entry[0] > 20 * 3600:
-                payload = {'username': operator, 'deviceId': self.device}
-                if operator == PSD_OPERATOR:
-                    proof = self.service._read('cloud-device-proof.json', '')
-                    if not proof:
-                        proof = secrets.token_hex(32)
-                        self.service.save('cloud-device-proof.json', proof)
-                    payload['deviceProof'] = proof
-                data = self._call('mockup-entry' if operator == PSD_OPERATOR else 'operator-entry', payload)
-                entry = (time.monotonic(), data)
-                self.sessions[operator] = entry
-            return entry[1]
+            if entry and time.monotonic() - entry[0] <= 20 * 3600:
+                return entry[1]
+            epoch = self._session_epochs.get(operator, 0)
+            payload = {'username': operator, 'deviceId': self.device}
+            if operator == PSD_OPERATOR:
+                proof = self.service._read('cloud-device-proof.json', '')
+                if not proof:
+                    proof = secrets.token_hex(32)
+                    self.service.save('cloud-device-proof.json', proof)
+                payload['deviceProof'] = proof
+        data = self._call('mockup-entry' if operator == PSD_OPERATOR else 'operator-entry', payload)
+        with self.auth_lock:
+            if self._session_epochs.get(operator, 0) == epoch:
+                self.sessions[operator] = (time.monotonic(), data)
+        return data
 
     def groups(self, operator):
         self.require_service()
@@ -253,9 +359,12 @@ class CloudExports:
                 job['output'] = batch['localOutput']
             job.update(queueId=queue_id, imageCount=len(batch['rows']), templates=[t['name'] for t in plan['templates']],
                        generated=0, confirmed=0, setCount=sum(upload_plan.get('groupArtworks', [len(plan['files'])] * len(slots))),
-                       completeSets=0, partialSets=0, render='queued', upload='waiting', created=time.time(), message='')
+                       completeSets=0, partialSets=0, render='queued', upload='waiting',
+                       retryAttempt=0, retryAt=None, created=time.time(), message='')
             self._group_plan(job, upload_plan)
             engine.write_json(folder / 'status.json', job)
+            self._last_persisted[ident] = time.monotonic()
+            self._dirty_jobs.discard(ident)
             self.jobs[ident] = job
 
     @staticmethod
@@ -270,11 +379,20 @@ class CloudExports:
             job['groupConfirmed'] = [dict(confirmed=total if ready else 0, completeSets=count if ready else 0,
                                           partialSets=0) for total, count in zip(job['groupImageCounts'], artworks)]
 
-    def update(self, ident, **changes):
+    def update(self, ident, *, persist=True, **changes):
         with self.service.lock:
             job = self.jobs[ident]
+            state_changed = any(key in self.state_fields and job.get(key) != value for key, value in changes.items())
             job.update(changes)
-            engine.write_json(self.root / ident / 'status.json', job)
+            now = time.monotonic()
+            last = self._last_persisted.get(ident)
+            due = last is None or now - last >= self.persist_interval
+            if persist or state_changed or due:
+                engine.write_json(self.root / ident / 'status.json', job)
+                self._last_persisted[ident] = now
+                self._dirty_jobs.discard(ident)
+            else:
+                self._dirty_jobs.add(ident)
 
     def run(self, plan):
         batch = plan['cloud']
@@ -302,7 +420,7 @@ class CloudExports:
                             if time.monotonic() - last >= .4:
                                 generated = [ledger.db.execute('SELECT COUNT(*) FROM files WHERE number>? AND number<=?',
                                                                bounds).fetchone()[0] for bounds in zip(edges, edges[1:])]
-                                self.update(ident, generated=sum(generated), groupGenerated=generated)
+                                self.update(ident, persist=False, generated=sum(generated), groupGenerated=generated)
                                 last = time.monotonic()
                             self.schedule(ident)
                     if 'localOutput' in batch:
@@ -407,7 +525,8 @@ class CloudExports:
 
         def requeue():
             with self.service.lock:
-                if self.retry_timers.get(ident) is not timer or self.service.batch_cleanup.cloud_stopped(ident):
+                if (self.closed or ident not in self.jobs or self.retry_timers.get(ident) is not timer
+                        or self.service.batch_cleanup.cloud_stopped(ident)):
                     return
                 self.retry_timers.pop(ident)
                 self.update(ident, upload='waiting', retryAt=None, message='')
@@ -421,39 +540,129 @@ class CloudExports:
         timer.start()
         return True
 
+    def _terminate_process(self, process, timeout=None):
+        if process is None:
+            return
+        wait_limit = self.process_terminate_timeout if timeout is None else timeout
+        try:
+            if process.poll() is None:
+                with suppress(OSError):
+                    process.terminate()
+                try:
+                    process.wait(timeout=wait_limit)
+                except subprocess.TimeoutExpired:
+                    with suppress(OSError):
+                        process.kill()
+                    if os.name == 'nt' and getattr(process, 'pid', None):
+                        with suppress(OSError, subprocess.SubprocessError):
+                            subprocess.run(
+                                ['taskkill', '/F', '/T', '/PID', str(process.pid)],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=5,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                            )
+                    with suppress(subprocess.TimeoutExpired, OSError):
+                        process.wait(timeout=2)
+            else:
+                with suppress(subprocess.TimeoutExpired, OSError):
+                    process.wait(timeout=1)
+        finally:
+            for stream in (getattr(process, 'stdin', None), getattr(process, 'stdout', None)):
+                if stream is not None:
+                    with suppress(BrokenPipeError, OSError, ValueError):
+                        stream.close()
+
+    def _cleanup_process(self):
+        with self.service.lock:
+            process = self.process
+            self.process = None
+        if process is not None:
+            self._terminate_process(process)
+
+    def _job_operator(self, ident, folder):
+        job = self.jobs.get(ident)
+        if job and job.get('operatorId'):
+            return job['operatorId']
+        with suppress(OSError, ValueError, KeyError, TypeError):
+            return read_json(folder / 'upload-plan.json').get('operatorId')
+        return None
+
+    def _has_valid_receipt(self, ident, folder):
+        items_path = folder / 'items.json'
+        urls_path = folder / 'urls.json'
+        if not items_path.is_file() or not urls_path.is_file():
+            return False
+        batch = read_json(folder / 'plan.json')['cloud']
+        if batch.get('exportId') != ident:
+            raise ValueError('本机云图计划与本批身份不一致')
+        try:
+            if urls_path.stat().st_size == 0:
+                raise ValueError('云图回执为空')
+            receipt_links(folder, batch, self.api)
+            return True
+        except (OSError, ValueError, KeyError, TypeError):
+            # Only clean urls.json if items.json itself is intact; surface items.json corruption.
+            items = read_json(items_path)
+            nas_export.check_inventory(batch['rows'], items)
+            with suppress(OSError):
+                urls_path.unlink(missing_ok=True)
+            with suppress(OSError):
+                (folder / 'urls.tmp').unlink(missing_ok=True)
+            return False
+
     def _transfer(self, ident):
         folder = self.root / ident
         try:
+            auth_refreshes = 0
+            while True:
+                with self.service.lock:
+                    if self.closed or self.jobs[ident]['upload'] == 'paused':
+                        return
+                if self._has_valid_receipt(ident, folder):
+                    break
+                before_confirmed = self.jobs[ident].get('confirmed', 0)
+                try:
+                    process = self._start_upload(ident, folder)
+                    if process is None:
+                        return
+                    self._read_upload(ident, process)
+                    break
+                except AuthExpiredUploadError:
+                    self._cleanup_process()
+                    operator = self._job_operator(ident, folder)
+                    if operator:
+                        self.invalidate_session(operator)
+                    if self.jobs[ident].get('confirmed', 0) > before_confirmed:
+                        auth_refreshes = 0
+                    auth_refreshes += 1
+                    if auth_refreshes > self.max_auth_refreshes:
+                        raise
+                    with self.service.lock:
+                        if self.closed or self.jobs[ident]['upload'] == 'paused':
+                            return
+                        self.update(ident, message='云图登录已过期，正在静默刷新会话续传…', persist=False)
+                    if auth_refreshes > 1 and self.auth_refresh_delay > 0:
+                        time.sleep(self.auth_refresh_delay)
             with self.service.lock:
                 if self.closed or self.jobs[ident]['upload'] == 'paused':
                     return
-            if not ((folder / 'items.json').is_file() and (folder / 'urls.json').is_file()):
-                process = self._start_upload(ident, folder)
-                if process is None:
-                    return
-                self._read_upload(ident, process)
-            with self.service.lock:
-                if self.closed or self.jobs[ident]['upload'] == 'paused':
-                    return
-                self.update(ident, upload='assembling', deliveryStage='excel', message='')
+                self._auth_failed_jobs.discard(ident)
+                self.update(ident, upload='assembling', deliveryStage='excel', retryAt=None, message='')
             self._write_workbook(ident, folder)
         except Exception as exc:
             with self.service.lock:
                 job = self.jobs[ident]
                 if job['upload'] != 'paused':
-                    temporary = isinstance(exc, (RetryableUploadError, TimeoutError, ConnectionError, error.URLError))
+                    if isinstance(exc, AuthExpiredUploadError):
+                        self._auth_failed_jobs.add(ident)
+                    temporary = isinstance(exc, (RetryableUploadError, TimeoutError, ConnectionError,
+                                                 error.URLError, ssl.SSLError, http.client.HTTPException))
                     if job['upload'] == 'assembling' or not temporary or not self._retry(ident, exc):
                         self.update(ident, upload='failed', retryAt=None, message=str(exc))
         finally:
             try:
-                process = self.process
-                if process:
-                    if process.poll() is None:
-                        process.terminate()
-                    process.wait()
-                    with suppress(BrokenPipeError):
-                        process.stdin.close()
-                    process.stdout.close()
+                self._cleanup_process()
             finally:
                 with self.service.lock:
                     self.process = self.active = None
@@ -464,7 +673,7 @@ class CloudExports:
         try:
             batch = read_json(folder / 'upload-plan.json')
             session = self.session(batch['operatorId'])
-        except (TimeoutError, ConnectionError, error.URLError) as exc:
+        except (TimeoutError, ConnectionError, error.URLError, ssl.SSLError, http.client.HTTPException) as exc:
             raise RetryableUploadError('暂时无法连接云图：' + str(exc)) from exc
         node = os.environ.get('MOCKUP_NODE') or shutil.which('node')
         if not node:
@@ -483,8 +692,10 @@ class CloudExports:
             return process
 
     def _read_upload(self, ident, process):
-        failure, progress = None, None
+        failure, failure_status, failure_kind = None, None, None
+        progress = None
         last = 0.0
+        prev_confirmed = self.jobs[ident].get('confirmed', 0)
         for line in process.stdout:
             try:
                 event = json.loads(line)
@@ -494,32 +705,86 @@ class CloudExports:
                 continue
             if isinstance(event.get('error'), str):
                 failure = event['error']
+                failure_status = event.get('status') if isinstance(event.get('status'), int) else None
+                failure_kind = event.get('kind') if isinstance(event.get('kind'), str) else None
             if 'telemetry' in event:
                 metrics = event['telemetry']
                 with self.service.lock:
                     self.live_telemetry = (ident, time.monotonic(), metrics) if isinstance(metrics, dict) else None
             if all(type(event.get(k)) is int for k in ('confirmed', 'completeSets', 'partialSets')):
-                progress = {k:event[k] for k in ('confirmed','completeSets','partialSets')}
+                progress = {k: event[k] for k in ('confirmed', 'completeSets', 'partialSets')}
                 if isinstance(event.get('groupConfirmed'), list):
                     progress['groupConfirmed'] = event['groupConfirmed']
-                if time.monotonic() - last >= .3:
+                reset_retry = False
+                if event['confirmed'] > prev_confirmed:
+                    prev_confirmed = event['confirmed']
+                    if self.jobs[ident].get('retryAttempt', 0):
+                        progress['retryAttempt'] = 0
+                        reset_retry = True
+                if reset_retry or time.monotonic() - last >= .3:
                     if any(self.jobs[ident].get(key) != value for key, value in progress.items()):
-                        self.update(ident, **progress)
+                        self.update(ident, persist=False, **progress)
                     progress = None
                     last = time.monotonic()
         if progress is not None:
-            self.update(ident, **progress)
-        if process.wait() != 0:
-            temporary = failure is None or re.search(
-                r'fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|网络连接失败|网络上传失败|存储连接中断|上传服务连接超时',
-                failure, re.I)
+            self.update(ident, persist=True, **progress)
+        elif ident in self._dirty_jobs:
+            self.update(ident, persist=True)
+        try:
+            returncode = process.wait(timeout=self.process_exit_timeout)
+        except subprocess.TimeoutExpired as exc:
+            self._terminate_process(process)
+            raise RetryableUploadError('上传进程退出超时，已强制终止') from exc
+        if returncode != 0:
+            if failure is not None and self._is_auth_error(failure, status=failure_status, kind=failure_kind):
+                raise AuthExpiredUploadError(f'{failure}（退出码 {returncode}）')
+            temporary = self._is_retryable_upload_error(failure, status=failure_status, kind=failure_kind)
             exception = RetryableUploadError if temporary else ValueError
-            raise exception(f'{failure or "上传进程已中断"}（退出码 {process.returncode}）')
+            raise exception(f'{failure or "上传进程已中断"}（退出码 {returncode}）')
+
+    def _assemble_with_retry(self, folder, batch, destination=None):
+        delays = list(self.excel_retry_delays)
+        for attempt in range(len(delays) + 1):
+            try:
+                return assemble(folder, batch, self.api, destination)
+            except OSError as exc:
+                locked = isinstance(exc, PermissionError) or getattr(exc, 'winerror', None) in (5, 32, 33)
+                if not locked:
+                    raise
+                if attempt >= len(delays):
+                    raise PermissionError(EXCEL_LOCKED_MESSAGE) from exc
+                time.sleep(delays[attempt])
+
+    def _start_cleanup(self, ident, folder, batch, raw):
+        def work():
+            try:
+                with Ledger(folder, batch) as ledger:
+                    ledger.bind(raw)
+                    ledger.cleanup(self.service.root, raw, lambda _: None, lambda: None, lambda _: None,
+                                   threading.Lock(), cloud=True)
+                with self.service.lock:
+                    if ident in self.jobs:
+                        self.update(ident, cleanup='done')
+            except Exception as exc:
+                with self.service.lock:
+                    if ident in self.jobs:
+                        self.update(ident, cleanup='pending', message='Excel 已生成，本机成品清理待检查：' + str(exc))
+            finally:
+                with self.service.lock:
+                    if self.cleanup_threads.get(ident) is worker:
+                        self.cleanup_threads.pop(ident, None)
+
+        with self.service.lock:
+            if self.closed or ident in self.cleanup_threads:
+                return
+            worker = threading.Thread(target=work, daemon=True, name='cloud-clean-' + ident[:8])
+            self.cleanup_threads[ident] = worker
+            worker.start()
 
     def _write_workbook(self, ident, folder):
         batch = read_json(folder / 'plan.json')['cloud']
         delivered = dict(confirmed=len(batch['rows']), completeSets=self.jobs[ident]['setCount'],
-                         partialSets=0, upload='ready', message='')
+                         partialSets=0, upload='ready', retryAttempt=0, retryAt=None, message='')
         job = self.jobs[ident]
         if 'groupImageCounts' in job:
             counts = job.get('groupSetCounts', [job['groupSetCount']] * len(job['groupImageCounts']))
@@ -529,19 +794,12 @@ class CloudExports:
             destination = Path(self.jobs[ident]['workbookPath'])
             if Path(batch['localOutput']) not in destination.parents:
                 raise ValueError('本批 Excel 的保存位置无效')
-            assemble(folder, batch, self.api, destination)
+            self._assemble_with_retry(folder, batch, destination)
             self.update(ident, **delivered)
             return
-        raw = assemble(folder, batch, self.api)
+        raw = self._assemble_with_retry(folder, batch)
         self.update(ident, cleanup='pending', **delivered)
-        try:
-            with Ledger(folder, batch) as ledger:
-                ledger.bind(raw)
-                ledger.cleanup(self.service.root, raw, lambda _: None, lambda: None, lambda _: None,
-                               threading.Lock(), cloud=True)
-            self.update(ident, cleanup='done')
-        except Exception as exc:
-            self.update(ident, cleanup='pending', message='Excel 已生成，本机成品清理待检查：' + str(exc))
+        self._start_cleanup(ident, folder, batch, raw)
 
     def hold(self, ident):
         with self.service.lock:
@@ -567,6 +825,12 @@ class CloudExports:
             for ident, job in self.jobs.items():
                 if job['render'] == 'running' and job['upload'] == 'waiting':
                     self.hold(ident)
+            if closing:
+                for ident in list(self._dirty_jobs):
+                    if ident in self.jobs:
+                        engine.write_json(self.root / ident / 'status.json', self.jobs[ident])
+                        self._last_persisted[ident] = time.monotonic()
+                self._dirty_jobs.clear()
 
     def command(self, ident, action):
         with self.service.lock:
@@ -591,6 +855,11 @@ class CloudExports:
                 timer = self.retry_timers.pop(ident, None)
                 if timer:
                     timer.cancel()
+                if ident in self._auth_failed_jobs or self._is_auth_error(job.get('message', '')):
+                    self._auth_failed_jobs.discard(ident)
+                    operator = job.get('operatorId')
+                    if operator:
+                        self.invalidate_session(operator)
                 if job['render'] == 'interrupted' and not (self.root / ident / 'items.json').exists():
                     self.update(ident, retryAttempt=0, retryAt=None)
                     if job['queueId']:

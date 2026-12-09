@@ -2573,6 +2573,7 @@ var require_mockup_progress = __commonJS({
 // D:/云图工作台/electron/workbench/desktop/mockup-worker.cjs
 var fs = require("node:fs");
 var path = require("node:path");
+var { createHash: createHashTop } = require("node:crypto");
 var { DatabaseSync } = require("node:sqlite");
 var { createInterface } = require("node:readline");
 var { UploadEngine: UploadEngine2 } = (init_upload(), __toCommonJS(upload_exports));
@@ -2583,6 +2584,51 @@ var { validateUploadTarget } = require_security();
 var config = require_server();
 var activeEngine;
 var pausing = false;
+function toMtimeMs(ns) {
+  let sec = ns / 1000000000n, nsec = ns % 1000000000n;
+  if (nsec < 0n) {
+    sec -= 1n;
+    nsec += 1000000000n;
+  }
+  return Number(sec) * 1000 + Number(nsec) / 1e6;
+}
+function hashFileSync(filename) {
+  const hash = createHashTop("sha256");
+  const fd = fs.openSync(filename, "r");
+  try {
+    const buf = Buffer.allocUnsafe(256 * 1024);
+    let bytesRead;
+    while ((bytesRead = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+      hash.update(buf.subarray(0, bytesRead));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest("hex");
+}
+function hashFileAsync(filename) {
+  return new Promise((resolve, reject) => {
+    const hash = createHashTop("sha256");
+    const stream = fs.createReadStream(filename);
+    stream.on("error", reject);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("end", () => resolve(hash.digest("hex")));
+  });
+}
+function writeJsonDurable(tmpPath, targetPath, payload) {
+  const content = Buffer.from(JSON.stringify(payload), "utf8");
+  const fd = fs.openSync(tmpPath, "w");
+  try {
+    let offset = 0;
+    while (offset < content.length) {
+      offset += fs.writeSync(fd, content, offset, content.length - offset);
+    }
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmpPath, targetPath);
+}
 async function uploadBatch(root, auth) {
   const batch = JSON.parse(fs.readFileSync(path.join(root, "upload-plan.json"), "utf8"));
   if (batch.owner !== auth.owner || !auth.token || batch.exportId !== path.basename(root)) throw Error("\u4E91\u56FE\u6279\u6B21\u6216\u8D26\u53F7\u4E0D\u7B26");
@@ -2603,7 +2649,15 @@ async function uploadBatch(root, auth) {
     if (persistent && !file.temporaryPack && (await fs.promises.realpath(file.path)).toLowerCase() !== file.path.toLowerCase())
       throw Error("\u672C\u6279\u6210\u54C1\u8DEF\u5F84\u5DF2\u6539\u53D8");
     const st = await fs.promises.lstat(file.path);
-    if (!st.isFile() || st.size !== file.size || st.mtimeMs !== file.mtimeMs) throw Error("\u6210\u54C1\u53D1\u751F\u53D8\u5316\uFF0C\u8BF7\u68C0\u67E5\u672C\u6279\u8BB0\u5F55");
+    if (!st.isFile() || st.size !== file.size) throw Error("\u6210\u54C1\u53D1\u751F\u53D8\u5316\uFF0C\u8BF7\u68C0\u67E5\u672C\u6279\u8BB0\u5F55");
+    if (st.mtimeMs !== file.mtimeMs) {
+      if (!file.sha256 || (await hashFileAsync(file.path)) !== file.sha256)
+        throw Error("\u6210\u54C1\u53D1\u751F\u53D8\u5316\uFF0C\u8BF7\u68C0\u67E5\u672C\u6279\u8BB0\u5F55");
+      const after = await fs.promises.lstat(file.path);
+      if (!after.isFile() || after.size !== file.size || after.mtimeMs !== st.mtimeMs)
+        throw Error("\u6210\u54C1\u53D1\u751F\u53D8\u5316\uFF0C\u8BF7\u68C0\u67E5\u672C\u6279\u8BB0\u5F55");
+      file.mtimeMs = st.mtimeMs;
+    }
     return file;
   };
   const spool = createPackSpool({ directory: path.join(root, "packs"), handles, source });
@@ -2627,13 +2681,15 @@ async function uploadBatch(root, auth) {
             if (!relative || relative.split(path.sep)[0] === ".." || path.isAbsolute(relative) || path.extname(filename).toLowerCase() !== ".jpg" || fs.realpathSync.native(filename).toLowerCase() !== filename.toLowerCase())
               throw Error("\u672C\u6279 JPG \u4E0D\u5728\u539F\u4FDD\u5B58\u76EE\u5F55\u5185");
           }
-          const st = fs.lstatSync(filename);
-          if (fs.lstatSync(filename, { bigint: true }).mtimeNs.toString() !== r.modified) throw Error("\u672C\u6279\u6210\u54C1\u5DF2\u88AB\u66FF\u6362");
-          if (!st.isFile() || st.size !== r.size) throw Error("\u672C\u6279\u6587\u4EF6\u5DF2\u7F3A\u5931\u6216\u53D8\u5316");
+          const st = fs.lstatSync(filename, { bigint: true });
+          if (!st.isFile() || st.size !== BigInt(r.size)) throw Error("\u672C\u6279\u6587\u4EF6\u5DF2\u7F3A\u5931\u6216\u53D8\u5316");
+          if (st.mtimeNs.toString() !== r.modified) {
+            if (hashFileSync(filename) !== r.sha) throw Error("\u672C\u6279\u6210\u54C1\u5DF2\u88AB\u66FF\u6362");
+          }
           const existing = known.get(id);
           if (existing && (existing.sha256 !== r.sha || existing.size !== r.size || existing.relativePath !== r.file))
             throw Error("\u65AD\u70B9\u8BB0\u5F55\u4E0E\u5957\u56FE\u6210\u54C1\u4E0D\u7B26");
-          handles.set(id, { path: filename, size: r.size, mtimeMs: st.mtimeMs, contentType: "image/jpeg" });
+          handles.set(id, { path: filename, size: r.size, mtimeMs: toMtimeMs(st.mtimeNs), sha256: r.sha, contentType: "image/jpeg" });
           if (!existing) {
             const item = {
               id,
@@ -2718,8 +2774,7 @@ async function uploadBatch(root, auth) {
     const rows = engine.state.items.map((i) => ({ number: Number(i.id), file: i.relativePath, sha256: i.sha256, url: i.url, fileId: i.fileId }));
     for (const row of rows) confirm(row.number);
     report();
-    fs.writeFileSync(path.join(root, "urls.tmp"), JSON.stringify({ exportId: batch.exportId, rows }));
-    fs.renameSync(path.join(root, "urls.tmp"), path.join(root, "urls.json"));
+    writeJsonDurable(path.join(root, "urls.tmp"), path.join(root, "urls.json"), { exportId: batch.exportId, rows });
   } finally {
     clearInterval(reporter);
     await spool.clear();
@@ -2727,17 +2782,24 @@ async function uploadBatch(root, auth) {
     checkpoint.close();
   }
 }
-var input = createInterface({ input: process.stdin });
-input.once("line", (line) => {
-  input.on("line", (command) => {
-    if (command === "pause") {
-      pausing = true;
-      void activeEngine?.pause();
-    }
+module.exports = { toMtimeMs, hashFileSync, hashFileAsync, writeJsonDurable, uploadBatch };
+if (require.main === module) {
+  var input = createInterface({ input: process.stdin });
+  input.once("line", (line) => {
+    input.on("line", (command) => {
+      if (command === "pause") {
+        pausing = true;
+        void activeEngine?.pause();
+      }
+    });
+    uploadBatch(path.resolve(process.argv[2]), JSON.parse(line)).then(() => process.exit(0), (err) => {
+      const event = { error: String(err?.message || err) };
+      if (typeof err?.status === "number") event.status = err.status;
+      if (typeof err?.kind === "string") event.kind = err.kind;
+      if (typeof err?.code === "string") event.code = err.code;
+      console.log(JSON.stringify(event));
+      process.exit(1);
+    });
   });
-  uploadBatch(path.resolve(process.argv[2]), JSON.parse(line)).then(() => process.exit(0), (err) => {
-    console.log(JSON.stringify({ error: String(err.message || err) }));
-    process.exit(1);
-  });
-});
-input.on("close", () => process.exit(2));
+  input.on("close", () => process.exit(2));
+}

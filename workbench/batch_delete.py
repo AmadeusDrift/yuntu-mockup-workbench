@@ -1,4 +1,5 @@
 """Remove published local products after a signed, read-only inventory preview."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, suppress
 import hashlib
 import hmac
@@ -87,6 +88,7 @@ def _verified_file(path, identity, digest, *, delete=False):
 
 class LocalBatchDeletion:
     journal = 'batch-deletions.json'
+    verify_workers = 8
 
     def __init__(self, service):
         self.service = service
@@ -353,6 +355,10 @@ class LocalBatchDeletion:
         return dict(scope=scope, members=history, op=op, queue=queue, cloud=cloud, inputs=inputs, others=others)
 
     def _inventory(self, path, context):
+        result, ready, *_ = self._inventory_details(path, context)
+        return result, ready
+
+    def _inventory_details(self, path, context):
         scope, members, op = context['scope'], context['members'], context['op']
         job, cloud_job = context['queue'], context['cloud']
         roots, allowed, excluded, claims, retained, observed = [], [], set(), {}, {}, {}
@@ -410,7 +416,7 @@ class LocalBatchDeletion:
         lock_dirs = {Path(e['path']): Path(e['path']) / FLAT if e.get('kind') == 'flat_batch' else Path(e['path'])
                      for e in members if Path(e['path']) in allowed}
         locked_roots = {root for root, directory in lock_dirs.items() if self._valid_lock(directory)}
-        ready, missing = {}, []
+        ready, missing, candidates = {}, [], []
         for target, proof in claims.items():
             if target in retained or not _under(target, allowed) or _under(target, blocked):
                 continue
@@ -427,10 +433,31 @@ class LocalBatchDeletion:
                     identity, digest = proof
                     if list(observed[target][:4]) != list(identity) or observed[target][4] != 1:
                         raise ValueError('成品已修改、替换或增加了硬链接')
-                    _verified_file(target, identity, digest)
-                    ready[target] = proof
                 except (OSError, ValueError, TypeError) as exc:
                     retained[target] = str(exc)
+                else:
+                    candidates.append((target, proof, identity, digest))
+
+        def verify_one(item):
+            target, proof, identity, digest = item
+            try:
+                _verified_file(target, identity, digest)
+                return target, proof, None
+            except (OSError, ValueError, TypeError) as exc:
+                return target, proof, str(exc)
+
+        if len(candidates) <= 1:
+            verified = [verify_one(item) for item in candidates]
+        else:
+            workers = max(1, min(self.verify_workers, len(candidates)))
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='batch-verify') as pool:
+                verified = list(pool.map(verify_one, candidates))
+        for target, proof, error in verified:
+            if error is None:
+                ready[target] = proof
+            else:
+                retained[target] = error
+
         examples = [dict(path=str(p), reason=retained[p]) for p in sorted(retained)]
         name = '、'.join(dict.fromkeys(m.get('name', '') for m in members)) or '、'.join(job.get('templates', [])) or '云图批次'
         destination = members[0]['output'] if members else job.get('output') or cloud_job.get('output') or ''
@@ -440,7 +467,44 @@ class LocalBatchDeletion:
         snapshot = [scope, result, members, job, cloud_job, sorted((str(p), list(v)) for p,v in ready.items()), sorted(missing), examples,
                     sorted((str(p), v) for p,v in observed.items())]
         result['token'] = _mac(self.preview_key, snapshot)
-        return result, ready
+        return result, ready, allowed, [Path(item) for item in missing], protected
+
+    @staticmethod
+    def _cleanup_empty_dirs(targets, allowed_roots, protected):
+        roots = {root for root in allowed_roots if _valid_dir(root)}
+        if not roots:
+            return
+        candidates = set()
+        for target in targets:
+            owner = next((root for root in roots if root in target.parents), None)
+            if owner is None:
+                continue
+            current = target.parent
+            while current != owner and owner in current.parents:
+                if FLAT in current.relative_to(owner).parts:
+                    break
+                candidates.add((len(current.parts), current, owner))
+                current = current.parent
+        for _, directory, owner in sorted(candidates, key=lambda item: (-item[0], str(item[1]))):
+            if _under(directory, protected) or any(directory in item.parents for item in protected):
+                continue
+            if not directory.exists() or _link(directory):
+                continue
+            if not _valid_dir(directory) or owner not in directory.parents:
+                continue
+            try:
+                with ExitStack() as stack:
+                    _pin_parents(stack, directory.parent)
+                    info = directory.lstat()
+                    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                            or bool(getattr(info, 'st_file_attributes', 0) & 0x400)):
+                        continue
+                    with os.scandir(directory) as listing:
+                        if next(listing, None) is not None:
+                            continue
+                    os.rmdir(directory)
+            except OSError:
+                continue
 
     def preview(self, path):
         with self.service.lock:
@@ -496,7 +560,7 @@ class LocalBatchDeletion:
                         and self._valid_lock(directory)):
                     _pin_parents(locks, directory)
                     locks.enter_context(batch_lock(directory, existing=True))
-            result, ready = self._inventory(path, context)
+            result, ready, allowed, missing_paths, protected = self._inventory_details(path, context)
             if not hmac.compare_digest(result['token'], token):
                 raise ValueError('本批内容或状态已改变，请重新预览后确认')
             op = context['op'].copy()
@@ -514,6 +578,7 @@ class LocalBatchDeletion:
                         _verified_file(target, identity, digest, delete=True)
                     except (OSError, ValueError) as error:
                         raise ValueError('已停用本批任务。文件发生变化或正在使用，请重新预览剩余成品：' + str(target)) from error
+                self._cleanup_empty_dirs([*ready.keys(), *missing_paths], allowed, protected)
                 response = dict(ok=True, deletedCount=len(ready), keptCount=result['keepCount'],
                                 missingCount=result['missingCount'], uploadedCount=result['uploadedCount'])
                 with self.service.lock:
