@@ -231,6 +231,24 @@ function paintServiceStatus() {
     const line = engineDetailLine();
     if (inline.textContent !== line) inline.textContent = line;
   }
+  const info = engineStatusInfo();
+  const chip = $('.v15-engine-chip');
+  if (chip) {
+    if (chip.textContent !== info.label) chip.textContent = info.label;
+    if (chip.dataset.engineTone !== info.tone) chip.dataset.engineTone = info.tone;
+  }
+  const curMode = settings.engine_mode === 'python' ? 'python' : 'auto';
+  const curPerf = settings.performance_mode === 'turbo' ? 'turbo' : 'balanced';
+  document.querySelectorAll('[data-engine-choice]').forEach(btn => {
+    const on = btn.dataset.engineChoice === curMode;
+    btn.classList.toggle('selected', on);
+    btn.setAttribute('aria-pressed', String(on));
+  });
+  document.querySelectorAll('[data-perf-choice]').forEach(btn => {
+    const on = btn.dataset.perfChoice === curPerf;
+    btn.classList.toggle('selected', on);
+    btn.setAttribute('aria-pressed', String(on));
+  });
 }
 function renderShell() {
   closeHistoryMenu();
@@ -349,12 +367,52 @@ async function stepSample(delta){
     selectSample(file.path,index);
   }catch(error){if(token===sampleRequest){sampleTargetIndex=sampleIndex;sampleLoading=false;paintSampleNavigator();notify(error.message,true);}}
 }
+function renderEngineSection() {
+  const engineMode=settings.engine_mode==='python'?'python':'auto';
+  const perfMode=settings.performance_mode==='turbo'?'turbo':'balanced';
+  const re=state.renderEngine;
+  const rustReady=re?Boolean(re.available):true;
+  const rustTag=rustReady?'提速 3–6×':'未检测到原生库';
+  return `<section class="v15-engine-panel" id="engine-performance-panel" aria-label="渲染引擎与性能">
+    <div class="v15-engine-head">
+      <h3>渲染引擎与速度</h3>
+      <span class="v15-engine-chip" data-engine-tone="${attr(engineStatusInfo().tone)}">${escapeHTML(engineStatusInfo().label)}</span>
+    </div>
+    <select class="sr-only" tabindex="-1" aria-hidden="true" data-setting="engine_mode" data-edit>${options([['auto','自动优先 Rust 极速'],['python','兼容 Python 模式']],engineMode)}</select>
+    <select class="sr-only" tabindex="-1" aria-hidden="true" data-setting="performance_mode" data-edit>${options([['balanced','均衡推荐（不卡办公）'],['turbo','极速全速']],perfMode)}</select>
+    <div class="v15-seg-group">
+      <span class="v15-seg-label">套图引擎</span>
+      <div class="v15-seg-grid" role="group" aria-label="套图引擎">
+        <button type="button" class="v15-seg-card ${engineMode==='auto'?'selected':''}" data-engine-choice="auto" aria-pressed="${engineMode==='auto'}" data-edit>
+          <span class="v15-seg-title"><b>Rust 极速</b><em class="v15-seg-tag ${rustReady?'is-rust':''}">${rustTag}</em></span>
+          <small>自动优先原生渲染，特殊图层无感回退</small>
+        </button>
+        <button type="button" class="v15-seg-card ${engineMode==='python'?'selected':''}" data-engine-choice="python" aria-pressed="${engineMode==='python'}" data-edit>
+          <span class="v15-seg-title"><b>Python 兼容</b><em class="v15-seg-tag">原版兜底</em></span>
+          <small>强制使用原版纯 Python 渲染管线</small>
+        </button>
+      </div>
+    </div>
+    <div class="v15-seg-group">
+      <span class="v15-seg-label">CPU 负载档位</span>
+      <div class="v15-seg-grid" role="group" aria-label="CPU 负载档位">
+        <button type="button" class="v15-seg-card ${perfMode==='balanced'?'selected':''}" data-perf-choice="balanced" aria-pressed="${perfMode==='balanced'}" data-edit>
+          <span class="v15-seg-title"><b>均衡推荐</b><em class="v15-seg-tag">不卡办公</em></span>
+          <small>低优先级后台并发，边出图边修图顺滑</small>
+        </button>
+        <button type="button" class="v15-seg-card ${perfMode==='turbo'?'selected':''}" data-perf-choice="turbo" aria-pressed="${perfMode==='turbo'}" data-edit>
+          <span class="v15-seg-title"><b>极速全速</b><em class="v15-seg-tag">满载提速</em></span>
+          <small>全速多线程并发，追求极限批量吞吐</small>
+        </button>
+      </div>
+    </div>
+    <p class="field-help engine-inline-status" id="engine-inline-status">${escapeHTML(engineDetailLine())}</p>
+  </section>`;
+}
 function renderAdvanced() {
   const original=!settings.width&&!settings.height;
   const format=nasExport.enabled?'JPG（云图）':settings.format.toUpperCase();
   const scope=settings.export_scope==='selected'?'勾选印花':'全部印花';
-  const engineMode=settings.engine_mode==='python'?'python':'auto';
-  const perfMode=settings.performance_mode==='turbo'?'turbo':'balanced';
   return `<details class="advanced-settings" id="advanced-settings" ${advancedOpen?'open':''}>
     <summary>范围与高级设置 <small>${scope} · ${original?'原尺寸':settings.width+' × '+settings.height} · ${format}</small></summary>
     <div class="v15-advanced-group">
@@ -367,14 +425,6 @@ function renderAdvanced() {
       <div class="form-grid export-settings"><label>导出宽度（px）<input type="number" min="1" max="8192" data-setting="width" data-dimension value="${settings.width||customSize.width}" data-edit></label>
         <label>导出高度（px）<input type="number" min="1" max="8192" data-setting="height" data-dimension value="${settings.height||customSize.height}" data-edit></label>
         <label>分辨率（PPI）<input type="number" min="1" max="2400" data-setting="ppi" value="${attr(settings.ppi)}" data-edit></label></div>
-    </div>
-    <div class="v15-advanced-group">
-      <h4 class="v15-form-group-title">套图引擎与性能</h4>
-      <div class="form-grid export-settings">
-        <label>套图引擎<select data-setting="engine_mode" data-edit>${options([['auto','自动优先 Rust 极速'],['python','兼容 Python 模式']],engineMode)}</select></label>
-        <label>CPU 负载档位<select data-setting="performance_mode" data-edit>${options([['balanced','均衡推荐（不卡办公）'],['turbo','极速全速']],perfMode)}</select></label>
-      </div>
-      <p class="field-help engine-inline-status" id="engine-inline-status">${escapeHTML(engineDetailLine())}</p>
     </div>
   </details>`;
 }
@@ -678,6 +728,7 @@ function renderWorkbench() {
       <label class="check-label"><input type="checkbox" data-remember-output ${rememberOutput?'checked':''} data-edit>下次打开时沿用上次的输出文件夹</label>`)}
       ${state.templates.filter(t=>selectedIds.has(t.id)&&batchCompatibilityBlocked(t)).map(t=>`<p class="notice warning">${escapeHTML(templateName(t))} 需要处理兼容问题；请返回第一步查看该模板。</p>`).join('')}
       ${renderNaming()}
+      ${renderEngineSection()}
       ${renderAdvanced()}
       <div class="batch-inspection"><button type="button" data-action="batch-preflight" data-edit>检查本批素材</button><div id="batch-inspection" role="status" aria-live="polite"></div></div>
     </div>
@@ -1124,12 +1175,14 @@ async function loadArtworks(offset=0, resetSource=false, preservePages=false) {
 }
 async function handleAction(name) {
   if(name==='open-engine-settings'){
-    workflowStep=4;advancedOpen=true;
+    workflowStep=4;
     if(page!=='workbench')navigate('workbench');
     else renderPage();
     requestAnimationFrame(()=>{
-      const el=$('[data-setting="engine_mode"]');
-      if(el){el.scrollIntoView({block:'center',behavior:'auto'});el.focus({preventScroll:true});}
+      const panel=$('#engine-performance-panel');
+      const target=panel?.querySelector('[data-engine-choice][aria-pressed="true"]')||$('[data-setting="engine_mode"]');
+      if(panel)panel.scrollIntoView({block:'center',behavior:'auto'});
+      if(target)target.focus({preventScroll:true});
     });
     return;
   }
@@ -1371,6 +1424,23 @@ app.addEventListener('click', async (event)=> {
     return;
   }
   if(button.dataset.layoutChoice){settings.output_layout=button.dataset.layoutChoice;renderPage();savePreferences();return;}
+  if(button.dataset.engineChoice||button.dataset.perfChoice){
+    const key=button.dataset.engineChoice?'engine_mode':'performance_mode';
+    const val=button.dataset.engineChoice||button.dataset.perfChoice;
+    settings[key]=val;
+    document.querySelectorAll(`[data-setting="${key}"]`).forEach(el=>{el.value=val;});
+    if(state.renderEngine&&typeof state.renderEngine==='object'){
+      const mode=settings.engine_mode||'auto';
+      const perf=settings.performance_mode||'balanced';
+      state.renderEngine={...state.renderEngine,mode,performanceMode:perf,active:state.renderEngine.available&&mode!=='python'?'rust':'python'};
+    }
+    paintServiceStatus();
+    try{
+      validateSettings();
+      persistPreferences().then(result=>{if(!result?.renderEngine)void refresh();}).catch(error=>notify('设置未能保存：'+error.message,true));
+    }catch(error){notify(error.message,true);}
+    return;
+  }
   if(button.dataset.fitChoice){settings.fit=button.dataset.fitChoice;document.querySelectorAll('[data-setting="fit"]').forEach(field=>field.value=settings.fit);updateWorkflow();savePreferences();queueEditorPreview(false);return;}
   if(button.dataset.previewView) {
     const view=button.dataset.previewView;

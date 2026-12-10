@@ -1,85 +1,116 @@
-/* v1.5.0 Light Studio UI System — unified tokens, workflow polish & tactile desktop feel. */
+/* v1.5.0 Light Pro Studio Design System — Architectural Depth, Segmented Stepper,
+   Photography Proofing Stage, Surface Engine Panel & Tactile Desktop Controls. */
 
 :root {
-  /* Core surfaces */
-  --v15-bg: #f3f5f8;
+  /* 4-layer Architectural Light Studio Surfaces */
+  --v15-sidebar: #eff3f9;
+  --v15-bg: #e7ecf4;
+  --v15-topbar: rgba(249, 251, 254, 0.94);
   --v15-surface: #ffffff;
-  --v15-surface-soft: #f8fafc;
-  --v15-canvas: #e9edf3;
-  --v15-sidebar: #fbfcfe;
+  --v15-surface-soft: #f5f8fc;
+  --v15-surface-recessed: #dde4f0;
+  --v15-canvas: #dce3ee;
 
-  /* Ink hierarchy */
-  --v15-ink: #16243b;
-  --v15-ink-2: #3b4f6b;
-  --v15-muted: #5d6e85;
-  --v15-subtle: #7e8ea5;
+  /* Crisp Ink Hierarchy */
+  --v15-ink: #101e36;
+  --v15-ink-2: #344763;
+  --v15-muted: #5a6d87;
+  --v15-subtle: #7c8da6;
 
-  /* Borders */
-  --v15-border: #dce3ed;
-  --v15-border-strong: #c5d0df;
-  --v15-border-soft: #e8edf5;
+  /* Precision Hairline Borders */
+  --v15-border: #d5dfec;
+  --v15-border-strong: #c0cddf;
+  --v15-border-soft: #e6ecf5;
+  --v15-hairline: rgba(16, 30, 54, 0.085);
 
-  /* Brand & semantic */
-  --v15-blue: #245de8;
-  --v15-blue-hover: #1a4ed0;
-  --v15-blue-soft: #eef4ff;
-  --v15-blue-border: #b5cdff;
+  /* Refined Cobalt Brand & Semantic Palette */
+  --v15-blue: #2359e6;
+  --v15-blue-hover: #1948c7;
+  --v15-blue-soft: #edf3ff;
+  --v15-blue-border: #adc7ff;
+  --v15-blue-grad: linear-gradient(180deg, #326bf8 0%, #1e52d8 100%);
+  --v15-blue-grad-hover: linear-gradient(180deg, #2860ec 0%, #1846c0 100%);
 
-  --v15-info-bg: #eef5ff;
-  --v15-info-border: #bfd6ff;
-  --v15-info-ink: #1a4aa8;
+  --v15-info-bg: #edf4ff;
+  --v15-info-border: #b8d1ff;
+  --v15-info-ink: #1746a6;
 
   --v15-amber-bg: #fff8e6;
-  --v15-amber-border: #f0cc7f;
-  --v15-amber-ink: #8a5608;
+  --v15-amber-border: #ecc46d;
+  --v15-amber-ink: #865206;
 
   --v15-danger-bg: #fff1f3;
-  --v15-danger-border: #f6bac4;
-  --v15-danger-ink: #b4233c;
+  --v15-danger-border: #f4b2be;
+  --v15-danger-ink: #b11f39;
 
-  --v15-success-bg: #ecf9f1;
-  --v15-success-border: #b3e2c7;
-  --v15-success-ink: #186845;
+  --v15-success-bg: #e9f8f0;
+  --v15-success-border: #a6dfbf;
+  --v15-success-ink: #136441;
 
-  /* Unified radii: 6 / 8 / 10 / 12 / 14 */
+  /* Unified Radii: 6 / 8 / 10 / 12 / 14 */
   --v15-r-xs: 6px;
   --v15-r-sm: 8px;
   --v15-r-md: 10px;
   --v15-r-lg: 12px;
   --v15-r-xl: 14px;
 
-  /* Subtle elevation */
-  --v15-shadow-xs: 0 1px 2px rgba(20, 38, 68, 0.04);
-  --v15-shadow-sm: 0 2px 8px rgba(20, 38, 68, 0.055);
-  --v15-shadow-pop: 0 10px 28px rgba(16, 34, 62, 0.14), 0 2px 6px rgba(16, 34, 62, 0.06);
-  --v15-shadow-dialog: 0 22px 58px rgba(14, 30, 56, 0.22);
+  /* Layered Ambient Studio Elevation */
+  --v15-shadow-xs: 0 1px 2px rgba(15, 29, 54, 0.05);
+  --v15-shadow-card: 0 1px 2px rgba(15, 29, 54, 0.05), 0 6px 20px rgba(15, 29, 54, 0.045);
+  --v15-shadow-pill: 0 2px 7px rgba(15, 29, 54, 0.1), 0 0 0 1px rgba(15, 29, 54, 0.05);
+  --v15-shadow-sm: 0 4px 14px rgba(15, 29, 54, 0.08);
+  --v15-shadow-tile: 0 4px 16px rgba(15, 29, 54, 0.1), 0 1px 3px rgba(15, 29, 54, 0.06);
+  --v15-shadow-pop: 0 12px 32px rgba(15, 29, 54, 0.16), 0 2px 6px rgba(15, 29, 54, 0.06);
+  --v15-shadow-dialog: 0 24px 64px rgba(12, 26, 50, 0.24);
+  --v15-shadow-primary: 0 2px 7px rgba(30, 82, 216, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.22);
 
   /* Motion */
   --v15-ease: cubic-bezier(0.23, 1, 0.32, 1);
   --v15-press-ms: 140ms;
 
-  /* Align legacy tokens from yuntu.css / app.css / studio.css */
+  /* Align Legacy Tokens */
   --ink: var(--v15-ink);
   --muted: var(--v15-muted);
   --blue: var(--v15-blue);
   --blue-dark: var(--v15-blue-hover);
   --border: var(--v15-border);
   --surface: var(--v15-bg);
-  --radius: var(--v15-r-lg);
+  --radius: var(--v15-r-xl);
 }
 
 /* ==========================================================================
-   1. Base Light Studio Canvas & Unified Controls
+   1. Base Canvas, Scrollbars & Tactile Low-Specificity Controls
    ========================================================================== */
 
 body,
-.app {
-  background: var(--v15-bg);
-  color: var(--v15-ink);
-}
-
+.app,
 .workspace {
   background: var(--v15-bg);
+  color: var(--v15-ink);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Refined Studio Thin Scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(122, 141, 168, 0.42);
+  border-radius: 999px;
+  border: 1.5px solid transparent;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(94, 114, 144, 0.65);
+  border: 1.5px solid transparent;
+  background-clip: padding-box;
 }
 
 .card,
@@ -88,9 +119,9 @@ body,
 .queue-composer,
 .queue-board {
   background: var(--v15-surface);
-  border: 1px solid var(--v15-border);
-  border-radius: var(--v15-r-lg);
-  box-shadow: var(--v15-shadow-xs);
+  border: 1px solid var(--v15-hairline);
+  border-radius: var(--v15-r-xl);
+  box-shadow: var(--v15-shadow-card);
 }
 
 :where(button, .button) {
@@ -98,6 +129,7 @@ body,
   border-radius: var(--v15-r-sm);
   color: var(--v15-ink-2);
   background-color: var(--v15-surface);
+  box-shadow: var(--v15-shadow-xs);
   transition:
     background-color var(--v15-press-ms) var(--v15-ease),
     border-color var(--v15-press-ms) var(--v15-ease),
@@ -118,7 +150,7 @@ button,
 }
 
 :where(button:hover:not(:disabled), .button:hover:not(:disabled)) {
-  background-color: var(--v15-blue-soft);
+  background-color: #f4f7fd;
   border-color: var(--v15-blue-border);
   color: var(--v15-blue-hover);
 }
@@ -129,22 +161,26 @@ button:active:not(:disabled),
 }
 
 button.primary {
-  background: var(--v15-blue);
-  border-color: var(--v15-blue);
+  background: var(--v15-blue-grad);
+  border-color: #1c4ed2;
   color: #fff;
-  box-shadow: 0 1px 2px rgba(36, 93, 232, 0.22);
+  font-weight: 600;
+  box-shadow: var(--v15-shadow-primary);
 }
 
 button.primary:hover:not(:disabled) {
-  background: var(--v15-blue-hover);
-  border-color: var(--v15-blue-hover);
+  background: var(--v15-blue-grad-hover);
+  border-color: #1741b8;
   color: #fff;
+  box-shadow: 0 4px 12px rgba(30, 82, 216, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.22);
 }
 
 button.text {
   border-color: transparent;
   background: transparent;
+  box-shadow: none;
   color: var(--v15-blue);
+  font-weight: 500;
 }
 
 button.text:hover:not(:disabled) {
@@ -158,12 +194,14 @@ button.text:hover:not(:disabled) {
   border-radius: 0;
   border-color: transparent;
   background: transparent;
+  box-shadow: none;
 }
 
 .window-controls button:hover:not(:disabled) {
-  background: #e7edf6;
+  background: #e2e9f4;
   border-color: transparent;
   color: var(--v15-ink);
+  box-shadow: none;
 }
 
 .window-controls button[data-window-action="close"]:hover:not(:disabled) {
@@ -172,10 +210,15 @@ button.text:hover:not(:disabled) {
   color: #fff;
 }
 
+.scene-drag-handle {
+  box-shadow: none;
+}
+
 .scene-drag-handle:hover:not(:disabled) {
   background: var(--v15-blue-soft);
   border-color: transparent;
   color: var(--v15-blue);
+  box-shadow: none;
 }
 
 .danger-button:hover:not(:disabled) {
@@ -188,6 +231,10 @@ button.text:hover:not(:disabled) {
   background: #842d24;
   border-color: #842d24;
   color: #fff;
+}
+
+.adjust-comparison button {
+  box-shadow: none;
 }
 
 .adjust-comparison button:hover:not(:disabled) {
@@ -233,18 +280,19 @@ button.text:hover:not(:disabled) {
   color: var(--v15-ink);
   transition:
     border-color var(--v15-press-ms) var(--v15-ease),
-    background-color var(--v15-press-ms) var(--v15-ease);
+    background-color var(--v15-press-ms) var(--v15-ease),
+    box-shadow var(--v15-press-ms) var(--v15-ease);
 }
 
 :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select):hover:not(:disabled) {
-  border-color: #aebcd1;
+  border-color: #9fb1ca;
 }
 
 input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):disabled,
 select:disabled,
 .v15-form input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):disabled,
 .v15-form select:disabled {
-  background-color: #f1f4f9;
+  background-color: #eef2f7;
   color: var(--v15-subtle);
   border-color: var(--v15-border);
   cursor: not-allowed;
@@ -256,12 +304,15 @@ select:disabled,
   background: var(--v15-surface);
   border: 1px solid var(--v15-border-strong);
   border-radius: var(--v15-r-sm);
-  transition: border-color var(--v15-press-ms) var(--v15-ease);
+  box-shadow: inset 0 1px 2px rgba(15, 29, 54, 0.03);
+  transition:
+    border-color var(--v15-press-ms) var(--v15-ease),
+    box-shadow var(--v15-press-ms) var(--v15-ease);
 }
 
 .search-control:hover,
 .path-picker:hover {
-  border-color: #aebcd1;
+  border-color: #9fb1ca;
 }
 
 .search-control input:not([type="checkbox"]):not([type="radio"]),
@@ -272,6 +323,20 @@ select:disabled,
   min-height: 32px;
   padding: 4px 0;
   border-radius: 0;
+  box-shadow: none;
+}
+
+.path-picker button {
+  background: #edf2fb;
+  border: 1px solid #d2dff4;
+  color: var(--v15-blue-hover);
+  font-weight: 500;
+  box-shadow: none;
+}
+
+.path-picker button:hover:not(:disabled) {
+  background: #e1ebff;
+  border-color: var(--v15-blue-border);
 }
 
 input[type="checkbox"] {
@@ -279,17 +344,16 @@ input[type="checkbox"] {
   height: 16px;
   min-width: 16px;
   border-radius: 4px;
-  border-color: #9baac0;
+  border-color: #94a5be;
 }
 
-/* Preserve strict 16px width on trim checkbox & form checkboxes */
 [data-setting="trim"] {
   width: 16px !important;
   height: 16px !important;
 }
 
 /* ==========================================================================
-   2. Sidebar, Topbar Deduplication & Engine Badge
+   2. Recessed Cool-Slate Sidebar, Translucent Topbar & Engine Status Dock
    ========================================================================== */
 
 .sidebar {
@@ -298,67 +362,106 @@ input[type="checkbox"] {
 }
 
 .brand {
-  height: 64px;
-  padding: 0 18px;
-  font-size: 18px;
+  height: 58px;
+  padding: 0 16px;
+  font-size: 16.5px;
   font-weight: 700;
+  letter-spacing: -0.02em;
   color: var(--v15-ink);
+  border-bottom: 1px solid rgba(16, 30, 54, 0.06);
 }
 
 .brand-mark {
-  width: 30px;
-  height: 30px;
+  width: 28px;
+  height: 28px;
   border-radius: var(--v15-r-sm);
-  background: var(--v15-blue);
-  box-shadow: 0 2px 6px rgba(36, 93, 232, 0.24);
+  background: var(--v15-blue-grad);
+  box-shadow: 0 3px 8px rgba(30, 82, 216, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}
+
+.brand-mark .ui-icon {
+  width: 16px;
+  height: 16px;
 }
 
 .sidebar nav {
-  padding: 10px 10px;
+  padding: 12px 10px;
   gap: 4px;
 }
 
 .sidebar nav button {
-  min-height: 42px;
-  height: 42px;
-  padding: 9px 12px;
-  gap: 11px;
+  position: relative;
+  min-height: 39px;
+  height: 39px;
+  padding: 8px 11px;
+  gap: 10px;
+  border: 0;
   border-radius: var(--v15-r-sm);
-  font-size: 13.5px;
+  background: transparent;
+  box-shadow: none;
+  font-size: 13px;
   font-weight: 500;
-  color: var(--v15-ink-2);
+  color: #465a76;
 }
 
 .sidebar nav button:hover:not(:disabled) {
-  background: #f0f4fa;
+  background: rgba(255, 255, 255, 0.65);
   color: var(--v15-ink);
+  box-shadow: none;
 }
 
 .sidebar nav button.active {
-  background: var(--v15-blue-soft);
-  color: var(--v15-blue);
+  background: var(--v15-surface);
+  color: var(--v15-ink);
   font-weight: 650;
+  box-shadow: var(--v15-shadow-pill);
+}
+
+.sidebar nav button.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--v15-blue);
+}
+
+.sidebar nav button.active .nav-symbol {
+  color: var(--v15-blue);
 }
 
 .topbar {
-  background: var(--v15-surface);
+  background: var(--v15-topbar);
   border-bottom: 1px solid var(--v15-border);
-  backdrop-filter: none;
+  backdrop-filter: blur(10px);
 }
 
 .topbar > span {
+  display: inline-flex;
+  align-items: center;
   color: var(--v15-muted);
+  font-size: 12px;
+}
+
+.topbar em {
+  padding: 0 9px;
+  color: #aab7ca;
+  font-style: normal;
 }
 
 .topbar strong {
   color: var(--v15-ink);
+  font-weight: 650;
 }
 
-/* Bottom-left service + engine status pill */
+/* Bottom-left Service + Engine Dock */
 .sidebar .service {
   margin-top: auto;
-  padding: 12px 12px 14px;
-  border-top: 1px solid var(--v15-border-soft);
+  padding: 12px 10px 14px;
+  border-top: 1px solid rgba(16, 30, 54, 0.08);
+  background: rgba(226, 233, 244, 0.45);
   display: flex;
   flex-direction: column;
   align-items: stretch;
@@ -371,15 +474,20 @@ input[type="checkbox"] {
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 0 2px;
+  padding: 0 4px;
   min-width: 0;
 }
 
 .service-main i {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   flex: none;
   border-radius: 50%;
+  box-shadow: 0 0 0 2.5px rgba(20, 153, 95, 0.16);
+}
+
+.service-main i.red {
+  box-shadow: 0 0 0 2.5px rgba(223, 58, 86, 0.18);
 }
 
 .service-main span {
@@ -387,6 +495,7 @@ input[type="checkbox"] {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 11px;
+  font-weight: 500;
   color: var(--v15-muted);
 }
 
@@ -396,26 +505,28 @@ input[type="checkbox"] {
   justify-content: flex-start;
   gap: 6px;
   width: 100%;
-  min-height: 28px;
+  min-height: 30px;
   padding: 4px 8px;
-  border-radius: var(--v15-r-xs);
+  border-radius: var(--v15-r-sm);
   border: 1px solid var(--v15-border);
   background: var(--v15-surface);
   color: var(--v15-ink-2);
-  font-size: 11px;
-  font-weight: 600;
+  font-size: 11.5px;
+  font-weight: 650;
   text-align: left;
+  box-shadow: var(--v15-shadow-xs);
 }
 
 .engine-pill:hover:not(:disabled) {
   border-color: var(--v15-blue-border);
-  background: var(--v15-blue-soft);
+  background: #ffffff;
   color: var(--v15-blue-hover);
+  box-shadow: var(--v15-shadow-pill);
 }
 
 .engine-pill-dot {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   flex: none;
   background: var(--v15-blue);
@@ -432,32 +543,33 @@ input[type="checkbox"] {
 .engine-pill-perf {
   flex: none;
   font-size: 10px;
-  font-weight: 500;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: rgba(22, 36, 59, 0.06);
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(16, 30, 54, 0.07);
   color: var(--v15-muted);
 }
 
 .engine-pill[data-engine-tone="rust"] {
-  background: #edf7f2;
-  border-color: #bfe4d1;
-  color: #146342;
+  background: linear-gradient(180deg, #f3fcf7 0%, #e6f7ee 100%);
+  border-color: #a9dfc2;
+  color: #105c3b;
 }
 
 .engine-pill[data-engine-tone="rust"] .engine-pill-dot {
-  background: #14995f;
+  background: #12995d;
+  box-shadow: 0 0 0 2.5px rgba(18, 153, 93, 0.2);
 }
 
 .engine-pill[data-engine-tone="rust"] .engine-pill-perf {
-  background: rgba(20, 99, 66, 0.1);
-  color: #146342;
+  background: rgba(16, 92, 59, 0.12);
+  color: #0e5435;
 }
 
 .engine-pill[data-engine-tone="compat"] {
-  background: #fff8ea;
-  border-color: #efd49a;
-  color: #8a5608;
+  background: linear-gradient(180deg, #fffbf0 0%, #fff4db 100%);
+  border-color: #ebc980;
+  color: #825006;
 }
 
 .engine-pill[data-engine-tone="compat"] .engine-pill-dot {
@@ -465,8 +577,8 @@ input[type="checkbox"] {
 }
 
 .engine-pill[data-engine-tone="compat"] .engine-pill-perf {
-  background: rgba(138, 86, 8, 0.1);
-  color: #8a5608;
+  background: rgba(130, 80, 6, 0.12);
+  color: #825006;
 }
 
 .engine-pill[data-engine-tone="auto"] {
@@ -476,7 +588,7 @@ input[type="checkbox"] {
 }
 
 .engine-pill[data-engine-tone="auto"] .engine-pill-perf {
-  background: rgba(36, 93, 232, 0.1);
+  background: rgba(35, 89, 230, 0.12);
   color: var(--v15-blue-hover);
 }
 
@@ -490,89 +602,309 @@ input[type="checkbox"] {
   background: #df3a56;
 }
 
-.engine-inline-status {
-  margin: 8px 0 0;
-  padding: 7px 10px;
-  border-radius: var(--v15-r-xs);
-  background: var(--v15-surface-soft);
-  border: 1px solid var(--v15-border-soft);
-  color: var(--v15-ink-2);
-}
-
 /* ==========================================================================
-   3. Workflow Steps & Template Cards Polish
+   3. Page Heading, Segmented Studio Stepper & Anchored Footer Dock
    ========================================================================== */
 
-.workflow-steps {
-  border-bottom: 1px solid var(--v15-border);
+.workbench-page .page-heading {
+  margin-bottom: 10px;
 }
 
-.workflow-step {
-  border-radius: var(--v15-r-sm) var(--v15-r-sm) 0 0;
-}
-
-.workflow-step:hover:not(:disabled) {
-  background: #e9eef7;
+.workbench-page .page-heading h1 {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
   color: var(--v15-ink);
 }
 
-.workflow-step.current::after {
-  height: 2.5px;
-  border-radius: 2px 2px 0 0;
+.workbench-page .page-heading p {
+  font-size: 12px;
+  color: var(--v15-muted);
+}
+
+.page-heading .actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.page-heading .actions button {
+  min-height: 33px;
+  height: 33px;
+  padding: 5px 12px;
+  font-size: 12.5px;
+  font-weight: 500;
+  border-radius: var(--v15-r-sm);
+  border: 1px solid rgba(16, 30, 54, 0.12);
+  background: rgba(255, 255, 255, 0.88);
+  color: var(--v15-ink-2);
+  box-shadow: var(--v15-shadow-xs);
+}
+
+.page-heading .actions button:hover:not(:disabled) {
+  background: #ffffff;
+  border-color: var(--v15-blue-border);
+  color: var(--v15-blue-hover);
+}
+
+/* Brand-New Recessed Segmented Stepper (Eliminates Clunky Blue Outline Box) */
+.workflow-steps {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  margin: 0 0 12px;
+  padding: 4px;
+  background: var(--v15-surface-recessed);
+  border: 1px solid rgba(16, 30, 54, 0.075);
+  border-radius: var(--v15-r-lg);
+  box-shadow: inset 0 1px 2px rgba(15, 29, 54, 0.055);
+}
+
+.workflow-step {
+  position: relative;
+  min-width: 0;
+  min-height: 38px;
+  padding: 6px 11px;
+  gap: 9px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  box-shadow: none;
+  color: #4b5f7a;
+}
+
+.workflow-step::after {
+  display: none !important;
+}
+
+.workflow-step:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.56);
+  color: var(--v15-ink);
+  box-shadow: none;
+}
+
+.workflow-step:focus {
+  outline: none;
+}
+
+.workflow-step:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--v15-blue);
+}
+
+.workflow-step.current {
+  background: var(--v15-surface);
+  color: var(--v15-ink);
+  box-shadow: 0 2px 7px rgba(15, 29, 54, 0.1), 0 0 0 1px rgba(35, 89, 230, 0.16);
+}
+
+.workflow-step.current:hover:not(:disabled) {
+  background: var(--v15-surface);
+  color: var(--v15-ink);
+}
+
+.workflow-step.current:focus-visible {
+  box-shadow: 0 2px 7px rgba(15, 29, 54, 0.1), 0 0 0 2px var(--v15-blue);
+}
+
+.workflow-step b {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.workflow-step.current b {
+  font-weight: 700;
+  color: var(--v15-ink);
+}
+
+.step-number {
+  width: 24px;
+  height: 24px;
+  font-size: 12px;
+  font-weight: 700;
+  border-color: rgba(16, 30, 54, 0.16);
+  background: rgba(255, 255, 255, 0.65);
+  color: #5b6f8b;
+}
+
+.workflow-step.current .step-number {
+  background: var(--v15-blue-grad);
+  border-color: transparent;
+  color: #ffffff;
+  box-shadow: 0 2px 5px rgba(30, 82, 216, 0.34);
+}
+
+.workflow-step.complete:not(.current) .step-number {
+  background: #daf4e6;
+  border-color: #a9dfc2;
+  color: #117a4d;
+}
+
+.workflow-step > .ui-icon {
+  width: 13px;
+  height: 13px;
+  color: #96a5bc;
+  opacity: 0.7;
+}
+
+.workflow-step.current > .ui-icon {
+  color: var(--v15-blue);
+  opacity: 0.85;
+}
+
+/* Studio Two-Column Grid */
+.studio-grid {
+  gap: 16px;
+}
+
+.editor-panel {
+  padding: 18px 20px;
+}
+
+.panel-heading {
+  margin-bottom: 14px;
+  padding-bottom: 11px;
+  border-bottom: 1px solid var(--v15-border-soft);
+}
+
+.panel-heading h2 {
+  font-size: 15.5px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--v15-ink);
+}
+
+.panel-heading p {
+  font-size: 11.5px;
+  color: var(--v15-muted);
+}
+
+/* Anchored Native Desktop Footer Dock */
+.workflow-footer {
+  min-height: 58px;
+  margin: 12px -26px 0;
+  padding: 10px 26px;
+  background: rgba(255, 255, 255, 0.92);
+  border-top: 1px solid var(--v15-border);
+  box-shadow: 0 -3px 12px rgba(15, 29, 54, 0.045);
+  backdrop-filter: blur(8px);
+}
+
+.batch-summary b {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--v15-ink);
+}
+
+.batch-summary small {
+  font-size: 11.5px;
+  color: var(--v15-muted);
+}
+
+.workflow-actions > button:not(.primary) {
+  background: var(--v15-surface);
+  border: 1px solid var(--v15-border-strong);
+  min-height: 36px;
+  padding: 6px 14px;
+  color: var(--v15-ink-2);
+  font-weight: 500;
+  box-shadow: var(--v15-shadow-xs);
+}
+
+.workflow-actions > button:not(.primary):hover:not(:disabled) {
+  background: #f4f7fd;
+  border-color: var(--v15-blue-border);
+  color: var(--v15-blue-hover);
+}
+
+.workflow-actions > .primary {
+  min-width: 176px;
+  min-height: 38px;
+  padding: 7px 18px;
+  font-size: 13px;
+}
+
+/* ==========================================================================
+   4. Step 1 — Template Cards & Collapsible Studio Sub-Cards
+   ========================================================================== */
+
+.scene-settings {
+  margin: 0 0 10px;
+  padding: 6px 11px;
+  background: var(--v15-surface-soft);
+  border: 1px solid var(--v15-border-soft);
+  border-radius: var(--v15-r-md);
+}
+
+.scene-settings > summary {
+  padding: 2px 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--v15-ink-2);
+}
+
+.template-cards {
+  gap: 12px;
 }
 
 .template-card {
   border: 1px solid var(--v15-border);
-  border-radius: var(--v15-r-md);
+  border-radius: var(--v15-r-lg);
+  background: var(--v15-surface);
+  box-shadow: var(--v15-shadow-xs);
   transition:
     border-color var(--v15-press-ms) var(--v15-ease),
     background-color var(--v15-press-ms) var(--v15-ease),
-    box-shadow var(--v15-press-ms) var(--v15-ease);
+    box-shadow var(--v15-press-ms) var(--v15-ease),
+    transform var(--v15-press-ms) var(--v15-ease);
 }
 
 .template-card:hover {
-  border-color: #b7c8e2;
-  box-shadow: var(--v15-shadow-xs);
+  border-color: #a9bee0;
+  box-shadow: var(--v15-shadow-sm);
 }
 
 .template-card.selected,
 .template-card.current {
   border-color: var(--v15-blue);
-  background: var(--v15-blue-soft);
+  background: #f6f9ff;
+  box-shadow: 0 0 0 2px rgba(35, 89, 230, 0.14), var(--v15-shadow-xs);
 }
 
 .template-card-cover {
   background: var(--v15-canvas);
+  border-bottom: 1px solid rgba(16, 30, 54, 0.06);
+  box-shadow: none;
 }
 
 .template-card-cover:hover:not(:disabled) {
-  background: #e1e7f0;
+  background: #d5deeb;
 }
 
 .template-card .configuring {
-  border-radius: var(--v15-r-xs);
-  background: var(--v15-blue);
-}
-
-/* Keep collapsed #scene-settings compact (< 60px) */
-.scene-settings {
-  margin: 0 0 10px;
-  padding: 0 0 6px;
+  border-radius: 999px;
+  padding: 3px 8px;
+  background: rgba(20, 42, 86, 0.86);
+  backdrop-filter: blur(4px);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
 }
 
 /* ==========================================================================
-   4. Pain Point 1 — Step 2 Artwork Selection Card Denoising
+   5. Step 2 — Artwork Selection Cards (Denoised + Tactile Studio Frames)
    ========================================================================== */
 
 .artwork-grid {
-  gap: 10px;
+  gap: 11px;
 }
 
 .artwork-select-tools {
   align-items: center;
   justify-content: space-between;
-  padding: 8px 10px;
-  border-radius: var(--v15-r-sm);
+  padding: 8px 11px;
+  border-radius: var(--v15-r-md);
   background: var(--v15-surface-soft);
   border: 1px solid var(--v15-border-soft);
 }
@@ -600,8 +932,9 @@ input[type="checkbox"] {
   position: relative;
   min-width: 0;
   border: 1px solid var(--v15-border);
-  border-radius: var(--v15-r-md);
+  border-radius: var(--v15-r-lg);
   background: var(--v15-surface);
+  box-shadow: var(--v15-shadow-xs);
   overflow: hidden;
   transition:
     border-color var(--v15-press-ms) var(--v15-ease),
@@ -610,19 +943,19 @@ input[type="checkbox"] {
 }
 
 .artwork-choice:hover {
-  border-color: #b6c6df;
-  box-shadow: var(--v15-shadow-xs);
+  border-color: #a7bce0;
+  box-shadow: var(--v15-shadow-sm);
 }
 
 .artwork-choice.is-picked {
   border-color: var(--v15-blue);
   background: var(--v15-blue-soft);
-  box-shadow: inset 0 0 0 1px rgba(36, 93, 232, 0.22);
+  box-shadow: 0 0 0 2px rgba(35, 89, 230, 0.16);
 }
 
 .artwork-choice.artwork-skipped {
   border-color: var(--v15-amber-border);
-  background: #fffdf7;
+  background: #fffcf3;
 }
 
 .artwork-choice .artwork-tile {
@@ -639,6 +972,7 @@ input[type="checkbox"] {
   background: transparent;
   border-color: transparent;
   color: var(--v15-ink);
+  box-shadow: none;
 }
 
 .artwork-choice .artwork-tile.selected {
@@ -647,7 +981,7 @@ input[type="checkbox"] {
 }
 
 .artwork-choice .artwork-image {
-  border-radius: var(--v15-r-xs);
+  border-radius: var(--v15-r-sm);
   background: var(--v15-canvas);
 }
 
@@ -661,22 +995,23 @@ input[type="checkbox"] {
 }
 
 .artwork-choice .artwork-name {
-  padding: 6px 2px 1px;
+  padding: 6px 3px 2px;
   font-size: 11px;
+  font-weight: 500;
   color: var(--v15-ink-2);
 }
 
 .artwork-choice .artwork-check {
-  right: 5px;
-  bottom: 5px;
-  width: 18px;
-  height: 18px;
+  right: 6px;
+  bottom: 6px;
+  width: 19px;
+  height: 19px;
   font-size: 11px;
-  background: var(--v15-blue);
-  box-shadow: 0 1px 4px rgba(20, 42, 82, 0.28);
+  background: var(--v15-blue-grad);
+  box-shadow: 0 2px 5px rgba(20, 42, 82, 0.3);
 }
 
-/* Top-left pick checkbox flag: always in layout & clickable */
+/* Top-left pick checkbox flag */
 .artwork-choice > label.artwork-flag-pick {
   position: absolute;
   top: 10px;
@@ -685,14 +1020,14 @@ input[type="checkbox"] {
   margin: 0;
   padding: 2px;
   border-radius: var(--v15-r-xs);
-  background: rgba(255, 255, 255, 0.88);
-  border: 1px solid rgba(182, 198, 223, 0.85);
-  box-shadow: 0 1px 3px rgba(18, 36, 66, 0.1);
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid rgba(172, 189, 215, 0.9);
+  box-shadow: 0 1px 4px rgba(15, 29, 54, 0.14);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  opacity: 0.72;
+  opacity: 0.78;
   transition:
     opacity var(--v15-press-ms) var(--v15-ease),
     background-color var(--v15-press-ms) var(--v15-ease),
@@ -732,16 +1067,16 @@ input[type="checkbox"] {
 .artwork-corner-actions > label.artwork-flag-pill {
   position: relative;
   margin: 0;
-  padding: 2px 6px 2px 4px;
-  border-radius: var(--v15-r-xs);
-  border: 1px solid rgba(194, 206, 224, 0.9);
-  background: rgba(255, 255, 255, 0.92);
-  box-shadow: 0 1px 3px rgba(18, 36, 66, 0.1);
+  padding: 2px 7px 2px 5px;
+  border-radius: 999px;
+  border: 1px solid rgba(182, 196, 218, 0.95);
+  background: rgba(255, 255, 255, 0.95);
+  box-shadow: 0 2px 6px rgba(15, 29, 54, 0.14);
   display: inline-flex;
   align-items: center;
   gap: 3px;
   font-size: 10px;
-  font-weight: 500;
+  font-weight: 600;
   line-height: 1.3;
   color: var(--v15-ink-2);
   cursor: pointer;
@@ -772,14 +1107,12 @@ input[type="checkbox"] {
   background: var(--v15-blue-soft);
   border-color: var(--v15-blue-border);
   color: var(--v15-blue-hover);
-  font-weight: 600;
 }
 
 .artwork-corner-actions > label.artwork-skip.is-active {
   background: var(--v15-amber-bg);
   border-color: var(--v15-amber-border);
   color: var(--v15-amber-ink);
-  font-weight: 600;
 }
 
 @media (hover: none) {
@@ -791,8 +1124,27 @@ input[type="checkbox"] {
 }
 
 /* ==========================================================================
-   5. Pain Point 2 — Step 3 Fit Cards & Center Magnetic Snap Guides
+   6. Step 3 — Sample Filmstrip, Magnetic Placement Stage & Fit Cards
    ========================================================================== */
+
+.sample-navigator {
+  background: var(--v15-surface-soft);
+  border: 1px solid var(--v15-border-soft);
+  border-radius: var(--v15-r-lg);
+  padding: 12px 13px;
+}
+
+.sample-thumb {
+  border-radius: var(--v15-r-sm);
+  border-color: var(--v15-border);
+  background: var(--v15-surface);
+  box-shadow: none;
+}
+
+.sample-thumb.selected {
+  border-color: var(--v15-blue);
+  box-shadow: 0 0 0 2px rgba(35, 89, 230, 0.22);
+}
 
 .fit-options {
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -801,10 +1153,11 @@ input[type="checkbox"] {
 
 .fit-option {
   min-height: 66px;
-  padding: 10px 11px;
+  padding: 10px 12px;
   border-radius: var(--v15-r-md);
   border: 1px solid var(--v15-border);
   background: var(--v15-surface);
+  box-shadow: var(--v15-shadow-xs);
 }
 
 .fit-option:hover:not(:disabled) {
@@ -815,13 +1168,13 @@ input[type="checkbox"] {
 .fit-option.selected {
   border-color: var(--v15-blue);
   background: var(--v15-blue-soft);
-  box-shadow: inset 0 0 0 1px rgba(36, 93, 232, 0.16);
+  box-shadow: 0 0 0 2px rgba(35, 89, 230, 0.14);
 }
 
 .fit-option.fit-option-wide {
   grid-column: 1 / -1;
   min-height: 46px;
-  padding: 9px 11px;
+  padding: 9px 12px;
   align-items: center;
 }
 
@@ -848,16 +1201,17 @@ input[type="checkbox"] {
 
 .placement-stage {
   border: 1px solid var(--v15-border-strong);
-  border-radius: var(--v15-r-sm);
+  border-radius: var(--v15-r-md);
   background-color: var(--v15-canvas);
+  box-shadow: inset 0 1px 4px rgba(15, 29, 54, 0.08);
 }
 
 .placement-snap-line {
   position: absolute;
   pointer-events: none;
   z-index: 4;
-  background: rgba(36, 93, 232, 0.88);
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.72);
+  background: rgba(35, 89, 230, 0.9);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.78);
 }
 
 .placement-snap-line.snap-vertical {
@@ -882,31 +1236,183 @@ input[type="checkbox"] {
 }
 
 /* ==========================================================================
-   6. Pain Point 3 — Compact 2-Layer Preview Header & Image Dialog Zoom
+   7. Step 4 — Visible Engine & Performance Segmented Studio Panel
+   ========================================================================== */
+
+.v15-engine-panel {
+  margin: 12px 0 0;
+  padding: 11px 13px 10px;
+  border-radius: var(--v15-r-lg);
+  background: linear-gradient(180deg, #f7faff 0%, #f2f6fc 100%);
+  border: 1px solid #d4dff0;
+  display: grid;
+  gap: 8px;
+}
+
+.v15-engine-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.v15-engine-head h3 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--v15-ink);
+}
+
+.v15-engine-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 650;
+  border: 1px solid var(--v15-border);
+  background: var(--v15-surface);
+  color: var(--v15-ink-2);
+}
+
+.v15-engine-chip[data-engine-tone="rust"] {
+  background: #e5f7ee;
+  border-color: #a6dfbf;
+  color: #10603d;
+}
+
+.v15-engine-chip[data-engine-tone="compat"] {
+  background: #fff6df;
+  border-color: #ecc879;
+  color: #825006;
+}
+
+.v15-seg-group {
+  display: grid;
+  gap: 5px;
+}
+
+.v15-seg-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--v15-muted);
+}
+
+.v15-seg-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.v15-seg-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+  min-height: 46px;
+  padding: 7px 10px;
+  border-radius: var(--v15-r-md);
+  border: 1px solid var(--v15-border);
+  background: var(--v15-surface);
+  text-align: left;
+  white-space: normal;
+  box-shadow: var(--v15-shadow-xs);
+}
+
+.v15-seg-card:hover:not(:disabled) {
+  border-color: var(--v15-blue-border);
+  background: #fbfdff;
+}
+
+.v15-seg-card.selected {
+  border-color: var(--v15-blue);
+  background: #ffffff;
+  box-shadow: 0 0 0 2px rgba(35, 89, 230, 0.16), var(--v15-shadow-xs);
+}
+
+.v15-seg-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+}
+
+.v15-seg-card b {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--v15-ink);
+}
+
+.v15-seg-card.selected b {
+  color: var(--v15-blue-hover);
+}
+
+.v15-seg-tag {
+  font-style: normal;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #eef2f8;
+  color: var(--v15-muted);
+  white-space: nowrap;
+}
+
+.v15-seg-tag.is-rust {
+  background: #e4f7ed;
+  color: #10633f;
+}
+
+.v15-seg-card small {
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--v15-muted);
+}
+
+.engine-inline-status {
+  margin: 0;
+  padding: 6px 9px;
+  border-radius: var(--v15-r-xs);
+  background: rgba(255, 255, 255, 0.78);
+  border: 1px solid var(--v15-border-soft);
+  color: var(--v15-ink-2);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+/* ==========================================================================
+   8. Photography Proofing Preview Panel & Upgraded Image Dialog
    ========================================================================== */
 
 .preview-header {
-  padding: 9px 14px;
+  padding: 11px 16px;
   gap: 10px;
+  background: linear-gradient(180deg, #ffffff 0%, #fafcff 100%);
   border-bottom: 1px solid var(--v15-border-soft);
 }
 
 .preview-header-title {
   display: flex;
   align-items: baseline;
-  gap: 8px;
+  gap: 9px;
   min-width: 0;
   flex: 1;
 }
 
 .preview-header-title h2 {
   font-size: 15px;
+  font-weight: 700;
   margin: 0;
   white-space: nowrap;
+  color: var(--v15-ink);
 }
 
 .preview-header-title small {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--v15-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -920,8 +1426,22 @@ input[type="checkbox"] {
   flex: none;
 }
 
+.badge {
+  border-radius: 999px;
+  padding: 3px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #eef2f8;
+  color: #465b78;
+}
+
+.badge.success {
+  background: var(--v15-success-bg);
+  color: var(--v15-success-ink);
+}
+
 .preview-selected {
-  padding: 6px 14px;
+  padding: 7px 16px;
   border-top: 0;
   border-bottom: 1px solid var(--v15-border);
   background: var(--v15-surface-soft);
@@ -939,7 +1459,7 @@ input[type="checkbox"] {
 
 .preview-selected strong {
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 650;
   color: var(--v15-ink);
 }
 
@@ -957,10 +1477,12 @@ input[type="checkbox"] {
   grid-row: auto;
   min-height: 28px;
   height: 28px;
-  padding: 3px 8px;
+  padding: 3px 9px;
   font-size: 11px;
+  font-weight: 500;
   border-radius: var(--v15-r-xs);
   gap: 4px;
+  box-shadow: none;
 }
 
 .preview-selected-actions button .ui-icon {
@@ -984,7 +1506,7 @@ input[type="checkbox"] {
 }
 
 .overview-controls.overview-drawer {
-  padding: 8px 14px 10px;
+  padding: 10px 16px 12px;
   background: var(--v15-surface);
   border-bottom: 1px solid var(--v15-border);
 }
@@ -993,9 +1515,12 @@ input[type="checkbox"] {
   padding-top: 0;
 }
 
+/* Pro Photography Lightbox Drafting Mat */
 #preview-content {
-  padding: 10px 12px;
-  background: var(--v15-canvas);
+  padding: 12px 14px;
+  background-color: var(--v15-canvas);
+  background-image: radial-gradient(circle, rgba(22, 42, 74, 0.095) 1px, transparent 1px);
+  background-size: 16px 16px;
 }
 
 .preview-meta-bar {
@@ -1004,7 +1529,7 @@ input[type="checkbox"] {
   justify-content: space-between;
   gap: 8px;
   flex: none;
-  margin: 0 0 7px;
+  margin: 0 0 9px;
   min-height: 0;
 }
 
@@ -1013,29 +1538,56 @@ input[type="checkbox"] {
 }
 
 .preview-meta-bar .preview-live-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   margin: 0;
-  padding: 3px 8px;
-  border-radius: var(--v15-r-xs);
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid rgba(16, 30, 54, 0.1);
+  color: #146342;
   font-size: 11px;
-  flex: 0 1 auto;
-  max-width: 100%;
+  font-weight: 600;
+  box-shadow: var(--v15-shadow-xs);
+  flex: none;
+  white-space: nowrap;
+}
+
+.preview-meta-bar .preview-live-status::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: #14995f;
+}
+
+.preview-meta-bar .preview-live-status.updating {
+  color: var(--v15-amber-ink);
+  border-color: var(--v15-amber-border);
+  background: rgba(255, 249, 234, 0.95);
+}
+
+.preview-meta-bar .preview-live-status.updating::before {
+  background: #d98a12;
+}
+
+.preview-meta-bar .preview-placement {
+  margin: 0;
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: 11px;
+  color: #465a75;
+  text-align: right;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.preview-meta-bar .preview-placement {
-  margin: 0;
-  flex: 0 1 auto;
-  min-width: 0;
-  font-size: 11px;
-  color: var(--v15-muted);
-  text-align: right;
-}
-
 .preview-grid {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr));
-  gap: 10px;
+  gap: 12px;
 }
 
 .preview-grid.single-preview {
@@ -1043,10 +1595,10 @@ input[type="checkbox"] {
 }
 
 .preview-tile {
-  border: 1px solid var(--v15-border);
-  border-radius: var(--v15-r-md);
+  border: 1px solid rgba(16, 30, 54, 0.1);
+  border-radius: var(--v15-r-lg);
   background: var(--v15-surface);
-  box-shadow: var(--v15-shadow-xs);
+  box-shadow: var(--v15-shadow-tile);
   transition:
     border-color var(--v15-press-ms) var(--v15-ease),
     box-shadow var(--v15-press-ms) var(--v15-ease),
@@ -1055,7 +1607,16 @@ input[type="checkbox"] {
 
 .preview-tile:hover:not(:disabled) {
   border-color: var(--v15-blue-border);
-  box-shadow: var(--v15-shadow-sm);
+  box-shadow: 0 8px 22px rgba(15, 29, 54, 0.14), 0 0 0 1px rgba(35, 89, 230, 0.16);
+}
+
+.preview-tile > span {
+  padding: 6px 10px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--v15-ink-2);
+  background: #fafcff;
+  border-top: 1px solid var(--v15-border-soft);
 }
 
 .preview-tile img,
@@ -1063,15 +1624,50 @@ input[type="checkbox"] {
   transition: none;
 }
 
+.preview-empty .preview-symbol {
+  background: rgba(255, 255, 255, 0.78);
+  border: 1px solid rgba(16, 30, 54, 0.1);
+  box-shadow: var(--v15-shadow-xs);
+  border-radius: var(--v15-r-xl);
+}
+
 .preview-tools {
-  padding: 8px 14px;
+  padding: 9px 16px;
   border-top: 1px solid var(--v15-border);
   background: var(--v15-surface);
 }
 
+.preview-modes {
+  padding: 3px;
+  border-radius: var(--v15-r-sm);
+  background: #e9eff7;
+  border: 1px solid rgba(16, 30, 54, 0.06);
+  gap: 3px;
+}
+
 .preview-modes button {
-  min-height: 30px;
-  border-radius: var(--v15-r-xs);
+  min-height: 28px;
+  height: 28px;
+  padding: 3px 11px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--v15-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.preview-modes button:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.6);
+  color: var(--v15-ink);
+}
+
+.preview-modes button[aria-pressed="true"] {
+  background: var(--v15-surface);
+  color: var(--v15-blue-hover);
+  font-weight: 650;
+  box-shadow: var(--v15-shadow-pill);
 }
 
 /* Upgraded Large Image Viewer (#image-dialog) */
@@ -1095,8 +1691,8 @@ input[type="checkbox"] {
 }
 
 #image-dialog::backdrop {
-  background: rgba(15, 29, 52, 0.56);
-  backdrop-filter: blur(4px);
+  background: rgba(14, 26, 48, 0.6);
+  backdrop-filter: blur(5px);
 }
 
 #image-dialog .image-dialog-header {
@@ -1112,7 +1708,7 @@ input[type="checkbox"] {
 
 #image-title {
   font-size: 13px;
-  font-weight: 600;
+  font-weight: 650;
   color: var(--v15-ink);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1122,11 +1718,11 @@ input[type="checkbox"] {
 .image-dialog-tools {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px;
+  gap: 3px;
+  padding: 3px;
   border-radius: var(--v15-r-sm);
-  background: var(--v15-surface-soft);
-  border: 1px solid var(--v15-border);
+  background: #e9eff7;
+  border: 1px solid rgba(16, 30, 54, 0.08);
 }
 
 .image-dialog-tools button {
@@ -1136,28 +1732,30 @@ input[type="checkbox"] {
   border: 1px solid transparent;
   border-radius: var(--v15-r-xs);
   background: transparent;
+  box-shadow: none;
   font-size: 12px;
   color: var(--v15-ink-2);
 }
 
 .image-dialog-tools button:hover:not(:disabled) {
-  background: var(--v15-surface);
-  border-color: var(--v15-border);
+  background: rgba(255, 255, 255, 0.72);
+  border-color: transparent;
   color: var(--v15-ink);
 }
 
 .image-dialog-tools button[aria-pressed="true"] {
-  background: var(--v15-blue-soft);
-  border-color: var(--v15-blue-border);
+  background: var(--v15-surface);
+  border-color: rgba(35, 89, 230, 0.22);
   color: var(--v15-blue-hover);
-  font-weight: 600;
+  font-weight: 650;
+  box-shadow: var(--v15-shadow-xs);
 }
 
 .image-zoom-label {
   min-width: 72px;
   text-align: center;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 650;
   font-variant-numeric: tabular-nums;
   color: var(--v15-ink-2);
   padding: 0 4px;
@@ -1166,8 +1764,10 @@ input[type="checkbox"] {
 .image-stage {
   flex: 1;
   min-height: 0;
-  background: var(--v15-canvas);
-  padding: 14px;
+  background-color: var(--v15-canvas);
+  background-image: radial-gradient(circle, rgba(22, 42, 74, 0.095) 1px, transparent 1px);
+  background-size: 16px 16px;
+  padding: 16px;
   position: relative;
   user-select: none;
 }
@@ -1204,11 +1804,10 @@ input[type="checkbox"] {
   object-fit: initial;
 }
 
-/* High-frequency arrow switching stays zero-animation instant */
 #image-dialog #large-image {
   display: block;
-  border-radius: var(--v15-r-xs);
-  box-shadow: 0 4px 20px rgba(15, 32, 60, 0.12);
+  border-radius: var(--v15-r-sm);
+  box-shadow: 0 8px 28px rgba(15, 32, 60, 0.16);
   transition: none !important;
   animation: none !important;
 }
@@ -1227,8 +1826,27 @@ input[type="checkbox"] {
 }
 
 /* ==========================================================================
-   7. Pain Point 4 — Unified Form Texture (Step 4, Queue, Next Batch)
+   9. Unified Forms, Destination Cards, Queue, Next Batch & Tables
    ========================================================================== */
+
+.destination-choices button {
+  border-radius: var(--v15-r-lg);
+  border: 1px solid var(--v15-border);
+  background: var(--v15-surface);
+  box-shadow: var(--v15-shadow-xs);
+  padding: 11px 13px;
+}
+
+.destination-choices button:hover:not(:disabled) {
+  border-color: var(--v15-blue-border);
+  background: #f8fbff;
+}
+
+.destination-choices button[aria-pressed="true"] {
+  border-color: var(--v15-blue);
+  background: linear-gradient(180deg, #f5f9ff 0%, #ecf3ff 100%);
+  box-shadow: 0 0 0 2px rgba(35, 89, 230, 0.15);
+}
 
 .v15-form label {
   font-size: 12px;
@@ -1286,9 +1904,8 @@ input[type="checkbox"] {
 .v15-form-group-title {
   margin: 0;
   font-size: 12.5px;
-  font-weight: 650;
+  font-weight: 700;
   color: var(--v15-ink);
-  letter-spacing: 0.01em;
 }
 
 .v15-advanced-group {
@@ -1304,7 +1921,19 @@ input[type="checkbox"] {
   margin: 10px 0 6px;
 }
 
-/* Task Queue form harmony & 1060x700 safe height */
+.advanced-settings {
+  margin-top: 16px;
+  padding: 10px 13px;
+  border: 1px solid var(--v15-border-soft);
+  border-radius: var(--v15-r-md);
+  background: var(--v15-surface-soft);
+}
+
+.batch-inspection {
+  margin-top: 14px;
+}
+
+/* Task Queue Harmony & 1060x700 Safe Height */
 .queue-page .page-heading {
   margin-bottom: 14px;
 }
@@ -1312,6 +1941,9 @@ input[type="checkbox"] {
 .queue-composer > header,
 .queue-head {
   padding: 13px 16px;
+  border-bottom: 1px solid var(--v15-border-soft);
+  background: linear-gradient(180deg, #ffffff 0%, #fafcff 100%);
+  border-radius: var(--v15-r-xl) var(--v15-r-xl) 0 0;
 }
 
 .queue-composer form {
@@ -1351,18 +1983,18 @@ input[type="checkbox"] {
 }
 
 .queue-submit-row .queue-add.primary {
-  background: var(--v15-blue);
-  border-color: var(--v15-blue);
+  background: var(--v15-blue-grad);
+  border-color: #1c4ed2;
   color: #fff;
 }
 
 .queue-submit-row .queue-add.primary:hover:not(:disabled) {
-  background: var(--v15-blue-hover);
-  border-color: var(--v15-blue-hover);
+  background: var(--v15-blue-grad-hover);
+  border-color: #1741b8;
   color: #fff;
 }
 
-/* Next Batch form harmony */
+/* Next Batch Harmony */
 .draft-subtitle {
   margin: 4px 0 0;
   font-size: 12px;
@@ -1393,10 +2025,12 @@ input[type="checkbox"] {
 
 .draft-preview-canvas {
   min-height: 220px;
-  border-radius: var(--v15-r-md);
-  background: var(--v15-canvas);
+  border-radius: var(--v15-r-lg);
+  background-color: var(--v15-canvas);
+  background-image: radial-gradient(circle, rgba(22, 42, 74, 0.095) 1px, transparent 1px);
+  background-size: 16px 16px;
   border: 1px solid var(--v15-border);
-  padding: 12px;
+  padding: 14px;
   display: grid;
   place-items: center;
 }
@@ -1410,14 +2044,68 @@ input[type="checkbox"] {
 }
 
 .draft-footer {
-  background: var(--v15-bg);
+  background: rgba(255, 255, 255, 0.92);
   border-top: 1px solid var(--v15-border);
-  margin-top: 12px;
-  padding: 12px 0;
+  border-radius: var(--v15-r-md);
+  margin-top: 14px;
+  padding: 12px 16px;
+  box-shadow: var(--v15-shadow-xs);
+}
+
+[data-step-panel="4"] .destination-choices {
+  margin-bottom: 10px;
+}
+
+[data-step-panel="4"] .output-hint {
+  margin: 6px 0 8px;
+}
+
+[data-step-panel="4"] .check-label {
+  margin: 6px 0 12px;
+}
+
+[data-step-panel="4"] .naming-settings {
+  padding-top: 13px;
+}
+
+[data-step-panel="4"] .naming-settings h3 {
+  margin: 0 0 10px;
+}
+
+[data-step-panel="4"] .naming-settings > .field-help:first-of-type {
+  margin: 9px 0 0;
+  padding: 7px 10px;
+  background: var(--v15-surface-soft);
+  border: 1px solid var(--v15-border-soft);
+  border-radius: var(--v15-r-xs);
+}
+
+/* Refined Studio Tables (History / Queue / Progress) */
+.card > .table-scroll {
+  border-radius: inherit;
+  overflow: auto;
+}
+
+.table-scroll table thead th {
+  background: #f4f7fb;
+  color: var(--v15-muted);
+  font-size: 12px;
+  font-weight: 650;
+  border-bottom: 1px solid var(--v15-border);
+  padding: 11px 14px;
+}
+
+.table-scroll table tbody td {
+  padding: 13px 14px;
+  border-bottom: 1px solid var(--v15-border-soft);
+}
+
+.table-scroll table tbody tr:hover {
+  background: #f8fafe;
 }
 
 /* ==========================================================================
-   8. Pain Point 5 — History Page Floating "More" Popover Menu
+   10. History Page Floating "More" Popover Menu
    ========================================================================== */
 
 .history-actions {
@@ -1435,6 +2123,7 @@ input[type="checkbox"] {
   color: var(--v15-muted);
   border-color: var(--v15-border);
   background: var(--v15-surface-soft);
+  box-shadow: none;
 }
 
 .history-more-trigger[aria-expanded="true"] {
@@ -1446,7 +2135,7 @@ input[type="checkbox"] {
 .v15-popover-menu {
   position: fixed;
   z-index: 90;
-  min-width: 136px;
+  min-width: 140px;
   padding: 5px;
   background: var(--v15-surface);
   border: 1px solid var(--v15-border);
@@ -1464,6 +2153,7 @@ input[type="checkbox"] {
   border: 0;
   border-radius: var(--v15-r-xs);
   background: transparent;
+  box-shadow: none;
   justify-content: flex-start;
   font-size: 12px;
   font-weight: 500;
@@ -1479,14 +2169,14 @@ input[type="checkbox"] {
 }
 
 /* ==========================================================================
-   9. Pain Point 6 — Export Progress ETA & 4 Semantic Notice Cards
+   11. Export Progress ETA & 4 Semantic Notice Cards
    ========================================================================== */
 
 .transfer-eta {
   display: inline-flex;
   align-items: center;
   font-variant-numeric: tabular-nums;
-  font-weight: 600;
+  font-weight: 650;
   color: var(--v15-blue-hover);
 }
 
@@ -1501,10 +2191,10 @@ input[type="checkbox"] {
 
 .transfer-notice {
   margin: 10px 0 12px;
-  padding: 11px 14px;
+  padding: 12px 15px;
   border-radius: var(--v15-r-md);
   border: 1px solid var(--v15-info-border);
-  border-left-width: 3px;
+  border-left-width: 3.5px;
   background: var(--v15-info-bg);
   color: var(--v15-info-ink);
   overflow-wrap: anywhere;
@@ -1537,7 +2227,6 @@ input[type="checkbox"] {
   color: var(--v15-ink-2);
 }
 
-/* Semantic Card 1: Info (Blue — In Progress) */
 .transfer-notice[data-notice-tone="info"] {
   background: var(--v15-info-bg);
   border-color: var(--v15-info-border);
@@ -1545,7 +2234,6 @@ input[type="checkbox"] {
   color: var(--v15-info-ink);
 }
 
-/* Semantic Card 2: Warning (Amber — Retrying / Excel Locked) */
 .transfer-notice[data-notice-tone="warning"] {
   background: var(--v15-amber-bg);
   border-color: var(--v15-amber-border);
@@ -1557,7 +2245,6 @@ input[type="checkbox"] {
   color: #6d470c;
 }
 
-/* Semantic Card 3: Danger (Red — Failed / Interrupted) */
 .transfer-notice[data-notice-tone="danger"] {
   background: var(--v15-danger-bg);
   border-color: var(--v15-danger-border);
@@ -1569,7 +2256,6 @@ input[type="checkbox"] {
   color: #7e2233;
 }
 
-/* Semantic Card 4: Ready (Green — Completed / Excel Ready) */
 .transfer-notice[data-notice-tone="ready"] {
   background: var(--v15-success-bg);
   border-color: var(--v15-success-border);
@@ -1582,7 +2268,7 @@ input[type="checkbox"] {
 }
 
 /* ==========================================================================
-   10. Dialog, Toast & Popover Transitions
+   12. Dialog, Toast & Popover Transitions
    ========================================================================== */
 
 @keyframes v15-pop-in {
@@ -1622,10 +2308,15 @@ input[type="checkbox"] {
 }
 
 /* ==========================================================================
-   11. Responsive Compatibility (1440x900 & 1060x700 Minimum Desktop)
+   13. Responsive Compatibility (1440x900 & 1060x700 Minimum Desktop)
    ========================================================================== */
 
 @media (max-width: 1200px) {
+  .sidebar nav button.active::before {
+    top: 10px;
+    bottom: 10px;
+  }
+
   .sidebar .service {
     padding: 12px 8px;
     align-items: center;
@@ -1644,8 +2335,8 @@ input[type="checkbox"] {
   }
 
   .engine-pill {
-    width: 34px;
-    min-height: 28px;
+    width: 36px;
+    min-height: 30px;
     padding: 0;
     justify-content: center;
   }
@@ -1654,6 +2345,11 @@ input[type="checkbox"] {
     display: block;
     width: 9px;
     height: 9px;
+  }
+
+  .workflow-footer {
+    margin: 10px -20px 0;
+    padding: 8px 20px;
   }
 
   .preview-selected {
@@ -1667,15 +2363,43 @@ input[type="checkbox"] {
   }
 
   .preview-header {
-    padding: 8px 12px;
+    padding: 9px 12px;
   }
 
   .preview-tools {
-    padding: 7px 12px;
+    padding: 8px 12px;
   }
 }
 
 @media (max-height: 780px) {
+  .workflow-steps {
+    margin-bottom: 10px;
+    padding: 3px;
+  }
+
+  .workflow-step {
+    min-height: 34px;
+    padding: 5px 9px;
+  }
+
+  .workflow-footer {
+    min-height: 52px;
+    margin-top: 8px;
+    padding-top: 7px;
+    padding-bottom: 7px;
+  }
+
+  .v15-engine-panel {
+    margin-top: 12px;
+    padding: 11px 12px 10px;
+    gap: 8px;
+  }
+
+  .v15-seg-card {
+    min-height: 48px;
+    padding: 6px 9px;
+  }
+
   .queue-page .page-heading {
     margin-bottom: 10px;
   }
@@ -1702,7 +2426,7 @@ input[type="checkbox"] {
   }
 
   .preview-header {
-    padding: 7px 12px;
+    padding: 8px 12px;
   }
 
   .preview-selected {
@@ -1714,7 +2438,7 @@ input[type="checkbox"] {
   }
 
   #preview-content {
-    padding: 8px 10px;
+    padding: 9px 10px;
   }
 }
 
@@ -1741,7 +2465,7 @@ input[type="checkbox"] {
 }
 
 /* ==========================================================================
-   12. Reduced Motion Accessibility
+   14. Reduced Motion Accessibility
    ========================================================================== */
 
 @media (prefers-reduced-motion: reduce) {
