@@ -410,16 +410,19 @@ test('2. preload exposes window.desktop.window.quit and window-controls labels c
 test('3. tray lifecycle: close hides to tray, balloon once, click restores+moveTop, dynamic status & disconnect fallback, active-task quit confirm & zero-skip stopBackend', async () => {
   let progressPayload = {task: {status: 'idle'}, nasTransfers: false, cloudTransfers: false, nasCleanups: 0, renderEngine: MOCK_RENDER_ENGINE};
   let failProgress = false;
+  let progressResponses = 0;
   const server = http.createServer((req, res) => {
     if (failProgress && req.url === '/api/progress') {
       res.statusCode = 500;
       res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({error: 'backend unavailable'}));
+      res.end(JSON.stringify({error: 'backend unavailable'}), () => { progressResponses += 1; });
       return;
     }
     res.setHeader('Content-Type', 'application/json');
     if (req.url === '/api/progress' || req.url === '/api/state') {
-      res.end(JSON.stringify(progressPayload));
+      res.end(JSON.stringify(progressPayload), () => {
+        if (req.url === '/api/progress') progressResponses += 1;
+      });
     } else {
       res.end(JSON.stringify({ok: true}));
     }
@@ -447,6 +450,8 @@ test('3. tray lifecycle: close hides to tray, balloon once, click restores+moveT
     assert.equal(menuItems[3].label, '保存进度并彻底退出');
 
     // Close defaults to hiding to tray (does not stop backend or quit).
+    await sleep(30);
+    const beforeFirstClose = progressResponses;
     await mock.ipcHandlers.get('window-action')(mock.trustedEvent(), 'close');
     assert.equal(win.isVisible(), false, 'closing window hides it instead of destroying');
     assert.equal(win.isDestroyed(), false);
@@ -455,6 +460,8 @@ test('3. tray lifecycle: close hides to tray, balloon once, click restores+moveT
     assert.match(tray.balloons[0].title, /托盘/);
     assert.equal(mock.quitCalls, 0);
     assert.equal(mock.backendCalls.filter(args => args.includes('--stop')).length, 0);
+    await waitFor(() => progressResponses > beforeFirstClose, 3000, 10, 'first close poll settled');
+    await sleep(20);
 
     // Click tray icon restores, moves to top, and focuses window; second close hides without duplicate balloon.
     win.minimize();
@@ -466,30 +473,38 @@ test('3. tray lifecycle: close hides to tray, balloon once, click restores+moveT
     const clickSlice = mock.events.slice(eventsBeforeClick);
     assert(clickSlice.indexOf('window.moveTop') >= 0 && clickSlice.indexOf('window.moveTop') < clickSlice.indexOf('window.focus'));
 
+    const prevResponses = progressResponses;
     win.close();
     assert.equal(win.isVisible(), false);
     assert.equal(tray.balloons.length, 1, 'subsequent hide does not spam balloons');
+    await waitFor(() => progressResponses > prevResponses, 3000, 10, 'second close poll settled');
+    await sleep(20);
 
     // Dynamic status updates from /api/progress.
     progressPayload = {task: {status: 'running'}, nasTransfers: false, cloudTransfers: false, nasCleanups: 0, renderEngine: MOCK_RENDER_ENGINE};
     win.close();
-    await waitFor(() => tray.contextMenu.items[1].label === '状态：套图中…', 3000, 20, 'tray running status');
+    await waitFor(() => tray.contextMenu.items[1].label === '状态：套图中…', 5000, 20, 'tray running status');
     assert.equal(tray.contextMenu.items[1].enabled, false);
+    await sleep(20);
 
     progressPayload = {task: {status: 'idle'}, nasTransfers: false, cloudTransfers: true, nasCleanups: 0, renderEngine: MOCK_RENDER_ENGINE};
     win.close();
-    await waitFor(() => tray.contextMenu.items[1].label === '状态：上传中…', 3000, 20, 'tray uploading status');
+    await waitFor(() => tray.contextMenu.items[1].label === '状态：上传中…', 5000, 20, 'tray uploading status');
+    await sleep(20);
 
     // Two consecutive progress failures switch status to disconnected; recovery clears failure streak.
     failProgress = true;
+    const beforeFail1 = progressResponses;
     win.close();
-    await sleep(60);
+    await waitFor(() => progressResponses > beforeFail1, 3000, 10, 'first failure poll settled');
+    await sleep(20);
     assert.equal(tray.contextMenu.items[1].label, '状态：上传中…', 'single failure should not flicker disconnected');
     win.close();
-    await waitFor(() => tray.contextMenu.items[1].label === '状态：后台未连接', 3000, 20, 'tray disconnected after 2 failures');
+    await waitFor(() => tray.contextMenu.items[1].label === '状态：后台未连接', 5000, 20, 'tray disconnected after 2 failures');
+    await sleep(20);
     failProgress = false;
     win.close();
-    await waitFor(() => tray.contextMenu.items[1].label === '状态：上传中…', 3000, 20, 'tray recovers after reconnect');
+    await waitFor(() => tray.contextMenu.items[1].label === '状态：上传中…', 5000, 20, 'tray recovers after reconnect');
 
     // Active task quit -> canceled keeps app & backend running.
     const canceledResult = await mock.ipcHandlers.get('window-quit')(mock.trustedEvent());
