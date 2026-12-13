@@ -480,7 +480,7 @@ class CloudExports:
             first.setdefault((row['template'], row['source']), number)
         slots = [len(scenes) for _, scenes in plan['scene_numbers']]
 
-        def product(index, directory, key, record, *, reused=False):
+        def product(index, directory, key, record, *, reused=False, repaired=None):
             if directory is None or root not in directory.parents or directory.resolve() != directory:
                 raise ValueError('成品目录与本批保存位置不符')
             names = record['outputs']
@@ -497,7 +497,7 @@ class CloudExports:
             state_dir = directory if plan['flat_plans'] is None else directory / '.套图批次' / str(index + 1)
             owned = self.service.batch_cleanup.owned_ids(entry, directory, state_dir, key, record)
             entries = ledger.product(record, names, rows, reused=reused, local_root=directory, published_ids=owned,
-                                     numbers=range(start, start + len(names)))
+                                     numbers=range(start, start + len(names)), repaired=repaired)
             stream.product(entries)
 
         self.service.run_local_batch(plan, on_product=product)
@@ -917,37 +917,37 @@ class CloudExports:
             counts = job.get('groupSetCounts', [job['groupSetCount']] * len(job['groupImageCounts']))
             delivered['groupConfirmed'] = [dict(confirmed=total, completeSets=count, partialSets=0)
                                            for total, count in zip(job['groupImageCounts'], counts)]
-        refresh_queue_id = job.get('queueId') if job.get('refreshContractResults') else None
 
-        def flush_contract_manifest(final_workbook):
-            if not refresh_queue_id:
-                return
+        def commit_ready(final_workbook, extra_updates):
             with self.service.lock:
-                qjob = next((j for j in self.service.queue.jobs
-                             if j['id'] == refresh_queue_id and j.get('contract')), None)
-                qstatus = qjob['status'] if qjob else None
-            if qstatus == 'done':
-                import batch_contract
-                try:
-                    batch_contract.write_results_manifest(
-                        self.service,
-                        refresh_queue_id,
-                        assume_upload='ready',
-                        assume_workbook=final_workbook,
-                        assume_confirmed=len(batch['rows']),
-                        assume_message='',
-                    )
-                except OSError as exc:
-                    raise PermissionError(f'批次结果清单 results.json 写入失败，请解除占用后重试：{exc}') from exc
+                live_job = self.jobs[ident]
+                refresh_queue_id = live_job.get('queueId') if live_job.get('refreshContractResults') else None
+                if refresh_queue_id:
+                    qjob = next((j for j in self.service.queue.jobs
+                                 if j['id'] == refresh_queue_id and j.get('contract')), None)
+                    if qjob and qjob['status'] == 'done':
+                        import batch_contract
+                        try:
+                            batch_contract.write_results_manifest(
+                                self.service,
+                                refresh_queue_id,
+                                assume_upload='ready',
+                                assume_workbook=final_workbook,
+                                assume_confirmed=len(batch['rows']),
+                                assume_message='',
+                            )
+                        except OSError as exc:
+                            self.update(ident, deliveryStage='manifest', persist=False)
+                            raise PermissionError(f'批次结果清单 results.json 写入失败，请解除占用后重试：{exc}') from exc
+                self.update(ident, **extra_updates, **delivered)
 
         if batch.get('skip_excel_export'):
             items, _links = receipt_links(folder, batch, self.api)
             raw = json.dumps(dict(exportId=batch['exportId'], items=items), ensure_ascii=False).encode()
-            flush_contract_manifest(None)
             if 'localOutput' in batch:
-                self.update(ident, workbookPath=None, **delivered)
+                commit_ready(None, {'workbookPath': None})
             else:
-                self.update(ident, workbookPath=None, cleanup='pending', **delivered)
+                commit_ready(None, {'workbookPath': None, 'cleanup': 'pending'})
                 self._start_cleanup(ident, folder, batch, raw)
             return
         if 'localOutput' in batch:
@@ -955,12 +955,10 @@ class CloudExports:
             if Path(batch['localOutput']) not in destination.parents:
                 raise ValueError('本批 Excel 的保存位置无效')
             self._assemble_with_retry(folder, batch, destination)
-            flush_contract_manifest(str(destination))
-            self.update(ident, **delivered)
+            commit_ready(str(destination), {})
             return
         raw = self._assemble_with_retry(folder, batch)
-        flush_contract_manifest(str(folder / '产品图片链接.xlsx'))
-        self.update(ident, cleanup='pending', **delivered)
+        commit_ready(str(folder / '产品图片链接.xlsx'), {'cleanup': 'pending'})
         self._start_cleanup(ident, folder, batch, raw)
 
     def hold(self, ident):

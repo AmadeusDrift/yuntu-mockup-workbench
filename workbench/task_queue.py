@@ -145,6 +145,7 @@ class TaskQueue:
                     index = next(i for i, j in enumerate(jobs) if j['id'] == ident)
                     recovered = dict(job, status='done', message='')
                     recovered.pop('results_write_pending', None)
+                    recovered.pop('results_refresh_required', None)
                     recovered.pop('plan', None)
                     jobs[index] = recovered
                     self._commit(jobs)
@@ -278,25 +279,43 @@ class TaskQueue:
                 job['contract_progress'] = {k: progress[k] for k in
                                             ('task_id', 'rendered_count', 'rendered_sets', 'failed_count', 'failed_set_count')
                                             if k in progress}
-            if job.get('contract') and status == 'done' and 'plan' in job:
+            if job.get('contract') and status in ('done', 'partial', 'failed') and 'plan' in job:
                 import batch_contract
                 check = batch_contract.verify_completed_batch(
-                    self.service, job['plan'], require_local_files=not job.get('exportId')
+                    self.service, job['plan'],
+                    require_local_files=not job.get('exportId'),
+                    missing_error=message if status == 'failed' and message else None,
                 )
-                if not check['ok']:
+                if status == 'done' and not check['ok']:
                     status = 'partial' if check['rendered_sets'] else 'failed'
                     message = '成品文件或产品账本不完整，请重试恢复：' + '；'.join(check['reasons'][:3])
                     job['status'] = status
                     job['message'] = message
+                    job['results_refresh_required'] = True
                     job['contract_progress'] = dict(
                         task_id=task['task_id'],
                         rendered_count=check['rendered_count'],
                         rendered_sets=check['rendered_sets'],
                         failed_count=check['failed_count'],
                         failed_set_count=check['failed_set_count'],
+                        verified=True,
                     )
-            should_write_manifest = bool(job.get('contract') and status == 'done'
-                                         and (task.get('failed_only') or previous.get('results_write_pending')))
+                elif status in ('partial', 'failed'):
+                    if task.get('failed_only'):
+                        job['results_refresh_required'] = True
+                    job['contract_progress'] = dict(
+                        task_id=task['task_id'],
+                        rendered_count=check['rendered_count'],
+                        rendered_sets=check['rendered_sets'],
+                        failed_count=check['failed_count'],
+                        failed_set_count=check['failed_set_count'],
+                        verified=True,
+                    )
+            should_write_manifest = bool(
+                job.get('contract') and status == 'done'
+                and (task.get('failed_only') or previous.get('results_write_pending')
+                     or previous.get('results_refresh_required'))
+            )
             if should_write_manifest:
                 if job.get('cloudId'):
                     cloud_job = self.service.cloud.jobs.get(job['cloudId'])
@@ -324,6 +343,7 @@ class TaskQueue:
             if job.get('exportId') and job['results']:
                 job['output'] = job['results'][-1]
             if status == 'done':
+                job.pop('results_refresh_required', None)
                 del job['plan']
             jobs[index] = job
             try:

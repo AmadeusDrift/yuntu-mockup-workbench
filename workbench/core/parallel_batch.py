@@ -39,7 +39,7 @@ def input_snapshot(folder,extensions,limit,exclude=None,legacy=False):
     rows=[(path,*signature(path)) for path in paths]
     return rows[:limit] if limit else rows
 
-def prepare_product(renderer,source,local_dir,settings,expected_signature, *, expected_digest=None):
+def prepare_product(renderer,source,local_dir,settings,expected_signature, *, expected_digest=None, scene_indices=None):
     """Workers only write their own local input/output cache, never the batch."""
     source=Path(source)
     from artwork_selection import for_source
@@ -60,7 +60,11 @@ def prepare_product(renderer,source,local_dir,settings,expected_signature, *, ex
         if expected_digest is not None and sha256(local_input) != expected_digest:
             raise ValueError(f'印花 SHA-256 已变化：{source}')
         files=[]
-        for index,(_,image) in enumerate(renderer.render(local_input,settings),1):
+        target_indices = list(range(len(renderer.data['scenes']))) if scene_indices is None else list(scene_indices)
+        render_iter = (renderer.render(local_input, settings) if scene_indices is None
+                       else renderer.render(local_input, settings, scene_indices=target_indices))
+        for scene_idx, (_, image) in zip(target_indices, render_iter):
+            index = scene_idx + 1
             path=job/f'render_{index:02d}.{settings["format"]}'
             size=image.size
             try:
@@ -93,13 +97,15 @@ def prepare_product(renderer,source,local_dir,settings,expected_signature, *, ex
                     raise ValueError('刚生成的场景图片无法解码，未发布本套成品。') from exc
                 files.append({'index':index,'path':path,'bytes':path.stat().st_size,'sha256':sha256(path)})
             finally: image.close()
-        if len(files)!=len(renderer.data['scenes']): raise ValueError('生成的场景张数不完整')
+        if len(files)!=len(target_indices): raise ValueError('生成的场景张数不完整')
         if signature(source) != initial: raise ValueError('处理期间原图发生变化，请新建批次。')
         if local_input.is_dir():
             for child in local_input.iterdir():child.unlink()
             local_input.rmdir()
         else:local_input.unlink()
         prepared = {'dir':job,'files':files,'format':settings['format']}
+        if scene_indices is not None:
+            prepared['partial_indices'] = set(target_indices)
         if expected_signature is None:
             prepared['repaired_input'] = list(initial)
         return prepared
@@ -160,6 +166,35 @@ def publish_missing(stage_file, target, file):
     else:
         os.link(stage_file, target)
 
+def _missing_scene_indices(dest, record, expected, naming):
+    """Return 0-based scene indices whose outputs are missing or hash-mismatched for a prior product."""
+    if not record or record.get('status') != '成功' or len(record.get('outputs', ())) != expected:
+        return None
+    sizes = record.get('sizes', {})
+    hashes = record.get('sha256', {})
+    if not sizes or not hashes:
+        return None
+    missing = []
+    dest_resolved = dest.resolve()
+    for idx, relative in enumerate(record['outputs']):
+        path = dest / relative
+        try:
+            if (Path(relative).is_absolute() or path.is_symlink()
+                    or dest_resolved not in path.resolve().parents or not path.is_file()):
+                missing.append(idx)
+                continue
+            stat = path.stat()
+            expected_size = sizes.get(relative)
+            expected_hash = hashes.get(relative)
+            if (expected_size is not None and stat.st_size != expected_size) or not expected_hash or sha256(path) != expected_hash:
+                missing.append(idx)
+        except OSError:
+            missing.append(idx)
+    if not missing or len(missing) == expected:
+        return None
+    return missing
+
+
 def publish_product(prepared,dest,source_name,record_before,journal,state,safe_name,naming=None):
     """Upload a complete local set; atomically expose a new SKU directory."""
     stem=naming['folder'] if naming else safe_name(Path(source_name).stem);product=dest/stem
@@ -183,12 +218,49 @@ def publish_product(prepared,dest,source_name,record_before,journal,state,safe_n
             raise ValueError('产品目录含非本批次预期的文件，未覆盖，请检查后继续。')
     stage=Path(tempfile.mkdtemp(prefix='.upload_',dir=str(dest)))
     try:
-        for file,name in zip(prepared['files'],names): copy_validated(file,stage/name)
-        outputs=[str(Path(stem)/name) for name in names]
+        by_index = {file['index']: file for file in prepared['files']}
+        outputs = [str(Path(stem) / name) for name in names]
+        resolved_files = []
+        stage_names = []
+        repaired_outputs = set()
+        for scene_idx, (name, rel) in enumerate(zip(names, outputs), 1):
+            file = by_index.get(scene_idx)
+            target = product / name
+            if file is not None:
+                # Preserve any already-intact sibling file on disk with matching hash (keep inode/mtime).
+                if (product.exists() and target.is_file() and not target.is_symlink()
+                        and 'repaired_input' not in prepared
+                        and target.stat().st_size == file['bytes']
+                        and sha256(target) == file['sha256']):
+                    info = target.stat()
+                    kept = dict(file, local_id=[str(info.st_dev), str(info.st_ino), info.st_size, info.st_mtime_ns])
+                    resolved_files.append(kept)
+                    continue
+                copy_validated(file, stage / name)
+                stage_names.append((name, rel, file))
+                resolved_files.append(file)
+                if product.exists() and record_before.get('status') == '成功':
+                    repaired_outputs.add(rel)
+            else:
+                if (not target.is_file() or target.is_symlink()
+                        or dest.resolve() not in target.resolve().parents):
+                    raise ValueError(f'完好兄弟成品文件缺失，请重新重试：{name}')
+                expected_hash = record_before.get('sha256', {}).get(rel)
+                expected_size = record_before.get('sizes', {}).get(rel)
+                info = target.stat()
+                if not expected_hash or info.st_size != expected_size or sha256(target) != expected_hash:
+                    raise ValueError(f'完好兄弟成品校验失败，请重新重试：{name}')
+                resolved_files.append({
+                    'index': scene_idx,
+                    'bytes': info.st_size,
+                    'sha256': expected_hash,
+                    'local_id': [str(info.st_dev), str(info.st_ino), info.st_size, info.st_mtime_ns],
+                })
         record={'status':'成功','count':len(names),'outputs':outputs,
-                'sizes':{rel:file['bytes'] for rel,file in zip(outputs,prepared['files'])},
-                'sha256':{rel:file['sha256'] for rel,file in zip(outputs,prepared['files'])}}
-        seal_product(prepared, dest, dest, source_name, record)
+                'sizes':{rel:file['bytes'] for rel,file in zip(outputs,resolved_files)},
+                'sha256':{rel:file['sha256'] for rel,file in zip(outputs,resolved_files)}}
+        prepared_for_seal = dict(prepared, files=resolved_files)
+        seal_product(prepared_for_seal, dest, dest, source_name, record)
         if 'repaired_input' in prepared:
             record['input_signature'] = prepared['repaired_input']
         elif record_before.get('input_signature'):
@@ -204,15 +276,18 @@ def publish_product(prepared,dest,source_name,record_before,journal,state,safe_n
         if not product.exists():
             os.rename(stage,product)
         elif 'repaired_input' in prepared:
-            for name, file in zip(names, prepared['files']):
+            for name, _rel, file in stage_names:
                 publish_missing(stage / name, product / name, file)
         else:
-            # Regenerate only the expected files of an incomplete prior SKU.
-            for name in names: os.replace(stage/name,product/name)
+            # Regenerate only the missing/mismatched files without touching intact siblings.
+            for name, _rel, _file in stage_names:
+                os.replace(stage / name, product / name)
             stage.rmdir()
         if 'repaired_input' in prepared:
             append_record(journal, source_name, record)
         state['records'][source_name]=record
+        if repaired_outputs:
+            prepared['repaired_outputs'] = repaired_outputs
         return record
     finally:
         remove_upload(stage,dest)
@@ -498,7 +573,10 @@ def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=No
                                 completed+=1;progress(completed,len(work_files),key,'已完成，跳过',str(dest));continue
                             digest = {'expected_digest': explicit_output['digests'][key]} if explicit_output else {}
                             expected_signature = None if failed_only else old.get('input_signature', (size, mtime))
-                            job=pool.submit(prepare_product,renderer,path,local_root,settings,expected_signature,**digest)
+                            missing_scenes = (None if failed_only or output is not None
+                                              else _missing_scene_indices(dest, old, expected, plans[key]))
+                            scene_kwargs = {'scene_indices': missing_scenes} if missing_scenes is not None else {}
+                            job=pool.submit(prepare_product,renderer,path,local_root,settings,expected_signature,**digest,**scene_kwargs)
                             pending[job]=(path,old)
                         if not pending:
                             if control.stop.is_set(): break
@@ -526,10 +604,14 @@ def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=No
                                 append_record(journal,key,record);state['records'][key]=record
                             finally:
                                 if prepared is not None: remove_local_job(prepared['dir'],local_root)
+                            repaired_outputs = prepared.get('repaired_outputs') if prepared is not None else None
                             if explicit_output:
                                 explicit_output['on_result'](key, record)
                             if on_product and record['status'] == '成功':
-                                on_product(key, record)
+                                if repaired_outputs:
+                                    on_product(key, record, repaired=repaired_outputs)
+                                else:
+                                    on_product(key, record)
                             writer.writerow([key,record['status'],record.get('count',0),record.get('error','')]);csv_stream.flush()
                             completed+=1;progress(completed,len(work_files),key,record['status'],str(dest))
             except BaseException:

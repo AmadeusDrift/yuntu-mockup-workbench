@@ -121,7 +121,8 @@ function progressView(state, selection, esc) {
   const isLive=j=>j.exportId===task.cloudExportId || j.live;
   const renderState=j=>isLive(j)&&['paused','stopping'].includes(task.status)?task.status:j.render;
   const isExcelBlocked=j=>j.upload==='failed'&&j.deliveryStage==='excel';
-  const isExporting=j=>j.upload==='assembling'||isExcelBlocked(j);
+  const isManifestBlocked=j=>j.upload==='failed'&&j.deliveryStage==='manifest';
+  const isExporting=j=>j.upload==='assembling'||isExcelBlocked(j)||isManifestBlocked(j);
   const pendingCount=j=>Math.max(0,(j.generated||0)-(j.confirmed||0));
   const stamp=j=>j.created?dateTime.format(j.created*1000):j.archiveDate||'';
   const canStart=j=>j.upload==='waiting'&&j.generated&&['running','complete'].includes(j.render)&&j!==active&&!positions.has(j.exportId);
@@ -141,6 +142,7 @@ function progressView(state, selection, esc) {
     if(j.render==='queued')return pendingRenders.includes(j.exportId)?'等待套图 · 第 '+(pendingRenders.indexOf(j.exportId)+1)+' 位':'准备套图';
     if(j.local||['queued','interrupted'].includes(j.render))return renderLabels[renderState(j)]||'等待套图';
     if(j.upload==='ready')return j.skipExcelExport?'图链已就绪':'Excel 已就绪';
+    if(isManifestBlocked(j))return '结果清单写入失败 · 待重试';
     if(isExcelBlocked(j))return /占用/.test(j.message||'')?'Excel 被占用 · 待重试':'Excel 待重新生成';
     if(isExporting(j))return j.skipExcelExport?'正在校验图链':'正在生成 Excel';
     if(j.upload==='waiting'&&!j.generated&&j.render==='running')return renderLabels[renderState(j)];
@@ -149,6 +151,13 @@ function progressView(state, selection, esc) {
   const btn=(action,title,primary=false)=>'<button'+(primary?' class="primary"':'')+' data-transfer-action="'+action+'" data-id="'+esc(selected.exportId)+'">'+title+'</button>';
   function buildNotice(j, context, draining){
     const rState=renderState(j);
+    if(isManifestBlocked(j)){
+      return {
+        tone:'warning',
+        title:'结果清单写入失败，可一键重试',
+        body:j.message||'批次结果清单 results.json 写入失败，请解除文件占用后点击「重试写入清单」，已上传的云图无需重新传输。'
+      };
+    }
     if(isExcelBlocked(j)){
       const locked=/占用/.test(j.message||'');
       return {
@@ -218,14 +227,14 @@ function progressView(state, selection, esc) {
       if(j.upload==='ready'&&!j.skipExcelExport)actions+=btn('open','打开本批 Excel',true);
       if(draining)context='正在保存上传断点，保存完成后可继续。';
       if(!draining&&['paused','interrupted','failed','retrying'].includes(j.upload))actions+=btn('retry',
-        j.render==='interrupted'?'继续套图和上传':isExcelBlocked(j)?'仅重新生成表格':isExporting(j)?'重试生成 Excel':j.upload==='retrying'?'立即重试':'继续上传',true);
+        j.render==='interrupted'?'继续套图和上传':isManifestBlocked(j)?'重试写入清单':isExcelBlocked(j)?'仅重新生成表格':isExporting(j)?'重试生成 Excel':j.upload==='retrying'?'立即重试':'继续上传',true);
       if(!position&&(j===active&&['running','waiting'].includes(j.upload)||j.upload==='retrying'))actions+=btn('pause','暂停上传');
       for(const path of (j.resultDirectories||[]))actions+='<button data-result-path="'+esc(path)+'">打开成品目录 · '+esc(path.split(/[\\/]/).at(-1))+'</button>';
     }else if(j.render==='complete')actions+='<button data-result-path="'+esc(j.output)+'">打开输出文件夹</button>';
     if(j===rendering&&['running','paused'].includes(task.status))actions+=btn(task.status==='paused'?'resume-render':'pause-render',task.status==='paused'?'继续套图':'暂停套图');
     const renderLabel=renderLabels[rState]||'等待套图';
     const pending=pendingCount(j);
-    const delivery=j.skipExcelExport
+    const delivery=isManifestBlocked(j)?'结果清单写入失败，等待重试':j.skipExcelExport
       ?(j.upload==='ready'?'已跳过 Excel（图链回执已就绪）':j.upload==='assembling'?'正在校验图链回执':'已配置跳过生成 Excel')
       :(j.upload==='ready'?'Excel 已就绪':j.upload==='assembling'?'正在生成 Excel':isExcelBlocked(j)?'表格被占用，等待重新生成':isExporting(j)?'出表待重试':'云图确认全部图片后自动生成');
     const output=(j.upload==='ready'&&j.workbookPath)||j.output||[j.operatorId,j.groupLabel,j.archiveDate].filter(Boolean).join(' · ');
@@ -255,7 +264,7 @@ function progressView(state, selection, esc) {
       count=j.confirmed===j.imageCount?total+' 张已确认'
         :'生成 '+formatCount(j.generated)+' / '+total+' · 确认 '+formatCount(j.confirmed)+' / '+total;
     }
-    const tone=isExcelBlocked(j)||j.upload==='retrying'?'warning'
+    const tone=isExcelBlocked(j)||isManifestBlocked(j)||j.upload==='retrying'?'warning'
       :j.upload==='failed'||['failed','interrupted'].includes(j.render)?'attention'
       :j.upload==='ready'||(j.local&&j.render==='complete')?'ready'
       :j===active||j===rendering?'live':'normal';

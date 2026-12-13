@@ -279,78 +279,139 @@ def _batch_directory(service, batch_id):
     return service.root / 'automation-batches' / batch_id
 
 
-def _product_files_present(files, expected_len):
-    if not isinstance(files, list) or len(files) != expected_len:
-        return False
-    for entry in files:
-        if not isinstance(entry, dict) or not entry.get('sha256'):
-            return False
-        local_path = entry.get('local_path')
-        if local_path is not None:
-            try:
-                if not Path(local_path).is_file():
-                    return False
-            except OSError:
-                return False
-    return True
-
-
-def verify_completed_batch(service, plan, *, require_local_files=True):
+def _inspect_product(service, folder, product, product_rows, *, require_local_files=True,
+                     verify_hash=True, missing_error=None):
+    """Validate one product's ledger and deliverables, returning per-item states and summary counts."""
     import parallel_batch
+    first = product['number']
+    expected_len = len(product['files'])
+    sku = product['folder']
+    ledger_path = folder / 'products' / f'{first}.json'
+
+    def all_errored(error_text, reason_text):
+        entries = [dict(local_path=None, sha256=None, error=error_text) for _ in product_rows]
+        has_err = bool(error_text)
+        return dict(
+            items=entries,
+            rendered_count=0,
+            rendered_set=0,
+            failed_count=expected_len if has_err else 0,
+            failed_set=1 if has_err else 0,
+            reasons=[reason_text] if reason_text else [],
+        )
+
+    try:
+        with service.lock:
+            result = _read(ledger_path)
+    except FileNotFoundError:
+        reason = f'缺少产品账本 products/{first}.json（SKU {sku}）'
+        return all_errored(missing_error, reason)
+    except (OSError, ValueError, TypeError):
+        reason = f'产品账本损坏 products/{first}.json（SKU {sku}）'
+        return all_errored(reason, reason)
+
+    if not isinstance(result, dict):
+        reason = f'产品账本格式无效 products/{first}.json（SKU {sku}）'
+        return all_errored(reason, reason)
+
+    raw_error = result.get('error')
+    if raw_error is not None and not isinstance(raw_error, str):
+        reason = f'产品账本错误字段无效 products/{first}.json（SKU {sku}）'
+        return all_errored(reason, reason)
+    if raw_error:
+        return all_errored(raw_error, f'产品渲染失败（SKU {sku}）：{raw_error}')
+
+    files = result.get('files')
+    if not isinstance(files, list) or len(files) != expected_len:
+        reason = f'产品账本不完整 products/{first}.json（SKU {sku}）'
+        return all_errored(reason, reason)
+
+    entries = []
+    reasons = []
+    seen_paths = set()
+    rendered_count = 0
+    failed_count = 0
+    for row, entry in zip(product_rows, files):
+        expected_rel = row['file']
+        expected_parts = Path(expected_rel).parts
+        item_error = None
+        if not isinstance(entry, dict):
+            item_error = f'产品账本条目无效 products/{first}.json（SKU {sku}）'
+        elif not isinstance(entry.get('sha256'), str) or not entry['sha256']:
+            item_error = f'产品账本缺少校验值 products/{first}.json（SKU {sku}）'
+        elif 'slot' in entry and entry['slot'] != row['slot']:
+            item_error = f'产品账本图位不匹配（期望 slot {row["slot"]}，实际 {entry["slot"]}）'
+        elif 'scene_id' in entry and entry['scene_id'] != row['scene_id']:
+            item_error = f'产品账本场景不匹配（期望 {row["scene_id"]}，实际 {entry["scene_id"]}）'
+        elif 'relative_path' in entry and entry['relative_path'] != expected_rel:
+            item_error = f'产品账本路径不匹配（期望 {expected_rel}，实际 {entry["relative_path"]}）'
+        else:
+            local_path = entry.get('local_path')
+            if local_path is None:
+                if require_local_files:
+                    item_error = f'产品账本缺少本地路径 products/{first}.json（SKU {sku}）'
+            elif not isinstance(local_path, str) or not local_path:
+                item_error = f'产品账本本地路径无效 products/{first}.json（SKU {sku}）'
+            else:
+                target = Path(local_path)
+                tail = target.parts[-len(expected_parts):]
+                norm_key = str(target).casefold()
+                if len(tail) != len(expected_parts) or tuple(p.casefold() for p in tail) != tuple(p.casefold() for p in expected_parts):
+                    item_error = f'产品账本文件与目标图位不匹配（期望 {expected_rel}，实际 {target.name}）'
+                elif norm_key in seen_paths:
+                    item_error = f'产品账本存在重复文件路径：{target.name}'
+                else:
+                    seen_paths.add(norm_key)
+                    try:
+                        if not target.is_file() or target.is_symlink():
+                            item_error = f'已成功成品文件缺失：{target.name}（SKU {sku}）'
+                        elif verify_hash and parallel_batch.sha256(target) != entry['sha256']:
+                            item_error = f'已成功成品文件校验失败：{target.name}（SKU {sku}）'
+                    except OSError:
+                        item_error = f'已成功成品文件无法读取：{target.name}（SKU {sku}）'
+        if item_error:
+            entries.append(dict(local_path=None, sha256=None, error=item_error))
+            reasons.append(item_error)
+            failed_count += 1
+        else:
+            entries.append(dict(local_path=entry.get('local_path'), sha256=entry['sha256'], error=None))
+            rendered_count += 1
+
+    return dict(
+        items=entries,
+        rendered_count=rendered_count,
+        rendered_set=1 if rendered_count == expected_len and failed_count == 0 else 0,
+        failed_count=failed_count,
+        failed_set=1 if failed_count > 0 else 0,
+        reasons=reasons,
+    )
+
+
+def verify_completed_batch(service, plan, *, require_local_files=True, missing_error=None):
     explicit = plan['explicit']
     batch_id = explicit['batch_id']
-    folder = _batch_directory(service, batch_id) / 'products'
+    rows = explicit['rows']
+    folder = _batch_directory(service, batch_id)
     rendered_count = rendered_sets = failed_count = failed_set_count = 0
     reasons = []
     for group in explicit['products']:
         for product in group.values():
-            number = product['number']
+            first = product['number']
             expected_len = len(product['files'])
             sku = product['folder']
-            try:
-                with service.lock:
-                    result = _read(folder / f'{number}.json')
-            except (FileNotFoundError, OSError, ValueError):
-                failed_count += expected_len
-                failed_set_count += 1
-                reasons.append(f'缺少产品账本 products/{number}.json（SKU {sku}）')
-                continue
-            files = result.get('files')
-            if result.get('error') or not isinstance(files, list) or len(files) != expected_len:
-                failed_count += expected_len
-                failed_set_count += 1
-                reasons.append(f'产品账本不完整 products/{number}.json（SKU {sku}）')
-                continue
-            product_ok = True
-            for entry in files:
-                if not isinstance(entry, dict) or not isinstance(entry.get('sha256'), str) or not entry['sha256']:
-                    product_ok = False
-                    reasons.append(f'产品账本缺少校验值 products/{number}.json（SKU {sku}）')
-                    break
-                local_path = entry.get('local_path')
-                if require_local_files:
-                    if not isinstance(local_path, str) or not local_path:
-                        product_ok = False
-                        reasons.append(f'产品账本缺少本地路径 products/{number}.json（SKU {sku}）')
-                        break
-                    target = Path(local_path)
-                    try:
-                        if not target.is_file() or parallel_batch.sha256(target) != entry['sha256']:
-                            product_ok = False
-                            reasons.append(f'已成功成品文件缺失或校验失败：{target.name}（SKU {sku}）')
-                            break
-                    except OSError:
-                        product_ok = False
-                        reasons.append(f'已成功成品文件无法读取：{target.name}（SKU {sku}）')
-                        break
-            if product_ok:
-                rendered_count += expected_len
-                rendered_sets += 1
-            else:
-                failed_count += expected_len
-                failed_set_count += 1
+            info = _inspect_product(
+                service, folder, product, rows[first - 1:first - 1 + expected_len],
+                require_local_files=require_local_files,
+                verify_hash=True,
+                missing_error=missing_error or f'缺少产品账本 products/{first}.json（SKU {sku}）',
+            )
+            rendered_count += info['rendered_count']
+            rendered_sets += info['rendered_set']
+            failed_count += info['failed_count']
+            failed_set_count += info['failed_set']
+            reasons.extend(info['reasons'])
     return dict(
-        ok=not reasons,
+        ok=not reasons and rendered_count == len(rows),
         reasons=reasons,
         rendered_count=rendered_count,
         rendered_sets=rendered_sets,
@@ -361,24 +422,29 @@ def verify_completed_batch(service, plan, *, require_local_files=True):
 
 def init_retry_progress(service, plan):
     explicit = plan['explicit']
-    folder = _batch_directory(service, explicit['batch_id']) / 'products'
+    rows = explicit['rows']
+    folder = _batch_directory(service, explicit['batch_id'])
+    require_local = explicit['mode'] in ('local', 'cloud')
     states = {}
     rendered_count = rendered_sets = failed_count = failed_set_count = 0
     for group in explicit['products']:
         for product in group.values():
-            number = product['number']
+            first = product['number']
             size = len(product['files'])
-            try:
-                result = _read(folder / f'{number}.json')
-            except (FileNotFoundError, OSError, ValueError):
-                result = None
-            if result and not result.get('error') and _product_files_present(result.get('files'), size):
-                states[number] = ('ok', size)
+            info = _inspect_product(
+                service, folder, product, rows[first - 1:first - 1 + size],
+                require_local_files=require_local,
+                verify_hash=True,
+                missing_error=None,
+            )
+            if info['rendered_set']:
+                states[first] = ('ok', size)
                 rendered_count += size
                 rendered_sets += 1
-            elif result and result.get('error'):
-                states[number] = ('fail', size)
-                failed_count += size
+            elif info['failed_count']:
+                states[first] = ('fail', info['failed_count'], info['rendered_count'])
+                rendered_count += info['rendered_count']
+                failed_count += info['failed_count']
                 failed_set_count += 1
     with service.lock:
         service.task['contract_progress'] = dict(
@@ -394,38 +460,51 @@ def init_retry_progress(service, plan):
 def render_options(service, plan, index, directory, *, staged=False, retry_states=None):
     explicit = plan['explicit']
     products = explicit['products'][index]
+    rows = explicit['rows']
     folder = _batch_directory(service, explicit['batch_id']) / 'products'
     folder.mkdir(parents=True, exist_ok=True)
 
     def completed(key, record):
         root = directory()
         product = products[key]
+        first = product['number']
+        product_rows = rows[first - 1:first - 1 + len(product['files'])]
         result = dict(error=record.get('error', ''), files=[])
         for field in PASSTHROUGH_FIELDS:
             if field in product:
                 result[field] = product[field]
         if record['status'] == '成功':
-            result['files'] = [dict(local_path=str(root / name) if not staged else None,
-                                    sha256=record['sha256'][name]) for name in record['outputs']]
+            result['files'] = [
+                dict(
+                    local_path=str(root / name) if not staged else None,
+                    sha256=record['sha256'][name],
+                    slot=row['slot'],
+                    scene_id=row['scene_id'],
+                    relative_path=row['file'],
+                )
+                for name, row in zip(record['outputs'], product_rows)
+            ]
         with service.lock:
             # Windows readers cannot open a result during its atomic replacement.
-            engine.write_json(folder / f'{product["number"]}.json', result)
+            engine.write_json(folder / f'{first}.json', result)
             task_id = service.task['task_id']
             progress = service.task.get('contract_progress', {})
             if progress.get('task_id') != task_id:
                 progress = dict(task_id=task_id, rendered_count=0, rendered_sets=0, failed_count=0, failed_set_count=0)
                 service.task['contract_progress'] = progress
             if retry_states is not None:
-                prev = retry_states.get(product['number'])
+                prev = retry_states.get(first)
                 if prev is not None:
                     if prev[0] == 'ok':
                         progress['rendered_count'] -= prev[1]
                         progress['rendered_sets'] -= 1
                     elif prev[0] == 'fail':
                         progress['failed_count'] -= prev[1]
+                        if len(prev) > 2:
+                            progress['rendered_count'] -= prev[2]
                         progress['failed_set_count'] -= 1
-                new_state = ('ok', len(result['files'])) if result['files'] else ('fail', len(product['files']))
-                retry_states[product['number']] = new_state
+                new_state = ('ok', len(result['files'])) if result['files'] else ('fail', len(product['files']), 0)
+                retry_states[first] = new_state
                 if new_state[0] == 'ok':
                     progress['rendered_count'] += new_state[1]
                     progress['rendered_sets'] += 1
@@ -526,7 +605,8 @@ def _summary(service, job, offset, limit):
         complete = generated
         if 'cloudId' in job:
             upload = cloud.get('upload', 'waiting')
-            generated = max(generated, cloud.get('generated', 0))
+            if not (render in ('partial', 'failed') and live.get('verified')):
+                generated = max(generated, cloud.get('generated', 0))
             done_sets, complete = cloud.get('completeSets', 0), cloud.get('confirmed', 0)
             confirmed, message = complete, cloud.get('message', '')
             if upload == 'ready':
@@ -541,7 +621,7 @@ def _summary(service, job, offset, limit):
         status = _status(render, upload)
         failed_count = live.get('failed_count', 0)
         failed_sets = live.get('failed_set_count', 0)
-        if render == 'failed' and not generated and job['message']:
+        if render == 'failed' and not generated and not failed_count and job['message']:
             failed_count, failed_sets = image_count, set_count
         processed = task['progress'] if task and job['status'] == 'running' else set_count if render == 'done' else done_sets + failed_sets
     manifest = _batch_directory(service, batch_id) / 'results.json'
@@ -557,12 +637,17 @@ def _summary(service, job, offset, limit):
                 offset=offset, limit=limit, total=image_count, summary_only=True)
 
 
-def _build_batch_detail(service, job, *, assume_render=None, assume_upload=None,
+def _build_batch_detail(service, job, *, render_override=None, assume_render=None, assume_upload=None,
                         assume_workbook=_UNSET, assume_confirmed=None, assume_message=_UNSET):
     batch_id = job['id']
-    with service.lock:
-        task = service.task if service.task.get('queue_id') == batch_id else None
-        render = assume_render if assume_render is not None else _render_status(job, task)
+    if assume_render is not None:
+        render = assume_render
+    elif render_override is not None:
+        render = render_override
+    else:
+        with service.lock:
+            task = service.task if service.task.get('queue_id') == batch_id else None
+            render = _render_status(job, task)
     plan = _stored_plan(service, job['contract']['plan_id'])
     explicit = plan['explicit']
     rows = explicit['rows']
@@ -576,43 +661,36 @@ def _build_batch_detail(service, job, *, assume_render=None, assume_upload=None,
         confirmed = assume_confirmed
     items = []
     completed_sets = failed_sets = 0
+    require_local = explicit['mode'] in ('local', 'cloud')
     for group in explicit['products']:
         for product in group.values():
             first = product['number']
             expected_len = len(product['files'])
-            try:
-                with service.lock:
-                    result = _read(folder / 'products' / f'{first}.json')
-            except FileNotFoundError:
-                result = dict(error=job['message'] if job['status'] == 'failed' else '', files=[])
-            product_files = result.get('files') if isinstance(result.get('files'), list) and len(result.get('files')) == expected_len else []
+            sku = product['folder']
+            product_rows = rows[first - 1:first - 1 + expected_len]
+            missing_err = None
+            if job['status'] in ('partial', 'failed'):
+                missing_err = job['message'] if job['status'] == 'failed' and job['message'] else f'缺少产品账本 products/{first}.json（SKU {sku}）'
+            info = _inspect_product(
+                service, folder, product, product_rows,
+                require_local_files=require_local,
+                verify_hash=True,
+                missing_error=missing_err,
+            )
             product_items = []
-            product_has_error = bool(result.get('error'))
-            for offset_in_product, row in enumerate(rows[first-1:first-1+expected_len]):
-                file = dict(product_files[offset_in_product]) if product_files else dict(local_path=None, sha256=None)
-                file_error = result.get('error') or None
-                local_path = file.get('local_path')
-                if local_path is not None:
-                    try:
-                        if not Path(local_path).is_file():
-                            file = dict(local_path=None, sha256=None)
-                            file_error = file_error or '成品文件缺失'
-                            product_has_error = True
-                    except OSError:
-                        file = dict(local_path=None, sha256=None)
-                        file_error = file_error or '成品文件无法读取'
-                        product_has_error = True
+            for offset_in_product, (row, checked) in enumerate(zip(product_rows, info['items'])):
                 receipt_key = first + offset_in_product if explicit['mode'] == 'cloud' else row['file']
                 receipt = links.get(receipt_key)
-                url = receipt[1] if receipt and receipt[0] == file['sha256'] else None
-                item = _base_row(row) | file | dict(url=url, error=file_error)
-                if destination and file['sha256']:
+                url = receipt[1] if receipt and receipt[0] == checked['sha256'] else None
+                item = _base_row(row) | dict(local_path=checked['local_path'], sha256=checked['sha256'],
+                                             url=url, error=checked['error'])
+                if destination and checked['sha256']:
                     item['nas_path'] = str(destination / row['file'])
                 product_items.append(item)
             items.extend(product_items)
             if all(item['url'] if upload is not None else item['sha256'] for item in product_items):
                 completed_sets += 1
-            if product_has_error:
+            if info['failed_set']:
                 failed_sets += 1
     rendered = sum(bool(item['sha256']) for item in items)
     complete = sum(bool(item['url']) for item in items) if upload is not None else rendered
@@ -623,7 +701,7 @@ def _build_batch_detail(service, job, *, assume_render=None, assume_upload=None,
                    set_count=sum(map(len, explicit['products'])), image_count=len(rows), rendered_count=rendered,
                    confirmed_count=max(complete, confirmed) if upload is not None else 0, complete_count=complete,
                    complete_set_count=completed_sets, failed_count=failed, failed_set_count=failed_sets,
-                   ready_to_fill=status == 'done' and complete == len(rows),
+                   ready_to_fill=status == 'done' and complete == len(rows) and failed == 0,
                    message=final_message, workbook_path=workbook)
     return folder, details, items
 
@@ -633,23 +711,44 @@ def get_batch(service, batch_id, offset=0, limit=50, summary_only=False):
         raise ValueError('offset 须为非负整数，limit 须为 1–200 的整数')
     if type(summary_only) is not bool:
         raise ValueError('summary_only 须为布尔值')
-    # The worker replaces the queue row on completion. Take its status and
-    # diagnostic from one instant before reading potentially slow result files.
+    # Capture job and live task render status atomically under one lock acquisition
+    # so concurrent stop/completion transitions can never be spliced together.
     with service.lock:
-        job = _job(service, batch_id)
-        if not job:
+        live_job = _job(service, batch_id)
+        if not live_job:
             raise FileNotFoundError('找不到批次：' + str(batch_id))
         if summary_only:
-            return _summary(service, job, offset, limit)
-    folder, details, items = _build_batch_detail(service, job)
+            return _summary(service, live_job, offset, limit)
+        job = copy.deepcopy(live_job)
+        task = service.task if service.task.get('queue_id') == batch_id else None
+        render = _render_status(job, task)
+    folder, details, items = _build_batch_detail(service, job, render_override=render)
     manifest_path = None
     if details['ready_to_fill']:
         manifest = folder / 'results.json'
         with service.lock:
-            if not manifest.is_file():
-                folder.mkdir(parents=True, exist_ok=True)
-                engine.write_json(manifest, details | {'results': items})
-        manifest_path = str(manifest)
+            current_job = _job(service, batch_id)
+            current_task = service.task if service.task.get('queue_id') == batch_id else None
+            current_render = _render_status(current_job, current_task) if current_job else None
+            current_upload = (
+                service.cloud.jobs.get(current_job['cloudId'], {}).get('upload')
+                if current_job and current_job.get('cloudId') else None
+            )
+            still_ready = (
+                current_job is not None
+                and current_render == 'done'
+                and (not current_job.get('cloudId') or current_upload == 'ready')
+            )
+            if still_ready:
+                if not manifest.is_file():
+                    folder.mkdir(parents=True, exist_ok=True)
+                    engine.write_json(manifest, details | {'results': items})
+                manifest_path = str(manifest)
+            else:
+                details['ready_to_fill'] = False
+                if current_render is not None:
+                    details['render'] = current_render
+                    details['status'] = _status(current_render, current_upload if current_job and current_job.get('cloudId') else details['upload'])
     return details | dict(results=items[offset:offset + limit], manifest_path=manifest_path,
                           manifest_requires_detail=False, offset=offset, limit=limit, total=len(items))
 
