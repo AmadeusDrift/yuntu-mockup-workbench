@@ -77,8 +77,7 @@ class Ledger:
                 previous = self.db.execute('SELECT number,file,sku,slot,sha,dev,ino,size,modified FROM files WHERE number=?', (number,)).fetchone()
                 if previous is not None and previous != value:
                     valid_repair = (
-                        not reused
-                        and name in repaired_set
+                        name in repaired_set
                         and previous[:5] == value[:5]
                         and previous[7] == value[7]
                         and published_ids is not None

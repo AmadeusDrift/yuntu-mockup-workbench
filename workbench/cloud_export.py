@@ -922,23 +922,42 @@ class CloudExports:
             with self.service.lock:
                 live_job = self.jobs[ident]
                 refresh_queue_id = live_job.get('queueId') if live_job.get('refreshContractResults') else None
+                qjob = None
+                recovered_queue = False
                 if refresh_queue_id:
                     qjob = next((j for j in self.service.queue.jobs
                                  if j['id'] == refresh_queue_id and j.get('contract')), None)
-                    if qjob and qjob['status'] == 'done':
+                    if qjob and (qjob['status'] == 'done' or qjob.get('results_write_pending')):
                         import batch_contract
+                        manifest_kwargs = dict(
+                            assume_upload='ready',
+                            assume_workbook=final_workbook,
+                            assume_confirmed=len(batch['rows']),
+                            assume_message='',
+                        )
+                        if qjob.get('results_write_pending'):
+                            manifest_kwargs['assume_render'] = 'done'
                         try:
                             batch_contract.write_results_manifest(
                                 self.service,
                                 refresh_queue_id,
-                                assume_upload='ready',
-                                assume_workbook=final_workbook,
-                                assume_confirmed=len(batch['rows']),
-                                assume_message='',
+                                **manifest_kwargs,
                             )
-                        except OSError as exc:
+                        except (OSError, ValueError) as exc:
                             self.update(ident, deliveryStage='manifest', persist=False)
-                            raise PermissionError(f'批次结果清单 results.json 写入失败，请解除占用后重试：{exc}') from exc
+                            raise PermissionError(f'批次结果清单 results.json 写入失败，请解除占用或核对成品后重试：{exc}') from exc
+                        if qjob.get('results_write_pending'):
+                            jobs = list(self.service.queue.jobs)
+                            q_idx = next(i for i, j in enumerate(jobs) if j['id'] == refresh_queue_id)
+                            recovered = dict(qjob, status='done', message='')
+                            recovered.pop('results_write_pending', None)
+                            recovered.pop('results_refresh_required', None)
+                            recovered.pop('plan', None)
+                            jobs[q_idx] = recovered
+                            self.service.queue._commit(jobs)
+                            recovered_queue = True
+                if refresh_queue_id and (recovered_queue or (qjob and qjob['status'] == 'done')):
+                    extra_updates = dict(extra_updates, refreshContractResults=False)
                 self.update(ident, **extra_updates, **delivered)
 
         if batch.get('skip_excel_export'):

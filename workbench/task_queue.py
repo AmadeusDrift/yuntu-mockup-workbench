@@ -136,11 +136,38 @@ class TaskQueue:
                 if is_contract and job.get('results_write_pending'):
                     import batch_contract
                     check = batch_contract.verify_completed_batch(
-                        self.service, job['plan'], require_local_files=not job.get('exportId')
+                        self.service, job['plan'], job=job, require_local_files=not job.get('exportId')
                     )
                     if not check['ok']:
                         raise ValueError('成品文件或产品账本不完整，请重试恢复：' + '；'.join(check['reasons'][:3]))
-                    batch_contract.write_results_manifest(self.service, ident, assume_render='done', assume_message='')
+                    manifest_kwargs = dict(assume_render='done', assume_message='')
+                    cloud_id = job.get('cloudId')
+                    cloud_job = self.service.cloud.jobs.get(cloud_id) if cloud_id else None
+                    if cloud_job is not None:
+                        skip_excel = bool(cloud_job.get('skipExcelExport'))
+                        workbook = None if skip_excel else cloud_job.get(
+                            'workbookPath', str(self.service.cloud.root / cloud_id / '产品图片链接.xlsx')
+                        )
+                        manifest_kwargs.update(
+                            assume_upload='ready',
+                            assume_workbook=workbook,
+                            assume_confirmed=job['images'],
+                        )
+                    batch_contract.write_results_manifest(self.service, ident, **manifest_kwargs)
+                    if cloud_job is not None:
+                        skip_excel = bool(cloud_job.get('skipExcelExport'))
+                        self.service.cloud.update(
+                            cloud_id,
+                            upload='ready',
+                            deliveryStage='receipt' if skip_excel else 'excel',
+                            retryAttempt=0,
+                            retryAt=None,
+                            message='',
+                            confirmed=job['images'],
+                            completeSets=job['count'],
+                            partialSets=0,
+                            refreshContractResults=False,
+                        )
                     jobs = list(self.jobs)
                     index = next(i for i, j in enumerate(jobs) if j['id'] == ident)
                     recovered = dict(job, status='done', message='')
@@ -279,10 +306,24 @@ class TaskQueue:
                 job['contract_progress'] = {k: progress[k] for k in
                                             ('task_id', 'rendered_count', 'rendered_sets', 'failed_count', 'failed_set_count')
                                             if k in progress}
+            def _verified_progress(check_result):
+                summary_progress = dict(
+                    task_id=task['task_id'],
+                    rendered_count=check_result['rendered_count'],
+                    rendered_sets=check_result['rendered_sets'],
+                    failed_count=check_result['failed_count'],
+                    failed_set_count=check_result['failed_set_count'],
+                    verified=True,
+                )
+                for key in ('complete_count', 'complete_set_count', 'confirmed_count'):
+                    if key in check_result:
+                        summary_progress[key] = check_result[key]
+                return summary_progress
+
             if job.get('contract') and status in ('done', 'partial', 'failed') and 'plan' in job:
                 import batch_contract
                 check = batch_contract.verify_completed_batch(
-                    self.service, job['plan'],
+                    self.service, job['plan'], job=job,
                     require_local_files=not job.get('exportId'),
                     missing_error=message if status == 'failed' and message else None,
                 )
@@ -292,25 +333,11 @@ class TaskQueue:
                     job['status'] = status
                     job['message'] = message
                     job['results_refresh_required'] = True
-                    job['contract_progress'] = dict(
-                        task_id=task['task_id'],
-                        rendered_count=check['rendered_count'],
-                        rendered_sets=check['rendered_sets'],
-                        failed_count=check['failed_count'],
-                        failed_set_count=check['failed_set_count'],
-                        verified=True,
-                    )
+                    job['contract_progress'] = _verified_progress(check)
                 elif status in ('partial', 'failed'):
                     if task.get('failed_only'):
                         job['results_refresh_required'] = True
-                    job['contract_progress'] = dict(
-                        task_id=task['task_id'],
-                        rendered_count=check['rendered_count'],
-                        rendered_sets=check['rendered_sets'],
-                        failed_count=check['failed_count'],
-                        failed_set_count=check['failed_set_count'],
-                        verified=True,
-                    )
+                    job['contract_progress'] = _verified_progress(check)
             should_write_manifest = bool(
                 job.get('contract') and status == 'done'
                 and (task.get('failed_only') or previous.get('results_write_pending')
@@ -324,22 +351,46 @@ class TaskQueue:
                             import batch_contract
                             try:
                                 batch_contract.write_results_manifest(self.service, ident, assume_render='done', assume_message='')
-                            except OSError as exc:
+                            except (OSError, ValueError) as exc:
                                 status = 'failed'
+                                msg = f'批次结果清单 results.json 写入失败，请解除占用或核对成品后重试：{exc}'
                                 job['status'] = status
-                                job['message'] = f'批次结果清单 results.json 写入失败，请解除占用后重试：{exc}'
+                                job['message'] = msg
                                 job['results_write_pending'] = True
+                                job['results_refresh_required'] = True
+                                self.service.cloud.update(
+                                    job['cloudId'],
+                                    upload='failed',
+                                    deliveryStage='manifest',
+                                    refreshContractResults=True,
+                                    retryAt=None,
+                                    message=msg,
+                                )
+                                check = batch_contract.verify_completed_batch(
+                                    self.service, job['plan'], job=job,
+                                    require_local_files=True,
+                                    missing_error=msg,
+                                )
+                                job['contract_progress'] = _verified_progress(check)
                         else:
                             self.service.cloud.update(job['cloudId'], refreshContractResults=True)
                 elif not job.get('exportId'):
                     import batch_contract
                     try:
                         batch_contract.write_results_manifest(self.service, ident, assume_render='done', assume_message='')
-                    except OSError as exc:
+                    except (OSError, ValueError) as exc:
                         status = 'failed'
+                        msg = f'批次结果清单 results.json 写入失败，请解除占用或核对成品后重试：{exc}'
                         job['status'] = status
-                        job['message'] = f'批次结果清单 results.json 写入失败，请解除占用后重试：{exc}'
+                        job['message'] = msg
                         job['results_write_pending'] = True
+                        job['results_refresh_required'] = True
+                        check = batch_contract.verify_completed_batch(
+                            self.service, job['plan'], job=job,
+                            require_local_files=True,
+                            missing_error=msg,
+                        )
+                        job['contract_progress'] = _verified_progress(check)
             if job.get('exportId') and job['results']:
                 job['output'] = job['results'][-1]
             if status == 'done':

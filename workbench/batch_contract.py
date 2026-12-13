@@ -279,8 +279,60 @@ def _batch_directory(service, batch_id):
     return service.root / 'automation-batches' / batch_id
 
 
+def _trusted_batch_context(service, batch_id, plan, *, job=None, require_local_files=True):
+    """Collect authoritative per-template output directories and stored run records for this batch."""
+    if not require_local_files:
+        return None, {}
+    import batch_recovery
+    try:
+        output_root = Path(plan['output']).resolve()
+    except (OSError, KeyError, TypeError):
+        return None, {}
+    cloud_id = (job or {}).get('cloudId') or plan.get('cloud', {}).get('exportId')
+    with service.lock:
+        entries = [
+            entry for entry in service.history
+            if (entry.get('queue_id') == batch_id
+                or (cloud_id and entry.get('cloudId') == cloud_id))
+        ]
+    by_template = {}
+    for entry in entries:
+        template_ids = entry.get('template_ids') or []
+        if len(template_ids) != 1:
+            continue
+        tid = template_ids[0]
+        if tid in by_template:
+            continue
+        raw_path = entry.get('path')
+        if not isinstance(raw_path, str) or not raw_path:
+            continue
+        try:
+            directory = Path(raw_path).resolve()
+        except OSError:
+            continue
+        if output_root not in directory.parents:
+            continue
+        records = None
+        digests = None
+        try:
+            state = batch_recovery.stored_state(directory)
+            if isinstance(state, dict):
+                recs = state.get('records')
+                ident_digests = (state.get('identity') or {}).get('digests')
+                if isinstance(recs, dict):
+                    records = recs
+                if isinstance(ident_digests, dict):
+                    digests = ident_digests
+        except (OSError, ValueError, TypeError, KeyError):
+            records = None
+            digests = None
+        by_template[tid] = (directory, records, digests)
+    return output_root, by_template
+
+
 def _inspect_product(service, folder, product, product_rows, *, require_local_files=True,
-                     verify_hash=True, missing_error=None):
+                     verify_hash=True, missing_error=None, batch_id=None, template_id=None,
+                     source_key=None, source_sha256=None, output_root=None, trusted_template=None):
     """Validate one product's ledger and deliverables, returning per-item states and summary counts."""
     import parallel_batch
     first = product['number']
@@ -314,6 +366,19 @@ def _inspect_product(service, folder, product, product_rows, *, require_local_fi
         reason = f'产品账本格式无效 products/{first}.json（SKU {sku}）'
         return all_errored(reason, reason)
 
+    if batch_id is not None and 'batch_id' in result and result['batch_id'] != batch_id:
+        reason = f'产品账本批次不匹配 products/{first}.json（SKU {sku}）'
+        return all_errored(reason, reason)
+    if template_id is not None and 'template_id' in result and result['template_id'] != template_id:
+        reason = f'产品账本模板不匹配 products/{first}.json（SKU {sku}）'
+        return all_errored(reason, reason)
+    if source_key is not None and 'source' in result and result['source'] != source_key:
+        reason = f'产品账本印花来源不匹配 products/{first}.json（SKU {sku}）'
+        return all_errored(reason, reason)
+    if source_sha256 is not None and 'source_sha256' in result and result['source_sha256'] != source_sha256:
+        reason = f'产品账本印花校验值不匹配 products/{first}.json（SKU {sku}）'
+        return all_errored(reason, reason)
+
     raw_error = result.get('error')
     if raw_error is not None and not isinstance(raw_error, str):
         reason = f'产品账本错误字段无效 products/{first}.json（SKU {sku}）'
@@ -325,6 +390,25 @@ def _inspect_product(service, folder, product, product_rows, *, require_local_fi
     if not isinstance(files, list) or len(files) != expected_len:
         reason = f'产品账本不完整 products/{first}.json（SKU {sku}）'
         return all_errored(reason, reason)
+
+    expected_dir = None
+    trusted_sha = None
+    if require_local_files:
+        expected_dir, trusted_records, trusted_digests = trusted_template or (None, None, None)
+        if expected_dir is None or output_root is None or output_root not in expected_dir.parents:
+            reason = f'产品账本缺少本批输出目录记录 products/{first}.json（SKU {sku}）'
+            return all_errored(reason, reason)
+        if (not isinstance(trusted_records, dict) or not isinstance(trusted_digests, dict)
+                or (source_key is not None and source_sha256 is not None
+                    and trusted_digests.get(source_key) != source_sha256)):
+            reason = f'产品账本与本批源印花记录不符 products/{first}.json（SKU {sku}）'
+            return all_errored(reason, reason)
+        trusted_rec = trusted_records.get(source_key) if source_key is not None else None
+        if (not isinstance(trusted_rec, dict) or trusted_rec.get('status') != '成功'
+                or not isinstance(trusted_rec.get('sha256'), dict)):
+            reason = f'产品账本与本批运行记录不符 products/{first}.json（SKU {sku}）'
+            return all_errored(reason, reason)
+        trusted_sha = {Path(k).as_posix(): v for k, v in trusted_rec['sha256'].items() if isinstance(k, str)}
 
     entries = []
     reasons = []
@@ -363,10 +447,19 @@ def _inspect_product(service, folder, product, product_rows, *, require_local_fi
                 else:
                     seen_paths.add(norm_key)
                     try:
-                        if not target.is_file() or target.is_symlink():
-                            item_error = f'已成功成品文件缺失：{target.name}（SKU {sku}）'
-                        elif verify_hash and parallel_batch.sha256(target) != entry['sha256']:
-                            item_error = f'已成功成品文件校验失败：{target.name}（SKU {sku}）'
+                        if require_local_files:
+                            resolved = target.resolve()
+                            expected_target = (expected_dir / expected_rel).resolve()
+                            if (not target.is_absolute() or resolved != expected_target
+                                    or output_root not in resolved.parents):
+                                item_error = f'产品账本文件路径不属于本批输出目录：{target.name}（SKU {sku}）'
+                            elif trusted_sha.get(expected_rel) != entry['sha256']:
+                                item_error = f'产品账本校验值与本批运行记录不符：{target.name}（SKU {sku}）'
+                        if not item_error:
+                            if not target.is_file() or target.is_symlink():
+                                item_error = f'已成功成品文件缺失：{target.name}（SKU {sku}）'
+                            elif verify_hash and parallel_batch.sha256(target) != entry['sha256']:
+                                item_error = f'已成功成品文件校验失败：{target.name}（SKU {sku}）'
                     except OSError:
                         item_error = f'已成功成品文件无法读取：{target.name}（SKU {sku}）'
         if item_error:
@@ -387,30 +480,56 @@ def _inspect_product(service, folder, product, product_rows, *, require_local_fi
     )
 
 
-def verify_completed_batch(service, plan, *, require_local_files=True, missing_error=None):
+def verify_completed_batch(service, plan, *, job=None, require_local_files=True, missing_error=None):
     explicit = plan['explicit']
     batch_id = explicit['batch_id']
     rows = explicit['rows']
     folder = _batch_directory(service, batch_id)
+    output_root, by_template = _trusted_batch_context(
+        service, batch_id, plan, job=job, require_local_files=require_local_files,
+    )
+    is_cloud = bool(job and job.get('cloudId') and explicit['mode'] == 'cloud')
+    links = {}
+    if is_cloud:
+        _upload, links, _wb, _dest, _confirmed, _msg = _delivery(service, job, 'cloud', rows)
     rendered_count = rendered_sets = failed_count = failed_set_count = 0
+    complete_count = complete_set_count = 0
     reasons = []
-    for group in explicit['products']:
-        for product in group.values():
+    for group_idx, group in enumerate(explicit['products']):
+        template_id = plan['templates'][group_idx]['id']
+        trusted_template = by_template.get(template_id)
+        for source_key, product in group.items():
             first = product['number']
             expected_len = len(product['files'])
             sku = product['folder']
+            product_rows = rows[first - 1:first - 1 + expected_len]
             info = _inspect_product(
-                service, folder, product, rows[first - 1:first - 1 + expected_len],
+                service, folder, product, product_rows,
                 require_local_files=require_local_files,
                 verify_hash=True,
                 missing_error=missing_error or f'缺少产品账本 products/{first}.json（SKU {sku}）',
+                batch_id=batch_id,
+                template_id=template_id,
+                source_key=source_key,
+                source_sha256=explicit['digests'][source_key],
+                output_root=output_root,
+                trusted_template=trusted_template,
             )
             rendered_count += info['rendered_count']
             rendered_sets += info['rendered_set']
             failed_count += info['failed_count']
             failed_set_count += info['failed_set']
             reasons.extend(info['reasons'])
-    return dict(
+            if is_cloud:
+                product_urls = 0
+                for offset_in_product, checked in enumerate(info['items']):
+                    receipt = links.get(first + offset_in_product)
+                    if receipt and checked['sha256'] and receipt[0] == checked['sha256']:
+                        product_urls += 1
+                complete_count += product_urls
+                if product_urls == expected_len:
+                    complete_set_count += 1
+    result = dict(
         ok=not reasons and rendered_count == len(rows),
         reasons=reasons,
         rendered_count=rendered_count,
@@ -418,17 +537,30 @@ def verify_completed_batch(service, plan, *, require_local_files=True, missing_e
         failed_count=failed_count,
         failed_set_count=failed_set_count,
     )
+    if is_cloud:
+        result.update(
+            complete_count=complete_count,
+            complete_set_count=complete_set_count,
+            confirmed_count=complete_count,
+        )
+    return result
 
 
 def init_retry_progress(service, plan):
     explicit = plan['explicit']
+    batch_id = explicit['batch_id']
     rows = explicit['rows']
-    folder = _batch_directory(service, explicit['batch_id'])
+    folder = _batch_directory(service, batch_id)
     require_local = explicit['mode'] in ('local', 'cloud')
+    output_root, by_template = _trusted_batch_context(
+        service, batch_id, plan, require_local_files=require_local,
+    )
     states = {}
     rendered_count = rendered_sets = failed_count = failed_set_count = 0
-    for group in explicit['products']:
-        for product in group.values():
+    for group_idx, group in enumerate(explicit['products']):
+        template_id = plan['templates'][group_idx]['id']
+        trusted_template = by_template.get(template_id)
+        for source_key, product in group.items():
             first = product['number']
             size = len(product['files'])
             info = _inspect_product(
@@ -436,6 +568,12 @@ def init_retry_progress(service, plan):
                 require_local_files=require_local,
                 verify_hash=True,
                 missing_error=None,
+                batch_id=batch_id,
+                template_id=template_id,
+                source_key=source_key,
+                source_sha256=explicit['digests'][source_key],
+                output_root=output_root,
+                trusted_template=trusted_template,
             )
             if info['rendered_set']:
                 states[first] = ('ok', size)
@@ -460,6 +598,7 @@ def init_retry_progress(service, plan):
 def render_options(service, plan, index, directory, *, staged=False, retry_states=None):
     explicit = plan['explicit']
     products = explicit['products'][index]
+    template_id = plan['templates'][index]['id']
     rows = explicit['rows']
     folder = _batch_directory(service, explicit['batch_id']) / 'products'
     folder.mkdir(parents=True, exist_ok=True)
@@ -469,7 +608,14 @@ def render_options(service, plan, index, directory, *, staged=False, retry_state
         product = products[key]
         first = product['number']
         product_rows = rows[first - 1:first - 1 + len(product['files'])]
-        result = dict(error=record.get('error', ''), files=[])
+        result = dict(
+            batch_id=explicit['batch_id'],
+            template_id=template_id,
+            source=key,
+            source_sha256=explicit['digests'][key],
+            error=record.get('error', ''),
+            files=[],
+        )
         for field in PASSTHROUGH_FIELDS:
             if field in product:
                 result[field] = product[field]
@@ -605,10 +751,15 @@ def _summary(service, job, offset, limit):
         complete = generated
         if 'cloudId' in job:
             upload = cloud.get('upload', 'waiting')
-            if not (render in ('partial', 'failed') and live.get('verified')):
+            if render in ('partial', 'failed') and live.get('verified'):
+                done_sets = live.get('complete_set_count', 0)
+                complete = live.get('complete_count', 0)
+                confirmed = live.get('confirmed_count', complete)
+                message = cloud.get('message', '')
+            else:
                 generated = max(generated, cloud.get('generated', 0))
-            done_sets, complete = cloud.get('completeSets', 0), cloud.get('confirmed', 0)
-            confirmed, message = complete, cloud.get('message', '')
+                done_sets, complete = cloud.get('completeSets', 0), cloud.get('confirmed', 0)
+                confirmed, message = complete, cloud.get('message', '')
             if upload == 'ready':
                 workbook = (None if cloud.get('skipExcelExport')
                             else cloud.get('workbookPath', str(service.cloud.root / job['cloudId'] / '产品图片链接.xlsx')))
@@ -662,8 +813,13 @@ def _build_batch_detail(service, job, *, render_override=None, assume_render=Non
     items = []
     completed_sets = failed_sets = 0
     require_local = explicit['mode'] in ('local', 'cloud')
-    for group in explicit['products']:
-        for product in group.values():
+    output_root, by_template = _trusted_batch_context(
+        service, batch_id, plan, job=job, require_local_files=require_local,
+    )
+    for group_idx, group in enumerate(explicit['products']):
+        template_id = plan['templates'][group_idx]['id']
+        trusted_template = by_template.get(template_id)
+        for source_key, product in group.items():
             first = product['number']
             expected_len = len(product['files'])
             sku = product['folder']
@@ -676,6 +832,12 @@ def _build_batch_detail(service, job, *, render_override=None, assume_render=Non
                 require_local_files=require_local,
                 verify_hash=True,
                 missing_error=missing_err,
+                batch_id=batch_id,
+                template_id=template_id,
+                source_key=source_key,
+                source_sha256=explicit['digests'][source_key],
+                output_root=output_root,
+                trusted_template=trusted_template,
             )
             product_items = []
             for offset_in_product, (row, checked) in enumerate(zip(product_rows, info['items'])):
@@ -697,9 +859,10 @@ def _build_batch_detail(service, job, *, render_override=None, assume_render=Non
     failed = sum(bool(item['error']) for item in items)
     status = _status(render, upload)
     final_message = (job['message'] or delivery_message) if assume_message is _UNSET else assume_message
+    confirmed_out = (complete if render in ('partial', 'failed') else max(complete, confirmed)) if upload is not None else 0
     details = dict(schema_version=1, batch_id=batch_id, status=status, render=render, upload=upload,
                    set_count=sum(map(len, explicit['products'])), image_count=len(rows), rendered_count=rendered,
-                   confirmed_count=max(complete, confirmed) if upload is not None else 0, complete_count=complete,
+                   confirmed_count=confirmed_out, complete_count=complete,
                    complete_set_count=completed_sets, failed_count=failed, failed_set_count=failed_sets,
                    ready_to_fill=status == 'done' and complete == len(rows) and failed == 0,
                    message=final_message, workbook_path=workbook)
