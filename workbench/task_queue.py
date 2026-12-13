@@ -144,10 +144,31 @@ class TaskQueue:
                     cloud_id = job.get('cloudId')
                     cloud_job = self.service.cloud.jobs.get(cloud_id) if cloud_id else None
                     if cloud_job is not None:
+                        from cloud_export import receipt_links
+                        cloud_folder = self.service.cloud.root / cloud_id
+                        if not (cloud_folder / 'urls.json').is_file():
+                            raise ValueError('云图正式回执 urls.json 缺失，请重新重试上传交付')
+                        try:
+                            receipt_links(
+                                cloud_folder,
+                                {'exportId': cloud_id, 'rows': job['plan']['explicit']['rows']},
+                                self.service.cloud.api,
+                            )
+                        except (ValueError, OSError, KeyError, TypeError) as exc:
+                            raise ValueError(f'云图正式回执校验失败，请重新重试上传交付：{exc}') from exc
                         skip_excel = bool(cloud_job.get('skipExcelExport'))
                         workbook = None if skip_excel else cloud_job.get(
-                            'workbookPath', str(self.service.cloud.root / cloud_id / '产品图片链接.xlsx')
+                            'workbookPath', str(cloud_folder / '产品图片链接.xlsx')
                         )
+                        if not skip_excel:
+                            try:
+                                wb_path = Path(workbook) if isinstance(workbook, str) and workbook else None
+                                if wb_path is None or not wb_path.is_file() or wb_path.is_symlink():
+                                    raise ValueError('Excel 链接表文件缺失，请通过重试重新生成后再结单')
+                            except (OSError, ValueError) as exc:
+                                if isinstance(exc, ValueError) and 'Excel' in str(exc):
+                                    raise
+                                raise ValueError('Excel 链接表路径无效，请通过重试重新生成后再结单') from exc
                         manifest_kwargs.update(
                             assume_upload='ready',
                             assume_workbook=workbook,
@@ -171,6 +192,19 @@ class TaskQueue:
                     jobs = list(self.jobs)
                     index = next(i for i, j in enumerate(jobs) if j['id'] == ident)
                     recovered = dict(job, status='done', message='')
+                    done_progress = dict(
+                        rendered_count=job['images'],
+                        rendered_sets=job['count'],
+                        failed_count=0,
+                        failed_set_count=0,
+                        complete_count=job['images'],
+                        complete_set_count=job['count'],
+                        confirmed_count=job['images'],
+                        verified=True,
+                    )
+                    if 'task_id' in job.get('contract_progress', {}):
+                        done_progress['task_id'] = job['contract_progress']['task_id']
+                    recovered['contract_progress'] = done_progress
                     recovered.pop('results_write_pending', None)
                     recovered.pop('results_refresh_required', None)
                     recovered.pop('plan', None)
@@ -246,10 +280,15 @@ class TaskQueue:
     def _start_job(self, job, *, failed_only=False):
         reserved = False
         try:
-            self._commit([dict(j, status='running') if j is job else j for j in self.jobs])
+            running_job = dict(job, status='running')
+            had_write_pending = bool(running_job.pop('results_write_pending', None))
+            if had_write_pending:
+                running_job['results_refresh_required'] = True
+            self._commit([running_job if j is job else j for j in self.jobs])
             reserved = True
-            if failed_only and job.get('contract'):
-                (self.service.root / 'automation-batches' / job['id'] / 'results.json').unlink(missing_ok=True)
+            if job.get('contract') and (failed_only or had_write_pending or running_job.get('results_refresh_required')):
+                if failed_only:
+                    (self.service.root / 'automation-batches' / job['id'] / 'results.json').unlink(missing_ok=True)
                 if job.get('cloudId') and job['cloudId'] in self.service.cloud.jobs:
                     self.service.cloud.update(job['cloudId'], refreshContractResults=True)
             plan = dict(job['plan'], failed_only=True) if failed_only else job['plan']
@@ -394,8 +433,24 @@ class TaskQueue:
             if job.get('exportId') and job['results']:
                 job['output'] = job['results'][-1]
             if status == 'done':
+                if job.get('contract'):
+                    done_progress = dict(
+                        task_id=task['task_id'],
+                        rendered_count=job['images'],
+                        rendered_sets=job['count'],
+                        failed_count=0,
+                        failed_set_count=0,
+                    )
+                    if not job.get('cloudId') and not job.get('exportId'):
+                        done_progress.update(
+                            complete_count=job['images'],
+                            complete_set_count=job['count'],
+                            confirmed_count=0,
+                            verified=True,
+                        )
+                    job['contract_progress'] = done_progress
                 job.pop('results_refresh_required', None)
-                del job['plan']
+                job.pop('plan', None)
             jobs[index] = job
             try:
                 self._commit(jobs)

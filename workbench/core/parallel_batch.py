@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from contextlib import contextmanager
 import csv
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -20,6 +21,7 @@ JOURNAL='批次进度追加.jsonl'
 LOCK='批次运行锁'
 _ORIG_IMAGE_SAVE = Image.Image.save
 _NON_IDENTITY_SETTINGS = frozenset(('engine_mode', 'performance_mode'))
+_HEX_PROOF = re.compile(r'^[0-9a-f]{64}$')
 
 class ProgressWriteError(OSError):
     pass
@@ -181,7 +183,29 @@ def _file_identity_list(info):
     return [str(info.st_dev), str(info.st_ino), info.st_size, info.st_mtime_ns]
 
 
-def _sibling_intact(dest, target, rel, baseline, expected_hash=None, expected_size=None, *, require_local_id=False):
+def _verified_local_ids(dest, source_name, baseline, signer):
+    """Return trusted local_ids only when local_proof verifies under signer (same HMAC as batch_delete)."""
+    if not isinstance(baseline, dict):
+        return None
+    local_ids = baseline.get('local_ids')
+    if not isinstance(local_ids, dict):
+        return None
+    if signer is None:
+        return local_ids
+    proof = baseline.get('local_proof')
+    if not isinstance(proof, str) or not _HEX_PROOF.fullmatch(proof):
+        return None
+    try:
+        expected = signer(dest, dest, source_name, baseline)
+        if isinstance(expected, str) and hmac.compare_digest(proof, expected):
+            return local_ids
+    except (KeyError, ValueError, TypeError):
+        pass
+    return None
+
+
+def _sibling_intact(dest, target, rel, baseline, expected_hash=None, expected_size=None, *,
+                    require_local_id=False, verified_ids=None):
     """Return (True, preserved_local_id_or_None) iff target is an unmodified prior output."""
     try:
         if (not target.is_file() or target.is_symlink()
@@ -203,9 +227,8 @@ def _sibling_intact(dest, target, rel, baseline, expected_hash=None, expected_si
             return False, None
     except OSError:
         return False, None
-    local_ids = baseline.get('local_ids') if baseline else None
-    if isinstance(local_ids, dict) and rel in local_ids:
-        orig_id = local_ids.get(rel)
+    if isinstance(verified_ids, dict) and rel in verified_ids:
+        orig_id = verified_ids.get(rel)
         if not orig_id or info.st_nlink != 1 or _file_identity_list(info) != list(orig_id):
             return False, None
         return True, list(orig_id)
@@ -214,19 +237,25 @@ def _sibling_intact(dest, target, rel, baseline, expected_hash=None, expected_si
     return True, None
 
 
-def _missing_scene_indices(dest, record, expected, naming, *, require_local_id=False):
+def _missing_scene_indices(dest, source_name, record, expected, naming, *, require_local_id=False, signer=None):
     """Return 0-based scene indices whose outputs are missing or altered for a prior product."""
     baseline = _prior_baseline(record)
     if not baseline or len(baseline.get('outputs', ())) != expected:
         return None
     if not baseline.get('sizes') or not baseline.get('sha256'):
         return None
+    verified_ids = _verified_local_ids(dest, source_name, baseline, signer)
+    if require_local_id and verified_ids is None:
+        return None
     missing = []
     for idx, relative in enumerate(baseline['outputs']):
         if Path(relative).is_absolute():
             missing.append(idx)
             continue
-        ok, _ = _sibling_intact(dest, dest / relative, relative, baseline, require_local_id=require_local_id)
+        ok, _ = _sibling_intact(
+            dest, dest / relative, relative, baseline,
+            require_local_id=require_local_id, verified_ids=verified_ids,
+        )
         if not ok:
             missing.append(idx)
     if not missing or len(missing) == expected:
@@ -264,37 +293,52 @@ def publish_product(prepared,dest,source_name,record_before,journal,state,safe_n
         resolved_files = []
         stage_names = []
         repaired_outputs = set()
-        require_id = bool(prepared.get('sign_local_product'))
+        replaceable_rels = set()
+        signer = prepared.get('sign_local_product')
+        require_id = bool(signer)
+        verified_ids = _verified_local_ids(dest, source_name, baseline, signer) if baseline is not None else None
         for scene_idx, (name, rel) in enumerate(zip(names, outputs), 1):
             file = by_index.get(scene_idx)
             target = product / name
             if file is not None:
-                if product.exists() and target.is_file() and not target.is_symlink() and 'repaired_input' not in prepared:
-                    orig_ids = baseline.get('local_ids') if baseline else None
-                    if isinstance(orig_ids, dict) and rel in orig_ids:
-                        ok, preserved_id = _sibling_intact(
-                            dest, target, rel, baseline,
-                            expected_hash=file['sha256'], expected_size=file['bytes'],
-                            require_local_id=require_id,
-                        )
-                        if ok:
-                            resolved_files.append(dict(file, local_id=preserved_id))
-                            continue
-                        # An existing file on disk has a different inode from the signed original:
-                        # never overwrite it and never launder its inode into local_ids/local_proof.
-                        try:
-                            cur_info = target.stat()
-                            if cur_info.st_size == file['bytes'] and sha256(target) == file['sha256']:
+                if product.exists() and (target.exists() or target.is_symlink()):
+                    if target.is_symlink() or not target.is_file():
+                        raise ValueError(f'已有同名成品路径类型无效，已保留原文件：{name}')
+                    if 'repaired_input' not in prepared or had_prior_success:
+                        if verified_ids is not None and rel in verified_ids:
+                            ok, preserved_id = _sibling_intact(
+                                dest, target, rel, baseline,
+                                expected_hash=file['sha256'], expected_size=file['bytes'],
+                                require_local_id=require_id, verified_ids=verified_ids,
+                            )
+                            if ok:
+                                resolved_files.append(dict(file, local_id=preserved_id))
+                                continue
+                            # Only an in-place modification on our own HMAC-verified workbench inode may be repaired;
+                            # never overwrite an external replacement file and never launder its inode.
+                            try:
+                                cur_info = target.stat()
+                                same_owned_inode = (
+                                    cur_info.st_nlink == 1
+                                    and _file_identity_list(cur_info)[:2] == list(verified_ids[rel])[:2]
+                                )
+                            except OSError:
+                                same_owned_inode = False
+                            if not same_owned_inode:
                                 raise ValueError(f'已有同名成品身份已变化，已保留原文件：{name}')
-                        except OSError:
-                            pass
+                            replaceable_rels.add(rel)
+                        elif require_id:
+                            raise ValueError(f'已有未登记或证明失效的同名成品，已保留原文件：{name}')
                 copy_validated(file, stage / name)
                 stage_names.append((name, rel, file))
                 resolved_files.append(file)
                 if had_prior_success:
                     repaired_outputs.add(rel)
             else:
-                ok, preserved_id = _sibling_intact(dest, target, rel, baseline, require_local_id=require_id)
+                ok, preserved_id = _sibling_intact(
+                    dest, target, rel, baseline,
+                    require_local_id=require_id, verified_ids=verified_ids,
+                )
                 if not ok:
                     raise ValueError(f'完好兄弟成品校验失败或身份已变化，请核对文件：{name}')
                 info = target.stat()
@@ -330,8 +374,11 @@ def publish_product(prepared,dest,source_name,record_before,journal,state,safe_n
         if not product.exists():
             os.rename(stage,product)
         elif 'repaired_input' in prepared:
-            for name, _rel, file in stage_names:
-                publish_missing(stage / name, product / name, file)
+            for name, rel, file in stage_names:
+                if rel in replaceable_rels:
+                    os.replace(stage / name, product / name)
+                else:
+                    publish_missing(stage / name, product / name, file)
         else:
             # Regenerate only the missing/mismatched files without touching intact siblings.
             for name, _rel, _file in stage_names:
@@ -640,10 +687,17 @@ def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=No
                                 completed+=1;progress(completed,len(work_files),key,'已完成，跳过',str(dest));continue
                             digest = {'expected_digest': explicit_output['digests'][key]} if explicit_output else {}
                             expected_signature = None if failed_only else old.get('input_signature', (size, mtime))
-                            missing_scenes = (None if failed_only or output is not None
+                            signer = getattr(control, 'sign_local_product', None)
+                            same_input = not failed_only or explicit_output is not None
+                            if not same_input and _prior_baseline(old) is not None:
+                                try:
+                                    same_input = signature(path) == tuple(old.get('input_signature') or (size, mtime))
+                                except OSError:
+                                    same_input = False
+                            missing_scenes = (None if output is not None or not same_input
                                               else _missing_scene_indices(
-                                                  dest, old, expected, plans[key],
-                                                  require_local_id=bool(getattr(control, 'sign_local_product', None)),
+                                                  dest, key, old, expected, plans[key],
+                                                  require_local_id=bool(signer), signer=signer,
                                               ))
                             scene_kwargs = {'scene_indices': missing_scenes} if missing_scenes is not None else {}
                             job=pool.submit(prepare_product,renderer,path,local_root,settings,expected_signature,**digest,**scene_kwargs)

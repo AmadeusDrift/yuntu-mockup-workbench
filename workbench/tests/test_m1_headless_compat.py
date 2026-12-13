@@ -1328,6 +1328,9 @@ class ContractCompatAndRetryTests(unittest.TestCase):
     def test_r3_p1_2a1_external_copy_sibling_is_never_resigned_or_laundered(self):
         self.add_artwork('first', 'shirt', 'sku-01', 'red')
         self.add_artwork('second', 'frame', 'sku-02', 'blue')
+        out_dir = Path(tempfile.mkdtemp(prefix='r3_2a1_out_'))
+        self.addCleanup(shutil.rmtree, out_dir, True)
+        self.document['export']['output'] = str(out_dir)
         plan = self.plan()
         real_prepare = parallel_batch.prepare_product
 
@@ -1368,8 +1371,9 @@ class ContractCompatAndRetryTests(unittest.TestCase):
 
         shirt_entry = next(h for h in self.service.history if h.get('queue_id') == batch_id and 'shirt' in h.get('template_ids', []))
         preview = self.service.batch_cleanup.preview(path=shirt_entry['path'])
-        self.assertEqual(preview['deleteCount'], 0)
-        self.assertGreaterEqual(preview['keepCount'], 1)
+        self.assertEqual(preview['deleteCount'], 1)
+        self.assertEqual(preview['keepCount'], 1)
+        self.assertIn(str(slot4_path), [ex['path'] for ex in preview['retainedExamples']])
 
     def test_r3_p1_2a2_cloud_repair_survives_deleted_sku_dir_transient_render_and_ledger_error(self):
         import nas_spool
@@ -1707,6 +1711,444 @@ class ContractCompatAndRetryTests(unittest.TestCase):
                 done = batch_contract.get_batch(self.service, bid)
                 self.assertTrue(done['ready_to_fill'])
                 self.assertEqual(done['complete_count'], 3)
+
+    def test_r4_1_retry_clears_results_write_pending_and_cloud_does_not_delete_running_plan(self):
+        self.add_artwork('first', 'shirt', 'sku-01', 'red', artwork_id='art-r41-1', variant_id='var-r41-1')
+        self.add_artwork('second', 'frame', 'sku-02', 'blue', artwork_id='art-r41-2', variant_id='var-r41-2')
+        self.document['export'].update(mode='cloud', format='jpg', output='finished_r4_1', skip_excel_export=True)
+        plan = self.plan()
+        real_prepare = parallel_batch.prepare_product
+        cloud = self.service.cloud
+
+        # Step 1: Put batch into cloud-first manifest failure (results_write_pending=True, cloud upload='failed').
+        with patch.object(cloud, 'schedule'), \
+                patch.object(
+                    parallel_batch, 'prepare_product',
+                    side_effect=lambda r, s, *a, **kw: (_ for _ in ()).throw(PermissionError('fail second'))
+                    if s.parent.name == 'second' else real_prepare(r, s, *a, **kw),
+                ):
+            bid = batch_contract.submit_batch(self.service, plan['plan_id'], 'r4-1-running-plan')['batch_id']
+            cid = self._job(bid)['cloudId']
+            self.until(lambda: self._job(bid)['status'] == 'failed' and self.service.control is None)
+
+        folder = cloud.root / cid
+        cloud_done1 = threading.Event()
+        orig_cloud_run = cloud.run
+        orig_write_json = engine.write_json
+
+        def staged_schedule(ident, done_ev):
+            if ident == cid and (folder / 'items.json').is_file():
+                sealed = json.loads((folder / 'items.json').read_bytes())
+                receipt = [
+                    dict(number=i, file=item['file'], sha256=item['sha256'],
+                         fileId=f'r41-{i}', url=cloud.api + f'/img/r41-{i}')
+                    for i, item in enumerate(sealed, 1)
+                ]
+                (folder / 'urls.json').write_text(
+                    json.dumps(dict(exportId=cid, rows=receipt)), encoding='utf-8',
+                )
+                def run_transfer():
+                    try:
+                        cloud._transfer(cid)
+                    finally:
+                        done_ev.set()
+                threading.Thread(target=run_transfer, daemon=True).start()
+
+        with patch.object(cloud, 'schedule', side_effect=lambda i: staged_schedule(i, cloud_done1)), \
+                patch.object(cloud, 'run', side_effect=lambda p: (orig_cloud_run(p), cloud_done1.wait(8))[0]), \
+                patch.object(engine, 'write_json',
+                             side_effect=lambda p, d: (_ for _ in ()).throw(PermissionError('locked'))
+                             if Path(p).name == 'results.json' and Path(p).parent.name == bid else orig_write_json(p, d)):
+            batch_contract.control_batch(self.service, bid, 'retry_failed')
+            self.until(lambda: self._job(bid)['status'] == 'failed' and self.service.control is None)
+
+        self.assertTrue(self._job(bid).get('results_write_pending'))
+        self.assertEqual(cloud.jobs[cid]['upload'], 'failed')
+
+        # Step 2: Run normal retry; while job is 'running', let cloud _transfer run to completion BEFORE cloud.run exits.
+        # Cloud must NOT delete 'plan' or flip the running job to 'done'; finished() must close cleanly with no KeyError.
+        cloud_done2 = threading.Event()
+        observed_while_running = {}
+
+        def gated_retry_run(prepared_plan):
+            observed_while_running['write_pending'] = self._job(bid).get('results_write_pending')
+            res = orig_cloud_run(prepared_plan)
+            self.assertTrue(cloud_done2.wait(8))
+            observed_while_running['status_after_cloud'] = self._job(bid)['status']
+            observed_while_running['has_plan_after_cloud'] = 'plan' in self._job(bid)
+            return res
+
+        with patch.object(cloud, 'schedule', side_effect=lambda i: staged_schedule(i, cloud_done2)), \
+                patch.object(cloud, 'run', side_effect=gated_retry_run):
+            batch_contract.control_batch(self.service, bid, 'retry')
+            self.until(lambda: self._job(bid)['status'] == 'done'
+                       and cloud.jobs[cid]['upload'] == 'ready' and self.service.control is None)
+
+        self.assertFalse(observed_while_running['write_pending'])
+        self.assertEqual(observed_while_running['status_after_cloud'], 'running')
+        self.assertTrue(observed_while_running['has_plan_after_cloud'])
+        self.assertTrue((self.service.root / 'automation-batches' / bid / 'results.json').is_file())
+        self.assertTrue(batch_contract.get_batch(self.service, bid)['ready_to_fill'])
+
+    def test_r4_2_retry_failed_manifest_shortcut_verifies_formal_receipt_and_xlsx(self):
+        self.add_artwork('first', 'shirt', 'sku-01', 'red')
+        self.add_artwork('second', 'frame', 'sku-02', 'blue')
+        real_prepare = parallel_batch.prepare_product
+        cloud = self.service.cloud
+        orig_cloud_run = cloud.run
+        orig_write_json = engine.write_json
+
+        def trigger_cloud_first_manifest_failure(tag, skip_excel):
+            self.document['export'].update(
+                mode='cloud', format='jpg', output=f'finished_r4_2_{tag}', skip_excel_export=skip_excel,
+            )
+            plan = self.plan()
+            with patch.object(cloud, 'schedule'), \
+                    patch.object(
+                        parallel_batch, 'prepare_product',
+                        side_effect=lambda r, s, *a, **kw: (_ for _ in ()).throw(PermissionError('fail second'))
+                        if s.parent.name == 'second' else real_prepare(r, s, *a, **kw),
+                    ):
+                bid = batch_contract.submit_batch(self.service, plan['plan_id'], f'r4-2-{tag}')['batch_id']
+                cid = self._job(bid)['cloudId']
+                self.until(lambda: self._job(bid)['status'] == 'failed' and self.service.control is None)
+
+            folder = cloud.root / cid
+            cloud_done = threading.Event()
+
+            def staged_schedule(ident):
+                if ident == cid and (folder / 'items.json').is_file():
+                    sealed = json.loads((folder / 'items.json').read_bytes())
+                    receipt = [
+                        dict(number=i, file=item['file'], sha256=item['sha256'],
+                             fileId=f'r42-{tag}-{i}', url=cloud.api + f'/img/r42-{tag}-{i}')
+                        for i, item in enumerate(sealed, 1)
+                    ]
+                    (folder / 'urls.json').write_text(
+                        json.dumps(dict(exportId=cid, rows=receipt)), encoding='utf-8',
+                    )
+                    def run_transfer():
+                        try:
+                            cloud._transfer(cid)
+                        finally:
+                            cloud_done.set()
+                    threading.Thread(target=run_transfer, daemon=True).start()
+
+            with patch.object(cloud, 'schedule', side_effect=staged_schedule), \
+                    patch.object(cloud, 'run', side_effect=lambda p: (orig_cloud_run(p), cloud_done.wait(8))[0]), \
+                    patch.object(engine, 'write_json',
+                                 side_effect=lambda p, d: (_ for _ in ()).throw(PermissionError('locked'))
+                                 if Path(p).name == 'results.json' and Path(p).parent.name == bid else orig_write_json(p, d)):
+                batch_contract.control_batch(self.service, bid, 'retry_failed')
+                self.until(lambda: self._job(bid)['status'] == 'failed' and self.service.control is None)
+            return bid, cid, folder
+
+        # Case A: urls.json missing (even if cloud.sqlite3 has all links) -> retry_failed shortcut MUST reject & keep plan.
+        bid_a, cid_a, folder_a = trigger_cloud_first_manifest_failure('no_urls', True)
+        receipt_a = json.loads((folder_a / 'urls.json').read_text(encoding='utf-8'))['rows']
+        saved_batch_a = json.loads((folder_a / 'plan.json').read_bytes())['cloud']
+        with sqlite3.connect(folder_a / 'cloud.sqlite3') as ckpt:
+            ckpt.execute('CREATE TABLE checkpoint(owner TEXT, meta TEXT)')
+            ckpt.execute('CREATE TABLE checkpoint_item(owner TEXT, itemId TEXT, data TEXT)')
+            owner = saved_batch_a['owner']
+            meta = dict(ownerId=owner, clientTaskId=saved_batch_a['batchId'], groupId=saved_batch_a['groupId'])
+            ckpt.execute('INSERT INTO checkpoint VALUES (?,?)', (owner, json.dumps(meta)))
+            for row in receipt_a:
+                item = dict(id=str(row['number']), status='success', relativePath=row['file'],
+                            sha256=row['sha256'], fileId=row['fileId'], url=row['url'])
+                ckpt.execute('INSERT INTO checkpoint_item VALUES (?,?,?)', (owner, str(row['number']), json.dumps(item)))
+        ckpt.close()
+        (folder_a / 'urls.json').unlink()
+        with self.assertRaisesRegex(ValueError, 'urls.json'):
+            batch_contract.control_batch(self.service, bid_a, 'retry_failed')
+        self.assertEqual(self._job(bid_a)['status'], 'failed')
+        self.assertEqual(cloud.jobs[cid_a]['upload'], 'failed')
+        self.assertIn('plan', self._job(bid_a))
+        self.assertFalse((self.service.root / 'automation-batches' / bid_a / 'results.json').exists())
+
+        # Case B: skip_excel_export=False and workbook .xlsx deleted -> retry_failed shortcut MUST reject & keep plan.
+        bid_b, cid_b, folder_b = trigger_cloud_first_manifest_failure('no_xlsx', False)
+        wb_path = Path(cloud.jobs[cid_b]['workbookPath'])
+        self.assertTrue(wb_path.is_file())
+        wb_path.unlink()
+        with self.assertRaisesRegex(ValueError, 'Excel'):
+            batch_contract.control_batch(self.service, bid_b, 'retry_failed')
+        self.assertEqual(self._job(bid_b)['status'], 'failed')
+        self.assertEqual(cloud.jobs[cid_b]['upload'], 'failed')
+        self.assertIn('plan', self._job(bid_b))
+        self.assertFalse((self.service.root / 'automation-batches' / bid_b / 'results.json').exists())
+
+        # Cloud retry regenerates the missing .xlsx and settles cleanly.
+        cloud.command(cid_b, 'retry')
+        self.until(lambda: self._job(bid_b)['status'] == 'done'
+                   and cloud.jobs[cid_b]['upload'] == 'ready' and cloud.active is None)
+        self.assertTrue(wb_path.is_file())
+        self.assertTrue((self.service.root / 'automation-batches' / bid_b / 'results.json').is_file())
+
+    def test_r4_3_summary_and_detail_stay_synced_on_queue_first_manifest_failure_and_after_recovery(self):
+        self.add_artwork('first', 'shirt', 'sku-01', 'red')
+        self.add_artwork('second', 'frame', 'sku-02', 'blue')
+        self.document['export'].update(mode='cloud', format='jpg', output='finished_r4_3', skip_excel_export=True)
+        plan = self.plan()
+        real_prepare = parallel_batch.prepare_product
+        cloud = self.service.cloud
+
+        # Initial partial failure on second.
+        with patch.object(cloud, 'schedule'), \
+                patch.object(
+                    parallel_batch, 'prepare_product',
+                    side_effect=lambda r, s, *a, **kw: (_ for _ in ()).throw(PermissionError('fail second'))
+                    if s.parent.name == 'second' else real_prepare(r, s, *a, **kw),
+                ):
+            bid = batch_contract.submit_batch(self.service, plan['plan_id'], 'r4-3-sync')['batch_id']
+            cid = self._job(bid)['cloudId']
+            self.until(lambda: self._job(bid)['status'] == 'failed' and self.service.control is None)
+
+        # Retry_failed finishes queue FIRST (status='done', refreshContractResults=True).
+        with patch.object(cloud, 'schedule'):
+            batch_contract.control_batch(self.service, bid, 'retry_failed')
+            self.until(lambda: self._job(bid)['status'] == 'done' and self.service.control is None)
+
+        folder = cloud.root / cid
+        sealed = json.loads((folder / 'items.json').read_bytes())
+        receipt = [
+            dict(number=i, file=item['file'], sha256=item['sha256'],
+                 fileId=f'r43-{i}', url=cloud.api + f'/img/r43-{i}')
+            for i, item in enumerate(sealed, 1)
+        ]
+        (folder / 'urls.json').write_text(json.dumps(dict(exportId=cid, rows=receipt)), encoding='utf-8')
+
+        # Remove 1 rendered file of sku-01 right before cloud _transfer -> commit_ready fails write_results_manifest.
+        detail_pre = batch_contract.get_batch(self.service, bid)
+        removed_file = Path(next(r['local_path'] for r in detail_pre['results'] if r['sku'] == 'sku-01' and r['slot'] == 4))
+        backup_bytes = removed_file.read_bytes()
+        removed_file.unlink()
+
+        cloud._transfer(cid)
+        self.until(lambda: cloud.jobs[cid]['upload'] == 'failed' and cloud.active is None)
+        self.assertEqual(cloud.jobs[cid].get('deliveryStage'), 'manifest')
+
+        # Summary and detail MUST agree strictly on every count while in failed/manifest state.
+        summary_fail = batch_contract.get_batch(self.service, bid, summary_only=True)
+        detail_fail = batch_contract.get_batch(self.service, bid, summary_only=False)
+        for field in (
+            'rendered_count', 'complete_count', 'complete_set_count',
+            'confirmed_count', 'failed_count', 'failed_set_count', 'ready_to_fill',
+        ):
+            self.assertEqual(summary_fail[field], detail_fail[field], f'manifest-fail mismatch on {field}')
+        self.assertEqual(summary_fail['failed_count'], 1)
+        self.assertEqual(summary_fail['failed_set_count'], 1)
+        self.assertFalse(summary_fail['ready_to_fill'])
+
+        # Restore file and recover via UI cloud retry -> failed_count/failed_set_count MUST reset to 0 in summary & detail.
+        removed_file.write_bytes(backup_bytes)
+        cloud.command(cid, 'retry')
+        self.until(lambda: cloud.jobs[cid]['upload'] == 'ready' and cloud.active is None)
+
+        summary_ok = batch_contract.get_batch(self.service, bid, summary_only=True)
+        detail_ok = batch_contract.get_batch(self.service, bid, summary_only=False)
+        manifest_data = json.loads((self.service.root / 'automation-batches' / bid / 'results.json').read_text(encoding='utf-8'))
+        for field in (
+            'rendered_count', 'complete_count', 'complete_set_count',
+            'confirmed_count', 'failed_count', 'failed_set_count', 'ready_to_fill',
+        ):
+            self.assertEqual(summary_ok[field], detail_ok[field], f'recovered mismatch on {field}')
+            self.assertEqual(summary_ok[field], manifest_data[field], f'manifest mismatch on {field}')
+        self.assertEqual((summary_ok['failed_count'], summary_ok['failed_set_count']), (0, 0))
+        self.assertTrue(summary_ok['ready_to_fill'])
+
+    def test_r4_4_nul_byte_local_path_and_non_dict_identity_never_crash_or_stall_queue(self):
+        self.add_artwork('first', 'shirt', 'sku-01', 'red')
+        self.add_artwork('second', 'frame', 'sku-02', 'blue')
+        plan = self.plan()
+        real_prepare = parallel_batch.prepare_product
+
+        with patch.object(
+            parallel_batch, 'prepare_product',
+            side_effect=lambda r, s, *a, **kw: (_ for _ in ()).throw(PermissionError('fail second'))
+            if s.parent.name == 'second' else real_prepare(r, s, *a, **kw),
+        ):
+            bid1 = batch_contract.submit_batch(self.service, plan['plan_id'], 'r4-4-b1')['batch_id']
+            self.until(lambda: self._job(bid1)['status'] == 'partial' and self.service.control is None)
+
+        # Case A: Embedded NUL byte in products/1.json local_path must NOT raise ValueError in get_batch or stall queue.
+        p1 = self.service.root / 'automation-batches' / bid1 / 'products' / '1.json'
+        data = json.loads(p1.read_text(encoding='utf-8'))
+        data['files'][0]['local_path'] = data['files'][0]['local_path'] + '\x00evil'
+        p1.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+
+        detail_nul = batch_contract.get_batch(self.service, bid1)
+        self.assertFalse(detail_nul['ready_to_fill'])
+        self.assertGreaterEqual(detail_nul['failed_count'], 1)
+
+        # Queue batch 2 behind batch 1 and run retry_failed on batch 1 -> batch 1 must finish cleanly (not stuck running)
+        # and batch 2 must dispatch & complete!
+        self.service.queue.command('hold')
+        bid2 = batch_contract.submit_batch(self.service, plan['plan_id'], 'r4-4-b2')['batch_id']
+        self.assertEqual(self._job(bid2)['status'], 'pending')
+        batch_contract.control_batch(self.service, bid1, 'retry_failed')
+        self.until(lambda: self._job(bid1)['status'] in ('partial', 'failed') and self.service.control is None)
+        self.service.queue.command('start')
+        self.until(lambda: self._job(bid2)['status'] == 'done' and self.service.control is None)
+
+        # Case B: Corrupt non-dict 'identity' (a non-empty list) in 运行状态.json must NOT raise AttributeError.
+        shirt_entry = next(h for h in self.service.history if h.get('queue_id') == bid1 and 'shirt' in h.get('template_ids', []))
+        state_path = Path(shirt_entry['path']) / '运行状态.json'
+        state_obj = json.loads(state_path.read_text(encoding='utf-8'))
+        state_obj['identity'] = ['corrupted-list', 123]
+        state_path.write_text(json.dumps(state_obj, ensure_ascii=False), encoding='utf-8')
+
+        detail_list_ident = batch_contract.get_batch(self.service, bid1)
+        self.assertFalse(detail_list_ident['ready_to_fill'])
+        check_list_ident = batch_contract.verify_completed_batch(
+            self.service, self._job(bid1)['plan'], job=self._job(bid1),
+        )
+        self.assertFalse(check_list_ident['ok'])
+
+    def test_r4_5_tampered_local_proof_never_laundered_and_foreign_file_never_overwritten(self):
+        self.add_artwork('first', 'shirt', 'sku-01', 'red')
+        self.add_artwork('second', 'frame', 'sku-02', 'blue')
+        out_dir = Path(tempfile.mkdtemp(prefix='r4_5_out_'))
+        self.addCleanup(shutil.rmtree, out_dir, True)
+        self.document['export']['output'] = str(out_dir)
+        plan = self.plan()
+        real_prepare = parallel_batch.prepare_product
+
+        with patch.object(
+            parallel_batch, 'prepare_product',
+            side_effect=lambda r, s, *a, **kw: (_ for _ in ()).throw(PermissionError('fail second'))
+            if s.parent.name == 'second' else real_prepare(r, s, *a, **kw),
+        ):
+            bid = batch_contract.submit_batch(self.service, plan['plan_id'], 'r4-5-proof')['batch_id']
+            self.until(lambda: self._job(bid)['status'] == 'partial' and self.service.control is None)
+
+        detail = batch_contract.get_batch(self.service, bid)
+        slot4 = Path(next(r['local_path'] for r in detail['results'] if r['sku'] == 'sku-01' and r['slot'] == 4))
+        slot1 = Path(next(r['local_path'] for r in detail['results'] if r['sku'] == 'sku-01' and r['slot'] == 1))
+        orig_stat = slot4.stat()
+        orig_bytes = slot4.read_bytes()
+
+        # Replace slot4 with an external copy (different inode, identical bytes & mtime) AND forge local_ids
+        # in 运行状态.json + 批次进度追加.jsonl to match the external copy's new inode (making local_proof invalid).
+        tmp = slot4.parent.parent / 'foreign_r4_5.png'
+        tmp.write_bytes(orig_bytes)
+        slot4.unlink()
+        tmp.rename(slot4)
+        os.utime(slot4, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+        foreign_stat = slot4.stat()
+        self.assertNotEqual(foreign_stat.st_ino, orig_stat.st_ino)
+        forged_id = [str(foreign_stat.st_dev), str(foreign_stat.st_ino), foreign_stat.st_size, foreign_stat.st_mtime_ns]
+
+        shirt_entry = next(h for h in self.service.history if h.get('queue_id') == bid and 'shirt' in h.get('template_ids', []))
+        shirt_dir = Path(shirt_entry['path'])
+        state_path = shirt_dir / '运行状态.json'
+        state_obj = json.loads(state_path.read_text(encoding='utf-8'))
+        key = next(iter(state_obj['records']))
+        slot4_rel = next(o for o in state_obj['records'][key]['outputs'] if o.endswith(slot4.name))
+        state_obj['records'][key]['local_ids'][slot4_rel] = forged_id
+        state_path.write_text(json.dumps(state_obj, ensure_ascii=False), encoding='utf-8')
+        (shirt_dir / parallel_batch.JOURNAL).write_text('', encoding='utf-8')
+
+        slot1.unlink()
+        batch_contract.control_batch(self.service, bid, 'retry')
+        self.until(lambda: self._job(bid)['status'] in ('partial', 'failed', 'done') and self.service.control is None)
+
+        # Must reject (invalid local_proof), keep external file untouched, and NOT launder it into batch_delete ownership.
+        self.assertNotEqual(self._job(bid)['status'], 'done')
+        self.assertEqual(slot4.stat().st_ino, foreign_stat.st_ino)
+        self.assertEqual(slot4.read_bytes(), orig_bytes)
+        preview = self.service.batch_cleanup.preview(path=shirt_entry['path'])
+        self.assertEqual(preview['deleteCount'], 1)
+        self.assertEqual(preview['keepCount'], 1)
+        self.assertIn(str(slot4), [ex['path'] for ex in preview['retainedExamples']])
+
+        # Also: if local_ids is missing completely and a foreign file with DIFFERENT bytes sits at slot4, never overwrite it.
+        foreign_bytes = b'unrelated-user-file-must-not-be-overwritten'
+        slot4.write_bytes(foreign_bytes)
+        state_obj2 = json.loads(state_path.read_text(encoding='utf-8'))
+        state_obj2['records'][key].pop('local_ids', None)
+        state_obj2['records'][key].pop('local_proof', None)
+        state_path.write_text(json.dumps(state_obj2, ensure_ascii=False), encoding='utf-8')
+        (shirt_dir / parallel_batch.JOURNAL).write_text('', encoding='utf-8')
+
+        batch_contract.control_batch(self.service, bid, 'retry')
+        self.until(lambda: self._job(bid)['status'] in ('partial', 'failed', 'done') and self.service.control is None)
+        self.assertNotEqual(self._job(bid)['status'], 'done')
+        self.assertEqual(slot4.read_bytes(), foreign_bytes)
+
+    def test_r4_6_retry_failed_shares_per_scene_repair_and_keeps_sibling_proof(self):
+        self.add_artwork('first', 'shirt', 'sku-01', 'red')
+        self.add_artwork('second', 'frame', 'sku-02', 'blue')
+        out_dir = Path(tempfile.mkdtemp(prefix='r4_6_out_'))
+        self.addCleanup(shutil.rmtree, out_dir, True)
+        self.document['export'].update(mode='cloud', format='jpg', output=str(out_dir), skip_excel_export=True)
+        plan = self.plan()
+        real_prepare = parallel_batch.prepare_product
+        cloud = self.service.cloud
+
+        # Initial run: first succeeds (2 scenes with valid local_proof), second fails.
+        with patch.object(cloud, 'schedule'), \
+                patch.object(
+                    parallel_batch, 'prepare_product',
+                    side_effect=lambda r, s, *a, **kw: (_ for _ in ()).throw(PermissionError('fail second'))
+                    if s.parent.name == 'second' else real_prepare(r, s, *a, **kw),
+                ):
+            bid = batch_contract.submit_batch(self.service, plan['plan_id'], 'r4-6-retry-failed-scene')['batch_id']
+            cid = self._job(bid)['cloudId']
+            self.until(lambda: self._job(bid)['status'] == 'failed' and self.service.control is None)
+
+        detail = batch_contract.get_batch(self.service, bid)
+        slot4 = Path(next(r['local_path'] for r in detail['results'] if r['sku'] == 'sku-01' and r['slot'] == 4))
+        slot1 = Path(next(r['local_path'] for r in detail['results'] if r['sku'] == 'sku-01' and r['slot'] == 1))
+        before_slot4 = (slot4.stat().st_ino, slot4.stat().st_mtime_ns)
+
+        shirt_entry = next(h for h in self.service.history if h.get('queue_id') == bid and 'shirt' in h.get('template_ids', []))
+        shirt_dir = Path(shirt_entry['path'])
+        state_before = json.loads((shirt_dir / '运行状态.json').read_text(encoding='utf-8'))
+        first_key = next(iter(state_before['records']))
+        slot4_rel = next(o for o in state_before['records'][first_key]['outputs'] if o.endswith(slot4.name))
+        orig_slot4_id = list(state_before['records'][first_key]['local_ids'][slot4_rel])
+
+        # Delete slot1, run normal retry with a transient error on first so first becomes '失败' with prior_success.
+        slot1.unlink()
+        with patch.object(cloud, 'schedule'), \
+                patch.object(
+                    parallel_batch, 'prepare_product',
+                    side_effect=lambda r, s, *a, **kw: (_ for _ in ()).throw(OSError('transient render error'))
+                    if s.parent.name == 'first' else real_prepare(r, s, *a, **kw),
+                ):
+            batch_contract.control_batch(self.service, bid, 'retry')
+            self.until(lambda: self._job(bid)['status'] == 'failed' and self.service.control is None)
+
+        # Now recover via retry_failed: MUST only render the 1 missing scene, keep intact slot4 untouched,
+        # preserve orig_slot4_id (NOT an unpublished stage inode!), and keep valid batch_delete ownership + cloud seal.
+        first_scene_calls = []
+
+        def spy_prepare(r, s, *a, **kw):
+            if s.parent.name == 'first':
+                first_scene_calls.append(kw.get('scene_indices'))
+            return real_prepare(r, s, *a, **kw)
+
+        with patch.object(cloud, 'schedule'), \
+                patch.object(parallel_batch, 'prepare_product', side_effect=spy_prepare):
+            batch_contract.control_batch(self.service, bid, 'retry_failed')
+            self.until(lambda: self._job(bid)['status'] == 'done' and self.service.control is None)
+
+        self.assertEqual(len(first_scene_calls), 1)
+        self.assertEqual(len(first_scene_calls[0]), 1)
+        self.assertEqual((slot4.stat().st_ino, slot4.stat().st_mtime_ns), before_slot4)
+        self.assertTrue((cloud.root / cid / 'items.json').is_file())
+
+        state_after = json.loads((shirt_dir / '运行状态.json').read_text(encoding='utf-8'))
+        self.assertEqual(state_after['records'][first_key]['local_ids'][slot4_rel], orig_slot4_id)
+        owned_after = self.service.batch_cleanup.owned_ids(
+            shirt_entry, shirt_dir, shirt_dir, first_key, state_after['records'][first_key],
+        )
+        self.assertEqual(owned_after.get(slot4_rel), orig_slot4_id)
+        self.assertEqual(len(owned_after), 2)
+        preview = self.service.batch_cleanup.preview(path=shirt_entry['path'])
+        self.assertEqual(preview['deleteCount'], 3)
+        self.assertEqual(preview['keepCount'], 0)
 
 
 if __name__ == '__main__':

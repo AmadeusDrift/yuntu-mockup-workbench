@@ -927,7 +927,7 @@ class CloudExports:
                 if refresh_queue_id:
                     qjob = next((j for j in self.service.queue.jobs
                                  if j['id'] == refresh_queue_id and j.get('contract')), None)
-                    if qjob and (qjob['status'] == 'done' or qjob.get('results_write_pending')):
+                    if qjob and qjob['status'] != 'running' and (qjob['status'] == 'done' or qjob.get('results_write_pending')):
                         import batch_contract
                         manifest_kwargs = dict(
                             assume_upload='ready',
@@ -945,17 +945,40 @@ class CloudExports:
                             )
                         except (OSError, ValueError) as exc:
                             self.update(ident, deliveryStage='manifest', persist=False)
+                            snapshot = batch_contract.progress_snapshot(
+                                self.service, refresh_queue_id, assume_upload='failed',
+                            )
+                            if snapshot is not None:
+                                jobs = list(self.service.queue.jobs)
+                                q_idx = next((i for i, j in enumerate(jobs) if j['id'] == refresh_queue_id), None)
+                                if q_idx is not None:
+                                    jobs[q_idx] = dict(jobs[q_idx], contract_progress=snapshot)
+                                    self.service.queue._commit(jobs)
                             raise PermissionError(f'批次结果清单 results.json 写入失败，请解除占用或核对成品后重试：{exc}') from exc
-                        if qjob.get('results_write_pending'):
-                            jobs = list(self.service.queue.jobs)
-                            q_idx = next(i for i, j in enumerate(jobs) if j['id'] == refresh_queue_id)
-                            recovered = dict(qjob, status='done', message='')
-                            recovered.pop('results_write_pending', None)
-                            recovered.pop('results_refresh_required', None)
-                            recovered.pop('plan', None)
-                            jobs[q_idx] = recovered
+                        jobs = list(self.service.queue.jobs)
+                        q_idx = next((i for i, j in enumerate(jobs) if j['id'] == refresh_queue_id), None)
+                        if q_idx is not None:
+                            done_progress = dict(
+                                rendered_count=qjob['images'],
+                                rendered_sets=qjob['count'],
+                                failed_count=0,
+                                failed_set_count=0,
+                                complete_count=qjob['images'],
+                                complete_set_count=qjob['count'],
+                                confirmed_count=qjob['images'],
+                                verified=True,
+                            )
+                            if 'task_id' in qjob.get('contract_progress', {}):
+                                done_progress['task_id'] = qjob['contract_progress']['task_id']
+                            updated_qjob = dict(jobs[q_idx], contract_progress=done_progress)
+                            if qjob.get('results_write_pending'):
+                                updated_qjob.update(status='done', message='')
+                                updated_qjob.pop('results_write_pending', None)
+                                updated_qjob.pop('results_refresh_required', None)
+                                updated_qjob.pop('plan', None)
+                                recovered_queue = True
+                            jobs[q_idx] = updated_qjob
                             self.service.queue._commit(jobs)
-                            recovered_queue = True
                 if refresh_queue_id and (recovered_queue or (qjob and qjob['status'] == 'done')):
                     extra_updates = dict(extra_updates, refreshContractResults=False)
                 self.update(ident, **extra_updates, **delivered)

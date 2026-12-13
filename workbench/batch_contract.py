@@ -308,7 +308,7 @@ def _trusted_batch_context(service, batch_id, plan, *, job=None, require_local_f
             continue
         try:
             directory = Path(raw_path).resolve()
-        except OSError:
+        except (OSError, ValueError):
             continue
         if output_root not in directory.parents:
             continue
@@ -318,7 +318,8 @@ def _trusted_batch_context(service, batch_id, plan, *, job=None, require_local_f
             state = batch_recovery.stored_state(directory)
             if isinstance(state, dict):
                 recs = state.get('records')
-                ident_digests = (state.get('identity') or {}).get('digests')
+                identity = state.get('identity')
+                ident_digests = identity.get('digests') if isinstance(identity, dict) else None
                 if isinstance(recs, dict):
                     records = recs
                 if isinstance(ident_digests, dict):
@@ -408,7 +409,13 @@ def _inspect_product(service, folder, product, product_rows, *, require_local_fi
                 or not isinstance(trusted_rec.get('sha256'), dict)):
             reason = f'产品账本与本批运行记录不符 products/{first}.json（SKU {sku}）'
             return all_errored(reason, reason)
-        trusted_sha = {Path(k).as_posix(): v for k, v in trusted_rec['sha256'].items() if isinstance(k, str)}
+        trusted_sha = {}
+        for k, v in trusted_rec['sha256'].items():
+            if isinstance(k, str) and '\x00' not in k:
+                try:
+                    trusted_sha[Path(k).as_posix()] = v
+                except ValueError:
+                    continue
 
     entries = []
     reasons = []
@@ -434,7 +441,7 @@ def _inspect_product(service, folder, product, product_rows, *, require_local_fi
             if local_path is None:
                 if require_local_files:
                     item_error = f'产品账本缺少本地路径 products/{first}.json（SKU {sku}）'
-            elif not isinstance(local_path, str) or not local_path:
+            elif not isinstance(local_path, str) or not local_path or '\x00' in local_path:
                 item_error = f'产品账本本地路径无效 products/{first}.json（SKU {sku}）'
             else:
                 target = Path(local_path)
@@ -460,7 +467,7 @@ def _inspect_product(service, folder, product, product_rows, *, require_local_fi
                                 item_error = f'已成功成品文件缺失：{target.name}（SKU {sku}）'
                             elif verify_hash and parallel_batch.sha256(target) != entry['sha256']:
                                 item_error = f'已成功成品文件校验失败：{target.name}（SKU {sku}）'
-                    except OSError:
+                    except (OSError, ValueError):
                         item_error = f'已成功成品文件无法读取：{target.name}（SKU {sku}）'
         if item_error:
             entries.append(dict(local_path=None, sha256=None, error=item_error))
@@ -676,7 +683,7 @@ def _base_row(row):
     return base
 
 
-def _delivery(service, job, mode, rows):
+def _delivery(service, job, mode, rows, *, require_formal_receipt=False):
     if mode == 'local':
         return None, {}, None, None, 0, ''
     if mode == 'cloud':
@@ -686,13 +693,16 @@ def _delivery(service, job, mode, rows):
         folder = service.cloud.root / ident
         upload = status.get('upload', 'waiting')
         links = {}
-        if (folder / 'urls.json').is_file():
+        urls_file = folder / 'urls.json'
+        if urls_file.is_file():
             from cloud_export import receipt_links
             try:
                 items, urls = receipt_links(folder, {'exportId': ident, 'rows': rows}, service.cloud.api)
                 links = {number: (items[number - 1]['sha256'], url) for number, url in urls.items()}
             except (ValueError, OSError, KeyError, TypeError) as exc:
                 return 'failed', {}, None, None, 0, str(exc)
+        elif require_formal_receipt:
+            return 'failed', {}, None, None, 0, '云图回执 urls.json 缺失，无法结单'
         elif (folder / 'cloud.sqlite3').is_file():
             from cloud_export import checkpoint_links
             try:
@@ -742,8 +752,10 @@ def _summary(service, job, offset, limit):
             live = job.get('contract_progress', {})
         cloud = service.cloud.jobs.get(job.get('cloudId'), {})
         nas = next((h['nas'] for h in service.history if h.get('nas', {}).get('exportId') == job['exportId']), {}) if 'exportId' in job else {}
-        generated = image_count if render == 'done' else live.get('rendered_count', 0)
-        done_sets = set_count if render == 'done' else live.get('rendered_sets', 0)
+        cloud_manifest_failed = bool('cloudId' in job and cloud.get('upload') == 'failed' and cloud.get('deliveryStage') == 'manifest')
+        use_verified = bool(live.get('verified') and (render in ('partial', 'failed') or cloud_manifest_failed))
+        generated = live.get('rendered_count', 0) if use_verified else (image_count if render == 'done' else live.get('rendered_count', 0))
+        done_sets = live.get('rendered_sets', 0) if use_verified else (set_count if render == 'done' else live.get('rendered_sets', 0))
         workbook = None
         upload = None
         message = ''
@@ -751,7 +763,7 @@ def _summary(service, job, offset, limit):
         complete = generated
         if 'cloudId' in job:
             upload = cloud.get('upload', 'waiting')
-            if render in ('partial', 'failed') and live.get('verified'):
+            if use_verified:
                 done_sets = live.get('complete_set_count', 0)
                 complete = live.get('complete_count', 0)
                 confirmed = live.get('confirmed_count', complete)
@@ -770,8 +782,8 @@ def _summary(service, job, offset, limit):
             confirmed, message = max(complete, nas.get('writtenImageCount', 0)), nas.get('message', '')
             workbook = nas.get('workbook') if upload == 'ready' else None
         status = _status(render, upload)
-        failed_count = live.get('failed_count', 0)
-        failed_sets = live.get('failed_set_count', 0)
+        failed_count = 0 if status == 'done' else live.get('failed_count', 0)
+        failed_sets = 0 if status == 'done' else live.get('failed_set_count', 0)
         if render == 'failed' and not generated and not failed_count and job['message']:
             failed_count, failed_sets = image_count, set_count
         processed = task['progress'] if task and job['status'] == 'running' else set_count if render == 'done' else done_sets + failed_sets
@@ -803,13 +815,31 @@ def _build_batch_detail(service, job, *, render_override=None, assume_render=Non
     explicit = plan['explicit']
     rows = explicit['rows']
     folder = _batch_directory(service, batch_id)
-    upload, links, workbook, destination, confirmed, delivery_message = _delivery(service, job, explicit['mode'], rows)
+    require_formal = bool(explicit['mode'] == 'cloud' and assume_upload == 'ready')
+    upload, links, workbook, destination, confirmed, delivery_message = _delivery(
+        service, job, explicit['mode'], rows, require_formal_receipt=require_formal,
+    )
     if assume_upload is not None:
         upload = assume_upload
     if assume_workbook is not _UNSET:
         workbook = assume_workbook
     if assume_confirmed is not None:
         confirmed = assume_confirmed
+    if require_formal and upload == 'ready' and workbook is not None:
+        try:
+            wb_path = Path(workbook)
+            if not wb_path.is_file() or wb_path.is_symlink():
+                upload = 'failed'
+                workbook = None
+                delivery_message = 'Excel 链接表文件缺失，请重新生成后结单'
+        except (OSError, ValueError):
+            upload = 'failed'
+            workbook = None
+            delivery_message = 'Excel 链接表路径无效，请重新生成后结单'
+    cloud_stage = None
+    if explicit['mode'] == 'cloud' and job.get('cloudId'):
+        with service.lock:
+            cloud_stage = service.cloud.jobs.get(job['cloudId'], {}).get('deliveryStage')
     items = []
     completed_sets = failed_sets = 0
     require_local = explicit['mode'] in ('local', 'cloud')
@@ -859,7 +889,8 @@ def _build_batch_detail(service, job, *, render_override=None, assume_render=Non
     failed = sum(bool(item['error']) for item in items)
     status = _status(render, upload)
     final_message = (job['message'] or delivery_message) if assume_message is _UNSET else assume_message
-    confirmed_out = (complete if render in ('partial', 'failed') else max(complete, confirmed)) if upload is not None else 0
+    manifest_failed = bool(upload == 'failed' and cloud_stage == 'manifest')
+    confirmed_out = (complete if (render in ('partial', 'failed') or manifest_failed) else max(complete, confirmed)) if upload is not None else 0
     details = dict(schema_version=1, batch_id=batch_id, status=status, render=render, upload=upload,
                    set_count=sum(map(len, explicit['products'])), image_count=len(rows), rendered_count=rendered,
                    confirmed_count=confirmed_out, complete_count=complete,
@@ -937,6 +968,35 @@ def write_results_manifest(service, batch_id, *, assume_render=None, assume_uplo
         folder.mkdir(parents=True, exist_ok=True)
         engine.write_json(manifest, details | {'results': items})
     return str(manifest)
+
+
+def progress_snapshot(service, batch_id, *, assume_render=None, assume_upload=None, assume_message=_UNSET):
+    with service.lock:
+        job = _job(service, batch_id)
+        if not job:
+            return None
+        prev_task_id = job.get('contract_progress', {}).get('task_id')
+    _folder, details, _items = _build_batch_detail(
+        service, job,
+        assume_render=assume_render,
+        assume_upload=assume_upload,
+        assume_message=assume_message,
+    )
+    snapshot = dict(
+        rendered_count=details['rendered_count'],
+        rendered_sets=(details['set_count'] - details['failed_set_count'] if details['failed_set_count'] else (
+            details['set_count'] if details['rendered_count'] == details['image_count'] else details['complete_set_count']
+        )),
+        failed_count=details['failed_count'],
+        failed_set_count=details['failed_set_count'],
+        complete_count=details['complete_count'],
+        complete_set_count=details['complete_set_count'],
+        confirmed_count=details['confirmed_count'],
+        verified=True,
+    )
+    if prev_task_id is not None:
+        snapshot['task_id'] = prev_task_id
+    return snapshot
 
 
 def _start_pending(service, batch_id):
