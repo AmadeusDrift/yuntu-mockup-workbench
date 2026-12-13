@@ -21,6 +21,9 @@ def plan_explicit_outputs(templates, artworks, file_format, safe_name, *, delive
             if source in products[index]:
                 raise ValueError(f'同一模板的印花路径重复：{source}')
             product = products[index][source] = dict(folder=sku, files=[], number=len(rows) + 1)
+            for field in ('artwork_id', 'variant_id'):
+                if field in artwork:
+                    product[field] = artwork[field]
             for scene in template['scenes']:
                 if scene['mode'] == 'skip':
                     continue
@@ -36,8 +39,12 @@ def plan_explicit_outputs(templates, artworks, file_format, safe_name, *, delive
                     raise ValueError(f'成品路径过长或重名：{relative}')
                 files.add(relative.casefold())
                 product['files'].append(filename)
-                rows.append(dict(template=index, template_id=template['id'], source=source,
-                                 scene_id=scene['id'], sku=sku, slot=slot, file=relative))
+                row = dict(template=index, template_id=template['id'], source=source,
+                           scene_id=scene['id'], sku=sku, slot=slot, file=relative)
+                for field in ('artwork_id', 'variant_id'):
+                    if field in artwork:
+                        row[field] = artwork[field]
+                rows.append(row)
         if not products[index]:
             raise ValueError(f'模板 {template["id"]} 没有指定印花')
     if delivery and (missing := sku_spelling.keys() - main):

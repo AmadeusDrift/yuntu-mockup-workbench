@@ -143,7 +143,7 @@ class Service:
         if self.task['status'] in ('running', 'paused', 'stopping'):
             raise ValueError('请先等待当前任务完成，或停止并保存进度')
 
-    def start(self, kind, fn, *, queue_id=None, nas_id=None, cloud_id=None, output_directory=None, resume_path=None):
+    def start(self, kind, fn, *, queue_id=None, nas_id=None, cloud_id=None, output_directory=None, resume_path=None, failed_only=False):
         with self.lock:
             self.idle_required()
             if resume_path:
@@ -155,6 +155,9 @@ class Service:
             self.task.pop('nasExportId', None)
             self.task.pop('outputDirectory', None)
             self.task.pop('resumePath', None)
+            self.task.pop('failed_only', None)
+            if failed_only:
+                self.task['failed_only'] = True
             if resume_path:
                 self.task['resumePath'] = str(resume_path)
             self.task.pop('cloudExportId', None)
@@ -859,8 +862,13 @@ class Service:
 
     def run_prepared_batch(self, plan, resume=None):
         if 'explicit' in plan:
-            from batch_contract import verify_inputs
-            verify_inputs(plan)
+            from batch_contract import failed_retry_targets, verify_inputs
+            if plan.get('failed_only') is True:
+                failed_templates, failed_artworks = failed_retry_targets(self, plan)
+                verify_inputs(plan, only_templates=failed_templates, only_artworks=failed_artworks)
+                plan = dict(plan, _failed_artworks=sorted(failed_artworks))
+            else:
+                verify_inputs(plan)
         if 'cloud' in plan:
             return self.cloud.run(plan)
         if 'nas' in plan:
@@ -870,11 +878,15 @@ class Service:
     def run_local_batch(self, plan, resume=None, *, on_product=None):
         templates, settings = copy.deepcopy(plan['templates']), plan['settings']
         input_folder = Path(plan['input'])
+        failed_only = plan.get('failed_only') is True
         with self.lock:
             self.batch_cleanup.require_input_available(input_folder)
             sources = [str(input_folder)]
             if plan.get('explicit'):
+                failed_artworks = plan.get('_failed_artworks') if failed_only else None
                 for name, _, _ in plan['files']:
+                    if failed_artworks is not None and name not in failed_artworks:
+                        continue
                     self.batch_cleanup.require_input_available(Path(name))
                     sources.append(name)
             self.control.batch_sources = tuple(sources)
@@ -883,10 +895,10 @@ class Service:
         scene_selection, scene_numbers = plan['scene_selection'], plan['scene_numbers']
         flat_plans = plan['flat_plans']
         flat = flat_plans is not None
-        failed_only = plan.get('failed_only') is True
         explicit = plan.get('explicit')
+        retry_states = None
         if explicit:
-            from batch_contract import render_options, template_files
+            from batch_contract import init_retry_progress, render_options, template_files
         queue_id = self.task.get('queue_id')
         cloud_id = plan.get('cloud', {}).get('exportId')
         if resume:
@@ -961,6 +973,8 @@ class Service:
         render_total = sum(map(len, explicit['products'])) if explicit else len(templates) * count
         if failed_only:
             render_total = retry_count
+            if explicit:
+                retry_states = init_retry_progress(self, plan)
         finished = 0
         image_pattern = settings.get('naming', {}).get('image', '')
         uses_template_name = any(field == 'template' for _, field, _, _ in Formatter().parse(image_pattern))
@@ -1007,7 +1021,8 @@ class Service:
                     batch_settings['batch_scene_ids'] = scene_selection[template['id']]
                 if uses_template_name:
                     batch_settings['batch_template_name'] = template['name']
-                explicit_arguments = ({'explicit_output': render_options(self, plan, index, lambda: batch_folder)}
+                explicit_arguments = ({'explicit_output': render_options(self, plan, index, lambda: batch_folder,
+                                                                         retry_states=retry_states)}
                                       if explicit else {})
                 dest, state = engine.batch(manifest, input_folder, template_output, batch_settings,
                     limit=limit, resume=saved, control=self.control,

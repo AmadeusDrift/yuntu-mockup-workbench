@@ -352,13 +352,17 @@ class CloudExports:
         product = str(value.get('product', '')).strip() or '、'.join(Path(t.get('path') or t['name']).stem for t in plan['templates'])
         if not 1 <= len(product) <= 150:
             raise ValueError('产品名称须为 1 至 150 个字符')
+        skip_excel = value.get('skip_excel_export', False)
+        if type(skip_excel) is not bool:
+            raise ValueError('skip_excel_export 须为布尔值')
         rows = nas_export.product_rows(plan, files, cloud=True, local_layout=persistent)
         if not rows:
             raise ValueError('本批没有可导出的图片')
         return dict(exportId=uuid.uuid4().hex, batchId=str(uuid.uuid4()), owner=owner,
                     operatorId=operator, groupId=group['id'], groupLabel=group['name'], product=product,
                     archiveDate=nas_export.admission_date(), rows=rows,
-                    **({'localOutput': plan['output']} if persistent else {}))
+                    **({'localOutput': plan['output']} if persistent else {}),
+                    **({'skip_excel_export': True} if skip_excel else {}))
 
     def register(self, plan, queue_id=None):
         batch = plan['cloud']
@@ -377,7 +381,7 @@ class CloudExports:
             else:
                 engine.write_json(plan_file, plan)
             slots = [len(selected) for _, selected in plan['scene_numbers']]
-            upload_plan = {k:v for k,v in batch.items() if k != 'rows'}
+            upload_plan = {k:v for k,v in batch.items() if k not in ('rows', 'skip_excel_export')}
             upload_plan.update(slots=slots, artworks=len(plan['files']), imageCount=len(batch['rows']))
             if 'explicit' in plan:
                 upload_plan['groupArtworks'] = [len(group) for group in plan['explicit']['products']]
@@ -385,6 +389,9 @@ class CloudExports:
             job = {k: batch[k] for k in ('exportId','operatorId','groupLabel','product','archiveDate')}
             if 'localOutput' in batch:
                 job['output'] = batch['localOutput']
+            if batch.get('skip_excel_export'):
+                job['skipExcelExport'] = True
+                job['workbookPath'] = None
             job.update(queueId=queue_id, imageCount=len(batch['rows']), templates=[t['name'] for t in plan['templates']],
                        generated=0, confirmed=0, setCount=sum(upload_plan.get('groupArtworks', [len(plan['files'])] * len(slots))),
                        completeSets=0, partialSets=0, render='queued', upload='waiting',
@@ -501,9 +508,12 @@ class CloudExports:
         items = [dict(file=file, sku=sku, slot=slot, sha256=sha) for file, sku, slot, sha in
                  ledger.db.execute('SELECT file,sku,slot,sha FROM files ORDER BY number')]
         nas_export.check_inventory(rows, items)
-        workbook = (Path(results[0]) / '产品图片链接.xlsx' if len(results) == 1
-                    else root / f"产品图片链接-{batch['exportId']}.xlsx")
-        self.update(batch['exportId'], workbookPath=str(workbook), resultDirectories=results.copy())
+        if batch.get('skip_excel_export'):
+            self.update(batch['exportId'], workbookPath=None, resultDirectories=results.copy())
+        else:
+            workbook = (Path(results[0]) / '产品图片链接.xlsx' if len(results) == 1
+                        else root / f"产品图片链接-{batch['exportId']}.xlsx")
+            self.update(batch['exportId'], workbookPath=str(workbook), resultDirectories=results.copy())
         engine.write_json(folder / 'items.json', items)
 
     def schedule(self, ident):
@@ -901,15 +911,37 @@ class CloudExports:
             counts = job.get('groupSetCounts', [job['groupSetCount']] * len(job['groupImageCounts']))
             delivered['groupConfirmed'] = [dict(confirmed=total, completeSets=count, partialSets=0)
                                            for total, count in zip(job['groupImageCounts'], counts)]
+        refresh_queue_id = job.get('queueId') if job.get('refreshContractResults') else None
+        if batch.get('skip_excel_export'):
+            items, _links = receipt_links(folder, batch, self.api)
+            raw = json.dumps(dict(exportId=batch['exportId'], items=items), ensure_ascii=False).encode()
+            if 'localOutput' in batch:
+                self.update(ident, workbookPath=None, **delivered)
+            else:
+                self.update(ident, workbookPath=None, cleanup='pending', **delivered)
+                self._start_cleanup(ident, folder, batch, raw)
+            if refresh_queue_id:
+                with suppress(Exception):
+                    import batch_contract
+                    batch_contract.refresh_results(self.service, refresh_queue_id)
+            return
         if 'localOutput' in batch:
             destination = Path(self.jobs[ident]['workbookPath'])
             if Path(batch['localOutput']) not in destination.parents:
                 raise ValueError('本批 Excel 的保存位置无效')
             self._assemble_with_retry(folder, batch, destination)
             self.update(ident, **delivered)
+            if refresh_queue_id:
+                with suppress(Exception):
+                    import batch_contract
+                    batch_contract.refresh_results(self.service, refresh_queue_id)
             return
         raw = self._assemble_with_retry(folder, batch)
         self.update(ident, cleanup='pending', **delivered)
+        if refresh_queue_id:
+            with suppress(Exception):
+                import batch_contract
+                batch_contract.refresh_results(self.service, refresh_queue_id)
         self._start_cleanup(ident, folder, batch, raw)
 
     def hold(self, ident):
@@ -972,6 +1004,8 @@ class CloudExports:
             elif action == 'start' and job['upload'] == 'waiting' and job['render'] in ('running', 'complete') and job['generated'] and ident != self.active:
                 self.schedule(ident)
             elif action == 'open' and job['upload'] == 'ready':
+                if job.get('skipExcelExport') or ('workbookPath' in job and job['workbookPath'] is None):
+                    raise ValueError('本批已跳过生成 Excel 链接表')
                 os.startfile(job.get('workbookPath') or self.root / ident / '产品图片链接.xlsx')
             elif action == 'retry' and job['upload'] in ('failed','interrupted','paused','retrying'):
                 if self.active == ident:

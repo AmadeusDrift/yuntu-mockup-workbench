@@ -30,7 +30,7 @@ class TaskQueue:
         deliveries = {entry['nas']['exportId']: entry['nas'] for entry in self.service.history if 'nas' in entry}
         failures = {}
         for entry in self.service.history:
-            if entry.get('queue_id') and batch_recovery.production_entry(entry):
+            if entry.get('queue_id') and batch_recovery.production_entry(entry, allow_contract=True):
                 failures.setdefault(entry['queue_id'], []).append(entry)
         jobs = []
         for job in self.jobs:
@@ -132,8 +132,10 @@ class TaskQueue:
                 job = next((j for j in self.jobs if j['id'] == ident), None)
                 if not job or job['status'] not in ('partial', 'failed', 'stopped', 'interrupted') or 'plan' not in job:
                     raise ValueError('这组任务没有可重跑的失败项')
-                if (job.get('exportId') or job.get('contract') or
-                        not any(e.get('queue_id') == ident and batch_recovery.production_entry(e) for e in self.service.history)):
+                is_contract = bool(job.get('contract'))
+                if (job.get('exportId') or
+                        not any(e.get('queue_id') == ident and batch_recovery.production_entry(e, allow_contract=is_contract)
+                                for e in self.service.history)):
                     raise ValueError('这组任务没有可单独重跑的失败项')
                 if job.get('cloudId'):
                     batch_recovery.check_cloud(self.service, job['cloudId'])
@@ -202,9 +204,15 @@ class TaskQueue:
         try:
             self._commit([dict(j, status='running') if j is job else j for j in self.jobs])
             reserved = True
+            if failed_only and job.get('contract'):
+                (self.service.root / 'automation-batches' / job['id'] / 'results.json').unlink(missing_ok=True)
+                if job.get('cloudId') and job['cloudId'] in self.service.cloud.jobs:
+                    self.service.cloud.update(job['cloudId'], refreshContractResults=True)
             plan = dict(job['plan'], failed_only=True) if failed_only else job['plan']
             return self.service.start('batch', lambda: self.service.run_prepared_batch(plan), queue_id=job['id'],
-                               nas_id=job.get('exportId'), cloud_id=job.get('cloudId'), output_directory=None if job.get('exportId') or job.get('cloudId') else job['output'])
+                               nas_id=job.get('exportId'), cloud_id=job.get('cloudId'),
+                               output_directory=None if job.get('exportId') or job.get('cloudId') else job['output'],
+                               failed_only=failed_only)
         except Exception:
             self.running = False
             if reserved:
@@ -226,13 +234,15 @@ class TaskQueue:
             attempted = failures + sum(entry.get('counts', {}).get('success', 0) for entry in entries)
             missing_local = (not any(previous.get(key) for key in ('contract','cloudId','exportId')) and
                              attempted < previous['count'] * len(previous['templates']))
+            missing_contract = (bool(previous.get('contract')) and not previous.get('exportId')
+                                and attempted < previous['count'])
             status = 'done'
             message = ''
             if task['error']:
                 status, message = 'failed', task['error']
             elif stopped:
                 status, message = 'stopped', '已保存进度，可继续本组。'
-            elif missing_local or any(entry.get('status') in ('已停止', '处理中断') for entry in entries):
+            elif missing_local or missing_contract or any(entry.get('status') in ('已停止', '处理中断') for entry in entries):
                 status, message = 'stopped', '进度已保存，仍有未处理的印花，可继续本组。'
             elif failures:
                 status = 'partial' if any(e.get('counts', {}).get('success') for e in entries) else 'failed'
@@ -242,7 +252,9 @@ class TaskQueue:
                                                   for entry in reversed(entries))))
             progress = task.get('contract_progress', {})
             if job.get('contract') and progress.get('task_id') == task['task_id']:
-                job['contract_progress'] = progress.copy()
+                job['contract_progress'] = {k: progress[k] for k in
+                                            ('task_id', 'rendered_count', 'rendered_sets', 'failed_count', 'failed_set_count')
+                                            if k in progress}
             if job.get('exportId') and job['results']:
                 job['output'] = job['results'][-1]
             if status == 'done':
@@ -255,4 +267,16 @@ class TaskQueue:
                 self.jobs[index] = dict(self.jobs[index], status='interrupted', results=job['results'],
                                         message='队列进度未能写入磁盘，可重新排队检查并续跑。')
                 raise
+            if job.get('contract') and status == 'done' and task.get('failed_only'):
+                if job.get('cloudId'):
+                    cloud_job = self.service.cloud.jobs.get(job['cloudId'])
+                    if cloud_job is not None:
+                        if cloud_job.get('upload') == 'ready':
+                            import batch_contract
+                            batch_contract.refresh_results(self.service, ident)
+                        else:
+                            self.service.cloud.update(job['cloudId'], refreshContractResults=True)
+                elif not job.get('exportId'):
+                    import batch_contract
+                    batch_contract.refresh_results(self.service, ident)
         self._dispatch()

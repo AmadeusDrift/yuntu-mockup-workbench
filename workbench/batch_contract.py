@@ -18,6 +18,7 @@ PLAN_ID = re.compile(r'[a-f0-9]{64}')
 BATCH_NAMESPACE = uuid.UUID('fecae800-9310-49de-b887-d897dcdb01e4')
 EXPORT_MODES = {'cloud': '边套边传', 'local': '先套后传'}
 EXPORT_MODE_ERROR = '请选择边套边传（cloud）或先套后传（local）'
+PASSTHROUGH_FIELDS = ('artwork_id', 'variant_id')
 RENDER_SETTINGS = {'width', 'height', 'ppi', 'quality', 'trim', 'fit_policy', 'brightness', 'fit',
                    'orientation', 'rotation', 'scale', 'offset_x', 'offset_y', 'artwork_placements', 'format',
                    'artwork_scene_placements', 'acrylic', 'acrylic_width', 'match_hanging', 'attachment_points', 'stake_point',
@@ -108,16 +109,23 @@ def _artworks(rows, base, template_ids):
         ident = _required_text(row.get('template_id'), 'template_id')
         if ident not in template_ids:
             raise ValueError(f'印花 {path} 指定的模板不在本批：{ident}')
-        result.append(dict(path=path.as_posix(), template_id=ident, sku=_required_text(row.get('sku'), 'SKU'),
-                           sha256=_required_text(row.get('sha256'), '印花 SHA-256').lower()))
+        item = dict(path=path.as_posix(), template_id=ident, sku=_required_text(row.get('sku'), 'SKU'),
+                    sha256=_required_text(row.get('sha256'), '印花 SHA-256').lower())
+        for field in PASSTHROUGH_FIELDS:
+            if field in row and row[field] is not None:
+                item[field] = _required_text(row[field], field)
+        result.append(item)
     return result
 
 
 def _export(service, value, base):
     if not isinstance(value, dict) or not isinstance(value.get('mode'), str) or value['mode'] not in EXPORT_MODES:
         raise ValueError(EXPORT_MODE_ERROR)
-    if unknown := set(value) - {'mode', 'output', 'format', 'settings', 'product'}:
+    if unknown := set(value) - {'mode', 'output', 'format', 'settings', 'product', 'skip_excel_export'}:
         raise ValueError('export 含有不支持的字段：' + '、'.join(sorted(unknown)))
+    skip_excel = value.get('skip_excel_export', False)
+    if type(skip_excel) is not bool:
+        raise ValueError('export.skip_excel_export 须为布尔值')
     mode = value['mode']
     settings = value.get('settings', {})
     if not isinstance(settings, dict):
@@ -132,19 +140,51 @@ def _export(service, value, base):
     output = service.output_directory(_path(value.get('output'), base, '输出目录'))
     if mode == 'cloud' and (output == service.root or service.root in output.parents):
         raise ValueError('请选择工作台数据目录之外的成品文件夹')
-    return mode, str(output), settings
+    return mode, str(output), settings, skip_excel
 
 
-def verify_inputs(plan, *, refresh=False):
+def verify_inputs(plan, *, refresh=False, only_templates=None, only_artworks=None):
     explicit = plan['explicit']
     for template in plan['templates']:
+        if only_templates is not None and template['id'] not in only_templates:
+            continue
         _fingerprint(template['path'], template['digest'], '模板')
     files = []
     for path, digest in explicit['digests'].items():
+        if only_artworks is not None and path not in only_artworks:
+            continue
         item = _fingerprint(path, digest, '印花')
         files.append([path, item['bytes'], item['mtime']])
     if refresh:
         plan['files'] = files
+
+
+def failed_retry_targets(service, plan):
+    import batch_recovery
+    explicit = plan['explicit']
+    batch_id = explicit.get('batch_id')
+    cloud_id = plan.get('cloud', {}).get('exportId')
+    with service.lock:
+        entries = [
+            entry for entry in service.history
+            if ((batch_id and entry.get('queue_id') == batch_id)
+                or (cloud_id and entry.get('cloudId') == cloud_id))
+            and batch_recovery.production_entry(entry, allow_contract=True)
+        ]
+    if not entries:
+        raise ValueError('本批没有可重跑的失败项')
+    failed_templates = set()
+    failed_artworks = set()
+    for entry in entries:
+        directory = batch_recovery.checked_directory(entry)
+        state = batch_recovery.stored_state(directory)
+        failed_keys = {key for key, rec in state.get('records', {}).items() if rec.get('status') == '失败'}
+        if failed_keys:
+            failed_templates.update(entry.get('template_ids', ()))
+            failed_artworks.update(failed_keys)
+    if not failed_artworks:
+        raise ValueError('本批没有可重跑的失败项')
+    return failed_templates, failed_artworks
 
 
 def plan_batch(service, manifest_path):
@@ -153,7 +193,7 @@ def plan_batch(service, manifest_path):
     if not isinstance(value, dict):
         raise ValueError('批次清单须为 JSON 对象')
     export = value.get('export')
-    mode, output, settings = _export(service, export, source.parent)
+    mode, output, settings, skip_excel = _export(service, export, source.parent)
     templates, scenes, versions = _templates(service, value.get('templates'), mode)
     artworks = _artworks(value.get('artworks'), source.parent, versions)
     digests = {}
@@ -162,17 +202,25 @@ def plan_batch(service, manifest_path):
             raise ValueError(f'相同印花路径使用了不同 SHA-256：{artwork["path"]}')
     products, rows = plan_explicit_outputs(templates, artworks, settings['format'], engine.safe_name,
                                            delivery=mode != 'local')
+    explicit = dict(products=products, rows=rows, digests=digests, versions=versions, mode=mode)
+    if skip_excel:
+        explicit['skip_excel_export'] = True
     plan = dict(templates=templates, input=str(source.parent), output=output, settings=settings, limit=0,
                 scene_selection={}, scene_numbers=scenes, flat_plans=None,
-                explicit=dict(products=products, rows=rows, digests=digests, versions=versions, mode=mode))
+                explicit=explicit)
     verify_inputs(plan, refresh=True)
     files = [(Path(path), size, stamp) for path, size, stamp in plan['files']]
     if mode == 'cloud':
-        plan['cloud'] = service.cloud.prepare({k: export[k] for k in ('product',) if k in export}, plan, files, persistent=True)
+        cloud_options = {k: export[k] for k in ('product',) if k in export}
+        if skip_excel:
+            cloud_options['skip_excel_export'] = True
+        plan['cloud'] = service.cloud.prepare(cloud_options, plan, files, persistent=True)
     identity_settings = {k: v for k, v in settings.items() if k not in ('engine_mode', 'performance_mode')}
     identity = dict(output=output, settings=identity_settings, rows=rows, versions=versions, digests=digests,
                     templates=[(t['id'], t['path'], t['digest']) for t in templates], mode=mode,
                     destination={k: v for k, v in plan.get(mode, {}).items() if k not in ('exportId', 'batchId', 'rows')})
+    if skip_excel and mode != 'cloud':
+        identity['skip_excel_export'] = True
     plan_id = hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()).hexdigest()
     directory = service.root / 'automation-plans'
     with service.lock:
@@ -230,7 +278,34 @@ def _batch_directory(service, batch_id):
     return service.root / 'automation-batches' / batch_id
 
 
-def render_options(service, plan, index, directory, *, staged=False):
+def init_retry_progress(service, plan):
+    explicit = plan['explicit']
+    folder = _batch_directory(service, explicit['batch_id']) / 'products'
+    states = {}
+    for group in explicit['products']:
+        for product in group.values():
+            number = product['number']
+            size = len(product['files'])
+            try:
+                result = _read(folder / f'{number}.json')
+            except (FileNotFoundError, OSError, ValueError):
+                result = None
+            if result and result.get('files'):
+                states[number] = ('ok', len(result['files']))
+            elif result and result.get('error'):
+                states[number] = ('fail', size)
+    with service.lock:
+        service.task['contract_progress'] = dict(
+            task_id=service.task['task_id'],
+            rendered_count=sum(cnt for st, cnt in states.values() if st == 'ok'),
+            rendered_sets=sum(1 for st, _ in states.values() if st == 'ok'),
+            failed_count=sum(cnt for st, cnt in states.values() if st == 'fail'),
+            failed_set_count=sum(1 for st, _ in states.values() if st == 'fail'),
+        )
+    return states
+
+
+def render_options(service, plan, index, directory, *, staged=False, retry_states=None):
     explicit = plan['explicit']
     products = explicit['products'][index]
     folder = _batch_directory(service, explicit['batch_id']) / 'products'
@@ -238,31 +313,45 @@ def render_options(service, plan, index, directory, *, staged=False):
 
     def completed(key, record):
         root = directory()
+        product = products[key]
         result = dict(error=record.get('error', ''), files=[])
+        for field in PASSTHROUGH_FIELDS:
+            if field in product:
+                result[field] = product[field]
         if record['status'] == '成功':
             result['files'] = [dict(local_path=str(root / name) if not staged else None,
                                     sha256=record['sha256'][name]) for name in record['outputs']]
         with service.lock:
             # Windows readers cannot open a result during its atomic replacement.
-            engine.write_json(folder / f'{products[key]["number"]}.json', result)
+            engine.write_json(folder / f'{product["number"]}.json', result)
             task_id = service.task['task_id']
             progress = service.task.get('contract_progress', {})
             if progress.get('task_id') != task_id:
                 progress = dict(task_id=task_id, rendered_count=0, rendered_sets=0, failed_count=0, failed_set_count=0)
                 service.task['contract_progress'] = progress
-            if result['files']:
+            if retry_states is not None:
+                retry_states[product['number']] = ('ok', len(result['files'])) if result['files'] else ('fail', len(product['files']))
+                progress['rendered_count'] = sum(cnt for st, cnt in retry_states.values() if st == 'ok')
+                progress['rendered_sets'] = sum(1 for st, _ in retry_states.values() if st == 'ok')
+                progress['failed_count'] = sum(cnt for st, cnt in retry_states.values() if st == 'fail')
+                progress['failed_set_count'] = sum(1 for st, _ in retry_states.values() if st == 'fail')
+            elif result['files']:
                 progress['rendered_count'] += len(result['files'])
                 progress['rendered_sets'] += 1
             else:
-                progress['failed_count'] += len(products[key]['files'])
+                progress['failed_count'] += len(product['files'])
                 progress['failed_set_count'] += 1
 
     return dict(plans=products, digests={key: explicit['digests'][key] for key in products}, on_result=completed)
 
 
 def _base_row(row):
-    return dict(sku=row['sku'], slot=row['slot'], scene_id=row['scene_id'], template_id=row['template_id'],
+    base = dict(sku=row['sku'], slot=row['slot'], scene_id=row['scene_id'], template_id=row['template_id'],
                 source_path=str(Path(row['source'])), relative_path=row['file'])
+    for field in PASSTHROUGH_FIELDS:
+        if field in row:
+            base[field] = row[field]
+    return base
 
 
 def _delivery(service, job, mode, rows):
@@ -289,7 +378,8 @@ def _delivery(service, job, mode, rows):
             except (sqlite3.Error, ValueError, OSError, KeyError, TypeError):
                 # The uploader can still be opening or replacing its checkpoint.
                 pass
-        workbook = status.get('workbookPath', str(folder / '产品图片链接.xlsx')) if upload == 'ready' else None
+        workbook = (None if status.get('skipExcelExport')
+                    else status.get('workbookPath', str(folder / '产品图片链接.xlsx'))) if upload == 'ready' else None
         return upload, links, workbook, None, status.get('confirmed', 0), status.get('message', '')
     ident = job['exportId']
     with service.lock:
@@ -343,7 +433,8 @@ def _summary(service, job, offset, limit):
             done_sets, complete = cloud.get('completeSets', 0), cloud.get('confirmed', 0)
             confirmed, message = complete, cloud.get('message', '')
             if upload == 'ready':
-                workbook = cloud.get('workbookPath', str(service.cloud.root / job['cloudId'] / '产品图片链接.xlsx'))
+                workbook = (None if cloud.get('skipExcelExport')
+                            else cloud.get('workbookPath', str(service.cloud.root / job['cloudId'] / '产品图片链接.xlsx')))
         elif 'exportId' in job:
             upload = nas.get('status', 'waiting')
             generated = max(generated, nas.get('localImageCount', 0))
@@ -451,15 +542,29 @@ def _start_pending(service, batch_id):
         return reply | {'status': _job(service, batch_id)['status']}
 
 
+def refresh_results(service, batch_id):
+    manifest = _batch_directory(service, batch_id) / 'results.json'
+    with service.lock:
+        manifest.unlink(missing_ok=True)
+    return get_batch(service, batch_id, offset=0, limit=1)
+
+
 def control_batch(service, batch_id, action):
     if action == 'resume':
         action = 'continue'
-    if action not in ('start', 'pause', 'continue', 'retry', 'stop'):
+    if action not in ('start', 'pause', 'continue', 'retry', 'retry_failed', 'stop'):
         raise ValueError('不支持的批次操作')
     job = _job(service, batch_id)
     if not job:
         raise FileNotFoundError('找不到批次：' + str(batch_id))
     status = job['status']
+    if action == 'retry_failed':
+        if status == 'running':
+            raise ValueError('本批正在运行中，无法重跑失败项')
+        if status not in ('partial', 'failed', 'interrupted', 'stopped'):
+            raise ValueError('本批没有可重跑的失败项')
+        result = service.queue.command('retry_failed', batch_id)
+        return dict(ok=True, batch_id=batch_id, status='running', task_id=result['task_id'])
     if status == 'running' and action in ('pause', 'continue', 'stop'):
         service.command('resume' if action == 'continue' else action, expected_queue_id=batch_id)
     elif status == 'pending' and action == 'pause':

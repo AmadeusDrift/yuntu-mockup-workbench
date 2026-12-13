@@ -48,9 +48,12 @@ def flat_summary(metadata, template_names, summaries):
     return counts, samples
 
 
-def production_entry(entry):
-    return (entry.get('kind') in (None, 'flat_batch') and not entry.get('contract_batch_id')
-            and bool(entry.get('counts', {}).get('failed')))
+def production_entry(entry, *, allow_contract=False):
+    if entry.get('kind') not in (None, 'flat_batch'):
+        return False
+    if entry.get('contract_batch_id') and not allow_contract:
+        return False
+    return bool(entry.get('counts', {}).get('failed'))
 
 
 def checked_directory(entry):
@@ -76,12 +79,15 @@ def retry(service, path, metadata):
         entry = next((h for h in service.history if h.get('path') == path), None)
         if not entry:
             raise ValueError('这个批次不在本机记录中')
-        if not production_entry(entry):
+        is_contract = bool(entry.get('contract_batch_id'))
+        if not production_entry(entry, allow_contract=is_contract):
             raise ValueError('本批没有可单独重跑的失败项')
         directory = checked_directory(entry)
         queue_id = entry.get('queue_id')
         if queue_id and any(j['id'] == queue_id and j['status'] != 'removed' for j in service.queue.jobs):
             return service.queue.command('retry_failed', queue_id)
+        if is_contract:
+            raise ValueError('本批没有可单独重跑的失败项')
         ident = entry.get('cloudId')
         if ident:
             check_cloud(service, ident)

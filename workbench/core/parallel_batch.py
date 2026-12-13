@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import threading
 from pathlib import Path
 import shutil
@@ -450,7 +451,7 @@ def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=No
         effective_workers = workers
     else:
         effective_workers = (4 if perf_mode == 'turbo' else 3) if use_rust else WORKERS
-    below_normal = use_rust and perf_mode != 'turbo'
+    below_normal = use_rust and perf_mode != 'turbo' and sys.platform == 'win32'
     if flat_output is None:
         dest = Path(resume) if resume else api.unique_dir(output_folder,'高速套图')
     with batch_lock(dest):

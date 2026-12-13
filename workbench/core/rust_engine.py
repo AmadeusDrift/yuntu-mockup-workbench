@@ -9,15 +9,37 @@ from __future__ import annotations
 
 import ctypes
 import json
+import logging
 import os
+import sys
 import threading
 from pathlib import Path
 from PIL import Image
 
 from blend_modes import SUPPORTED_MODES
 
+_LOGGER = logging.getLogger(__name__)
 _ENGINE_VERSION_FALLBACK = '1.5.0'
-_DLL_PATH = Path(__file__).resolve().parent.parent / 'native' / 'htc_native_core.dll'
+_NATIVE_DIR = Path(__file__).resolve().parent.parent / 'native'
+
+
+def _default_library_filename(platform: str | None = None) -> str:
+    plat = (sys.platform if platform is None else platform).lower()
+    if plat in ('win32', 'cygwin', 'msys'):
+        return 'htc_native_core.dll'
+    if plat == 'darwin':
+        return 'libhtc_native_core.dylib'
+    return 'libhtc_native_core.so'
+
+
+def _resolve_library_path() -> tuple[Path, bool]:
+    override = os.environ.get('HTC_NATIVE_CORE_PATH', '').strip()
+    if override:
+        return Path(override), True
+    return _NATIVE_DIR / _default_library_filename(), False
+
+
+_DLL_PATH = _NATIVE_DIR / _default_library_filename()
 _ERR_BUF_SIZE = 512
 _ERR_FALLBACK_PYTHON = -7
 
@@ -149,10 +171,16 @@ def _load_library():
         if _LOAD_ATTEMPTED:
             return _LIB
         _LOAD_ATTEMPTED = True
-        if not _DLL_PATH.is_file():
+        lib_path, from_env = _resolve_library_path()
+        if not lib_path.is_file():
+            if from_env:
+                _LOGGER.warning(
+                    'HTC_NATIVE_CORE_PATH points to a missing native library (%s); falling back to Python renderer',
+                    lib_path,
+                )
             return None
         try:
-            lib = ctypes.CDLL(str(_DLL_PATH))
+            lib = ctypes.CDLL(str(lib_path))
             _configure_prototypes(lib)
             buf = lib.htc_engine_info()
             try:
@@ -167,7 +195,12 @@ def _load_library():
             _ENGINE_INFO_CACHE = info
             _LIB = lib
             return _LIB
-        except Exception:
+        except Exception as exc:
+            _LOGGER.warning(
+                'Failed to load native library (%s); falling back to Python renderer: %s',
+                lib_path,
+                exc,
+            )
             _LIB = None
             _ENGINE_INFO_CACHE = None
             return None
@@ -716,23 +749,26 @@ _THREAD_PRIORITY_ERROR_RETURN = 0x7FFFFFFF
 
 def _get_kernel32():
     global _KERNEL32
-    if os.name != 'nt':
+    if sys.platform != 'win32' or os.name != 'nt':
         return None
     if _KERNEL32 is not None:
         return _KERNEL32
     with _KERNEL32_LOCK:
         if _KERNEL32 is not None:
             return _KERNEL32
-        from ctypes import wintypes
-        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
-        k32.GetCurrentThread.argtypes = []
-        k32.GetCurrentThread.restype = wintypes.HANDLE
-        k32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
-        k32.SetThreadPriority.restype = wintypes.BOOL
-        k32.GetThreadPriority.argtypes = [wintypes.HANDLE]
-        k32.GetThreadPriority.restype = ctypes.c_int
-        _KERNEL32 = k32
-        return _KERNEL32
+        try:
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            k32.GetCurrentThread.argtypes = []
+            k32.GetCurrentThread.restype = wintypes.HANDLE
+            k32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+            k32.SetThreadPriority.restype = wintypes.BOOL
+            k32.GetThreadPriority.argtypes = [wintypes.HANDLE]
+            k32.GetThreadPriority.restype = ctypes.c_int
+            _KERNEL32 = k32
+            return _KERNEL32
+        except Exception:
+            return None
 
 
 def get_current_thread_priority() -> int | None:
