@@ -986,6 +986,16 @@ class Service:
             original = saved_entries.get(saved, {})
             if failed_only and not original.get('counts', {}).get('failed'):
                 if saved:
+                    if explicit and original.get('status') in ('已停止', '处理中断'):
+                        expected_files = len(template_files(plan, index))
+                        saved_counts, saved_samples = batch_recovery.record_summary(
+                            batch_recovery.stored_state(Path(saved)).get('records', {})
+                        )
+                        if saved_counts['failed'] == 0 and saved_counts['success'] >= expected_files:
+                            reconciled = dict(original, status='已完成', counts=saved_counts, failure_samples=saved_samples)
+                            with self.lock:
+                                self.history = [reconciled if h['path'] == str(saved) else h for h in self.history]
+                                self.save('history.json', self.history)
                     results.append(str(saved))
                     self.update(results=list(results))
                 continue

@@ -1,4 +1,5 @@
 """Focused unit tests for M1 headless compatibility upgrades."""
+import ctypes
 import json
 import os
 import sqlite3
@@ -8,7 +9,7 @@ import time
 import unittest
 from contextlib import closing
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from PIL import Image
 
@@ -24,16 +25,28 @@ from service import Service
 
 
 class NativeLibraryCrossPlatformTests(unittest.TestCase):
+    def setUp(self):
+        saved = (
+            rust_engine._LOAD_ATTEMPTED,
+            rust_engine._LIB,
+            rust_engine._ENGINE_INFO_CACHE,
+            rust_engine._KERNEL32,
+        )
+
+        def restore():
+            (
+                rust_engine._LOAD_ATTEMPTED,
+                rust_engine._LIB,
+                rust_engine._ENGINE_INFO_CACHE,
+                rust_engine._KERNEL32,
+            ) = saved
+
+        self.addCleanup(restore)
+
     def _reset_loader(self):
-        saved = (rust_engine._LOAD_ATTEMPTED, rust_engine._LIB, rust_engine._ENGINE_INFO_CACHE)
         rust_engine._LOAD_ATTEMPTED = False
         rust_engine._LIB = None
         rust_engine._ENGINE_INFO_CACHE = None
-
-        def restore():
-            rust_engine._LOAD_ATTEMPTED, rust_engine._LIB, rust_engine._ENGINE_INFO_CACHE = saved
-
-        self.addCleanup(restore)
 
     def test_default_library_filename_by_platform(self):
         self.assertEqual(rust_engine._default_library_filename('win32'), 'htc_native_core.dll')
@@ -64,6 +77,40 @@ class NativeLibraryCrossPlatformTests(unittest.TestCase):
             self.assertEqual(rust_engine.engine_info()['active'], 'python')
             self.assertTrue(any('HTC_NATIVE_CORE_PATH' in msg and str(missing) in msg for msg in captured.output))
 
+    def test_permission_error_on_env_override_logs_warning_and_keeps_service_startable(self):
+        self._reset_loader()
+        restricted = Path(tempfile.gettempdir()) / 'restricted_htc_native_core.so'
+        orig_is_file = Path.is_file
+
+        def deny_target(path_self):
+            if str(path_self) == str(restricted):
+                raise PermissionError('simulated access denied')
+            return orig_is_file(path_self)
+
+        with tempfile.TemporaryDirectory() as td, \
+                patch.dict(os.environ, {'HTC_NATIVE_CORE_PATH': str(restricted)}, clear=False), \
+                patch.object(Path, 'is_file', deny_target):
+            with self.assertLogs(rust_engine._LOGGER, level='WARNING') as captured:
+                app = Service(Path(td) / 'data')
+                self.addCleanup(app.close)
+            self.assertFalse(rust_engine.is_available())
+            self.assertEqual(app.progress_state()['renderEngine']['active'], 'python')
+            self.assertTrue(any(str(restricted) in msg and 'access denied' in msg for msg in captured.output))
+
+    def test_empty_engine_info_logs_warning_and_falls_back_to_python(self):
+        self._reset_loader()
+        with tempfile.TemporaryDirectory() as td:
+            fake_lib = Path(td) / 'fake_native.so'
+            fake_lib.write_bytes(b'stub')
+            mock_cdll = MagicMock()
+            mock_cdll.htc_engine_info.return_value = rust_engine._HtcBuffer(ptr=0, len=0, cap=0)
+            with patch.dict(os.environ, {'HTC_NATIVE_CORE_PATH': str(fake_lib)}, clear=False), \
+                    patch.object(ctypes, 'CDLL', return_value=mock_cdll):
+                with self.assertLogs(rust_engine._LOGGER, level='WARNING') as captured:
+                    self.assertFalse(rust_engine.is_available())
+            self.assertTrue(any('empty engine info' in msg for msg in captured.output))
+            mock_cdll.htc_free_buffer.assert_called_once()
+
     @unittest.skipUnless(
         (Path(__file__).resolve().parents[1] / 'native' / 'htc_native_core.dll').is_file() and os.name == 'nt',
         'Windows native DLL fixture required',
@@ -76,9 +123,7 @@ class NativeLibraryCrossPlatformTests(unittest.TestCase):
             self.assertEqual(rust_engine.engine_info()['active'], 'rust')
 
     def test_non_windows_thread_priority_guards_do_not_call_windll(self):
-        saved_k32 = rust_engine._KERNEL32
         rust_engine._KERNEL32 = None
-        self.addCleanup(setattr, rust_engine, '_KERNEL32', saved_k32)
         with patch.object(rust_engine.sys, 'platform', 'linux'):
             self.assertIsNone(rust_engine._get_kernel32())
             self.assertIsNone(rust_engine.get_current_thread_priority())
@@ -86,6 +131,9 @@ class NativeLibraryCrossPlatformTests(unittest.TestCase):
             self.assertFalse(rust_engine.set_current_thread_normal())
 
     def test_parallel_batch_skips_win32_thread_initializer_on_linux(self):
+        # Load the native library BEFORE simulating Linux so use_rust=True is actually exercised
+        # and module-level loader caches are never poisoned with a Linux miss.
+        native_ready = rust_engine.is_available()
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             src = root / 'input'
@@ -113,8 +161,8 @@ class NativeLibraryCrossPlatformTests(unittest.TestCase):
             with patch.object(parallel_batch.sys, 'platform', 'linux'), \
                     patch.object(parallel_batch, 'ThreadPoolExecutor', spy_tpe):
                 engine.batch(manifest, src, out, settings)
-            self.assertEqual(len(seen), 1)
-            self.assertIsNone(seen[0][1])
+            expected_workers = 3 if native_ready else 2
+            self.assertEqual(seen, [(expected_workers, None)])
 
 
 class ContractCompatAndRetryTests(unittest.TestCase):
@@ -194,12 +242,14 @@ class ContractCompatAndRetryTests(unittest.TestCase):
             time.sleep(.025)
         self.fail(f'Timed out. Queue={self.service.queue.summary()} task={self.service.task}')
 
+    def _job(self, batch_id):
+        return next(j for j in self.service.queue.jobs if j['id'] == batch_id)
+
     def test_artwork_and_variant_id_passthrough_and_omission_compatibility(self):
         self.add_artwork('first', 'shirt', 'sku-01', 'red')
         self.add_artwork('second', 'frame', 'sku-02', 'blue')
         plan_omitted = self.plan()
 
-        # Explicit None must stay 100% compatible with omitted fields (identical plan_id).
         self.document['artworks'][0]['artwork_id'] = None
         self.document['artworks'][0]['variant_id'] = None
         plan_none = self.plan()
@@ -208,7 +258,6 @@ class ContractCompatAndRetryTests(unittest.TestCase):
             self.assertNotIn('artwork_id', ex)
             self.assertNotIn('variant_id', ex)
 
-        # Invalid types / blank strings must be rejected strictly.
         for bad in ('', '   ', 123, True, ['x'], {'k': 'v'}):
             with self.subTest(bad=bad):
                 self.document['artworks'][0]['artwork_id'] = bad
@@ -220,7 +269,6 @@ class ContractCompatAndRetryTests(unittest.TestCase):
                     self.plan()
                 self.document['artworks'][0]['variant_id'] = None
 
-        # Valid passthrough values propagate through plan, product results, get_batch, and results.json.
         self.document['artworks'][0].update(artwork_id='art-001', variant_id='var-001')
         self.document['artworks'][1].update(artwork_id='art-002')
         self.document['artworks'][1].pop('variant_id', None)
@@ -232,7 +280,7 @@ class ContractCompatAndRetryTests(unittest.TestCase):
         self.assertNotIn('variant_id', plan_with_ids['examples'][2])
 
         batch_id = batch_contract.submit_batch(self.service, plan_with_ids['plan_id'], 'passthrough-req')['batch_id']
-        self.until(lambda: self.service.queue.jobs[-1]['status'] == 'done')
+        self.until(lambda: self._job(batch_id)['status'] == 'done')
         detail = batch_contract.get_batch(self.service, batch_id)
         self.assertTrue(detail['ready_to_fill'])
         manifest_data = json.loads(Path(detail['manifest_path']).read_text(encoding='utf-8'))
@@ -254,21 +302,18 @@ class ContractCompatAndRetryTests(unittest.TestCase):
         self.add_artwork('second', 'frame', 'sku-02', 'blue', artwork_id='art-c2', variant_id='var-c2')
         self.document['export'].update(mode='cloud', format='jpg')
 
-        # Strict bool check
         for bad in ('true', 1, 0, None, []):
             with self.subTest(bad=bad):
                 self.document['export']['skip_excel_export'] = bad
                 with self.assertRaisesRegex(ValueError, 'skip_excel_export'):
                     self.plan()
 
-        # False matches omitted plan_id
         self.document['export'].pop('skip_excel_export')
         plan_default = self.plan()
         self.document['export']['skip_excel_export'] = False
         plan_false = self.plan()
         self.assertEqual(plan_default['plan_id'], plan_false['plan_id'])
 
-        # skip_excel_export=True skips xlsx creation while keeping urls.json, results.json, ready_to_fill=True
         self.document['export']['skip_excel_export'] = True
         plan_skip = self.plan()
         self.assertNotEqual(plan_skip['plan_id'], plan_default['plan_id'])
@@ -277,8 +322,8 @@ class ContractCompatAndRetryTests(unittest.TestCase):
         with patch.object(cloud, 'retry_delays', ()), \
                 patch.object(cloud, 'session', side_effect=ConnectionError('test offline')):
             batch_id = batch_contract.submit_batch(self.service, plan_skip['plan_id'], 'cloud-skip-xlsx')['batch_id']
-            cloud_id = self.service.queue.jobs[-1]['cloudId']
-            self.until(lambda: self.service.queue.jobs[-1]['status'] == 'done' and cloud.active is None)
+            cloud_id = self._job(batch_id)['cloudId']
+            self.until(lambda: self._job(batch_id)['status'] == 'done' and cloud.active is None)
 
         folder = cloud.root / cloud_id
         sealed = json.loads((folder / 'items.json').read_bytes())
@@ -291,6 +336,7 @@ class ContractCompatAndRetryTests(unittest.TestCase):
         batch_contract.control_batch(self.service, batch_id, 'retry')
         self.until(lambda: cloud.jobs[cloud_id]['upload'] == 'ready')
 
+        self.assertEqual(cloud.jobs[cloud_id].get('deliveryStage'), 'receipt')
         done = batch_contract.get_batch(self.service, batch_id)
         self.assertTrue(done['ready_to_fill'])
         self.assertEqual(done['complete_count'], 3)
@@ -312,15 +358,14 @@ class ContractCompatAndRetryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '跳过'):
             cloud.command(cloud_id, 'open')
 
-        # skip_excel_export=False still generates the Excel workbook as before.
         self.document['export']['output'] = 'finished_with_xlsx'
         self.document['export']['skip_excel_export'] = False
         plan_with_xlsx = self.plan()
         with patch.object(cloud, 'retry_delays', ()), \
                 patch.object(cloud, 'session', side_effect=ConnectionError('test offline')):
             batch_xlsx = batch_contract.submit_batch(self.service, plan_with_xlsx['plan_id'], 'cloud-with-xlsx')['batch_id']
-            cloud_id_xlsx = self.service.queue.jobs[-1]['cloudId']
-            self.until(lambda: self.service.queue.jobs[-1]['status'] == 'done' and cloud.active is None)
+            cloud_id_xlsx = self._job(batch_xlsx)['cloudId']
+            self.until(lambda: self._job(batch_xlsx)['status'] == 'done' and cloud.active is None)
         folder_xlsx = cloud.root / cloud_id_xlsx
         sealed_xlsx = json.loads((folder_xlsx / 'items.json').read_bytes())
         receipt_xlsx = [
@@ -350,7 +395,7 @@ class ContractCompatAndRetryTests(unittest.TestCase):
 
         with patch.object(parallel_batch, 'prepare_product', side_effect=fail_second):
             batch_id = batch_contract.submit_batch(self.service, plan['plan_id'], 'local-retry-failed')['batch_id']
-            self.until(lambda: self.service.queue.jobs[-1]['status'] == 'partial')
+            self.until(lambda: self._job(batch_id)['status'] == 'partial')
 
         partial = batch_contract.get_batch(self.service, batch_id)
         self.assertEqual((partial['status'], partial['complete_count'], partial['failed_count']), ('partial', 3, 2))
@@ -360,8 +405,6 @@ class ContractCompatAndRetryTests(unittest.TestCase):
             for row in partial['results'] if row['local_path']
         }
         self.assertEqual(len(succeeded_files), 3)
-
-        # Even if a succeeded source from a completed template is no longer present, retry_failed only touches failed items.
         (self.root / 'third' / 'same.png').unlink()
 
         rendered_sources = []
@@ -381,7 +424,7 @@ class ContractCompatAndRetryTests(unittest.TestCase):
             reply = dispatch(self.service, 'control_batch', {'batch_id': batch_id, 'action': 'retry_failed'}, self.identity)
             self.assertTrue(reply['ok'])
             self.assertEqual(reply['status'], 'running')
-            self.until(lambda: self.service.queue.jobs[-1]['status'] == 'done')
+            self.until(lambda: self._job(batch_id)['status'] == 'done')
 
         self.assertEqual(rendered_sources, ['second'])
         self.assertEqual(opened_templates, ['shirt', 'shirt'])
@@ -389,11 +432,11 @@ class ContractCompatAndRetryTests(unittest.TestCase):
             self.assertEqual(path.stat().st_mtime_ns, mtime_ns)
             self.assertEqual(path.read_bytes(), content)
 
-        # results.json must already be freshly written right after retry_failed completes.
         results_file = self.service.root / 'automation-batches' / batch_id / 'results.json'
         self.assertTrue(results_file.is_file())
         manifest_doc = json.loads(results_file.read_text(encoding='utf-8'))
         self.assertTrue(manifest_doc['ready_to_fill'])
+        self.assertEqual(manifest_doc['message'], '')
         self.assertEqual((manifest_doc['complete_count'], manifest_doc['failed_count']), (5, 0))
         self.assertEqual(
             {(r['sku'], r['artwork_id'], r['variant_id'], r['error']) for r in manifest_doc['results']},
@@ -404,7 +447,6 @@ class ContractCompatAndRetryTests(unittest.TestCase):
         self.assertEqual((summary['status'], summary['complete_count'], summary['failed_count']), ('done', 5, 0))
         self.assertEqual(summary['manifest_path'], str(results_file))
 
-        # No failed items left -> retry_failed must reject cleanly.
         with self.assertRaisesRegex(ValueError, '没有可重跑'):
             batch_contract.control_batch(self.service, batch_id, 'retry_failed')
         with self.assertRaisesRegex(ValueError, '没有可重跑'):
@@ -433,8 +475,8 @@ class ContractCompatAndRetryTests(unittest.TestCase):
                 patch.object(parallel_batch, 'prepare_product', side_effect=fail_frame), \
                 patch.object(Ledger, 'product', spy_ledger):
             batch_id = batch_contract.submit_batch(self.service, plan['plan_id'], 'cloud-retry-failed')['batch_id']
-            cloud_id = self.service.queue.jobs[-1]['cloudId']
-            self.until(lambda: self.service.queue.jobs[-1]['status'] == 'failed' and self.service.control is None)
+            cloud_id = self._job(batch_id)['cloudId']
+            self.until(lambda: self._job(batch_id)['status'] == 'failed' and self.service.control is None)
 
         self.assertEqual(cloud.jobs[cloud_id]['render'], 'interrupted')
         self.assertEqual(ledger_calls, [[1, 2]])
@@ -452,7 +494,7 @@ class ContractCompatAndRetryTests(unittest.TestCase):
                 patch.object(parallel_batch, 'prepare_product', side_effect=spy_prepare), \
                 patch.object(Ledger, 'product', spy_ledger):
             self.service.queue.command('retry_failed', batch_id)
-            self.until(lambda: self.service.queue.jobs[-1]['status'] == 'done' and self.service.control is None)
+            self.until(lambda: self._job(batch_id)['status'] == 'done' and self.service.control is None)
 
         self.assertEqual(retried_sources, ['second'])
         self.assertEqual(ledger_calls, [[3]])
@@ -462,7 +504,6 @@ class ContractCompatAndRetryTests(unittest.TestCase):
         with closing(sqlite3.connect(folder / 'spool.sqlite3')) as db:
             self.assertEqual([row[0] for row in db.execute('SELECT number FROM files ORDER BY number')], [1, 2, 3])
 
-        # Complete upload and verify results.json is automatically refreshed with URLs and passthrough IDs.
         receipt = [
             dict(number=i, file=item['file'], sha256=item['sha256'],
                  fileId=f'rf-{i}', url=cloud.api + f'/img/rf-{i}')
@@ -482,12 +523,320 @@ class ContractCompatAndRetryTests(unittest.TestCase):
         self.assertEqual([r['artwork_id'] for r in manifest_doc['results']], ['art-k1', 'art-k1', 'art-k2'])
         self.assertEqual([r['variant_id'] for r in manifest_doc['results']], ['var-k1', 'var-k1', 'var-k2'])
 
+    def test_p0_stop_with_inflight_success_then_retry_failed_completes_local(self):
+        self.add_artwork('first', 'shirt', 'sku-01', 'red', artwork_id='art-s1', variant_id='var-s1')
+        self.add_artwork('second', 'frame', 'sku-02', 'blue', artwork_id='art-s2', variant_id='var-s2')
+        plan = self.plan()
+        real_prepare = parallel_batch.prepare_product
+
+        def fail_first_and_stop_during_second(renderer, source, *args, **kwargs):
+            if source.parent.name == 'first':
+                raise PermissionError('first template failed')
+            if source.parent.name == 'second':
+                # Trigger stop while the last template's in-flight product still finishes cleanly.
+                self.service.control.stop.set()
+            return real_prepare(renderer, source, *args, **kwargs)
+
+        with patch.object(parallel_batch, 'prepare_product', side_effect=fail_first_and_stop_during_second):
+            batch_id = batch_contract.submit_batch(self.service, plan['plan_id'], 'p0-stop-local')['batch_id']
+            self.until(lambda: self._job(batch_id)['status'] == 'stopped' and self.service.control is None)
+
+        frame_entry = next(h for h in self.service.history if h.get('queue_id') == batch_id and h['template_ids'] == ['frame'])
+        self.assertEqual(frame_entry['status'], '已停止')
+        self.assertEqual(frame_entry['counts'], {'success': 1, 'failed': 0})
+
+        retried = []
+
+        def spy_prepare(renderer, source, *args, **kwargs):
+            retried.append(source.parent.name)
+            return real_prepare(renderer, source, *args, **kwargs)
+
+        with patch.object(parallel_batch, 'prepare_product', side_effect=spy_prepare):
+            batch_contract.control_batch(self.service, batch_id, 'retry_failed')
+            self.until(lambda: self._job(batch_id)['status'] == 'done' and self.service.control is None)
+
+        self.assertEqual(retried, ['first'])
+        done = batch_contract.get_batch(self.service, batch_id)
+        self.assertTrue(done['ready_to_fill'])
+        self.assertEqual((done['status'], done['complete_count'], done['failed_count']), ('done', 3, 0))
+        results_file = self.service.root / 'automation-batches' / batch_id / 'results.json'
+        self.assertTrue(results_file.is_file())
+        self.assertEqual(len(json.loads(results_file.read_text(encoding='utf-8'))['results']), 3)
+
+    def test_p0_stop_with_inflight_success_then_retry_failed_completes_cloud(self):
+        self.add_artwork('first', 'shirt', 'sku-01', 'red', artwork_id='art-cs1', variant_id='var-cs1')
+        self.add_artwork('second', 'frame', 'sku-02', 'blue', artwork_id='art-cs2', variant_id='var-cs2')
+        self.document['export'].update(mode='cloud', format='jpg', skip_excel_export=True)
+        plan = self.plan()
+        cloud = self.service.cloud
+        real_prepare = parallel_batch.prepare_product
+
+        def fail_first_and_stop_during_second(renderer, source, *args, **kwargs):
+            if source.parent.name == 'first':
+                raise PermissionError('first template failed in cloud')
+            if source.parent.name == 'second':
+                self.service.control.stop.set()
+            return real_prepare(renderer, source, *args, **kwargs)
+
+        with patch.object(cloud, 'schedule'), \
+                patch.object(parallel_batch, 'prepare_product', side_effect=fail_first_and_stop_during_second):
+            batch_id = batch_contract.submit_batch(self.service, plan['plan_id'], 'p0-stop-cloud')['batch_id']
+            cloud_id = self._job(batch_id)['cloudId']
+            self.until(lambda: self._job(batch_id)['status'] in ('failed', 'stopped') and self.service.control is None)
+
+        frame_entry = next(h for h in self.service.history if h.get('queue_id') == batch_id and h['template_ids'] == ['frame'])
+        self.assertEqual(frame_entry['status'], '已停止')
+        self.assertEqual(frame_entry['counts'], {'success': 1, 'failed': 0})
+
+        retried = []
+
+        def spy_prepare(renderer, source, *args, **kwargs):
+            retried.append(source.parent.name)
+            return real_prepare(renderer, source, *args, **kwargs)
+
+        with patch.object(cloud, 'schedule'), \
+                patch.object(parallel_batch, 'prepare_product', side_effect=spy_prepare):
+            batch_contract.control_batch(self.service, batch_id, 'retry_failed')
+            self.until(lambda: self._job(batch_id)['status'] == 'done' and self.service.control is None)
+
+        self.assertEqual(retried, ['first'])
+        folder = cloud.root / cloud_id
+        sealed = json.loads((folder / 'items.json').read_bytes())
+        receipt = [
+            dict(number=i, file=item['file'], sha256=item['sha256'],
+                 fileId=f'p0c-{i}', url=cloud.api + f'/img/p0c-{i}')
+            for i, item in enumerate(sealed, 1)
+        ]
+        (folder / 'urls.json').write_text(json.dumps(dict(exportId=cloud_id, rows=receipt)), encoding='utf-8')
+        cloud.schedule(cloud_id)
+        self.until(lambda: cloud.jobs[cloud_id]['upload'] == 'ready' and cloud.active is None)
+
+        results_file = self.service.root / 'automation-batches' / batch_id / 'results.json'
+        self.assertTrue(results_file.is_file())
+        done = batch_contract.get_batch(self.service, batch_id)
+        self.assertEqual((done['status'], done['upload'], done['ready_to_fill']), ('done', 'ready', True))
+        self.assertEqual([r['url'] for r in done['results']], [r['url'] for r in receipt])
+
+    def test_p1_missing_deliverable_file_blocks_done_preserves_plan_and_recovers(self):
+        self.add_artwork('first', 'shirt', 'sku-01', 'red', artwork_id='art-d1', variant_id='var-d1')
+        self.add_artwork('second', 'frame', 'sku-02', 'blue', artwork_id='art-d2', variant_id='var-d2')
+        plan = self.plan()
+        real_prepare = parallel_batch.prepare_product
+
+        def fail_first(renderer, source, *args, **kwargs):
+            if source.parent.name == 'first':
+                raise PermissionError('fail shirt first')
+            return real_prepare(renderer, source, *args, **kwargs)
+
+        with patch.object(parallel_batch, 'prepare_product', side_effect=fail_first):
+            batch_id = batch_contract.submit_batch(self.service, plan['plan_id'], 'p1-missing-file')['batch_id']
+            self.until(lambda: self._job(batch_id)['status'] == 'partial' and self.service.control is None)
+
+        partial = batch_contract.get_batch(self.service, batch_id)
+        sku2_file = Path(next(r['local_path'] for r in partial['results'] if r['sku'] == 'sku-02'))
+        sku2_file.unlink()
+
+        batch_contract.control_batch(self.service, batch_id, 'retry_failed')
+        self.until(lambda: self._job(batch_id)['status'] in ('partial', 'failed', 'done') and self.service.control is None)
+
+        job = self._job(batch_id)
+        self.assertNotEqual(job['status'], 'done')
+        self.assertIn('plan', job)
+        self.assertFalse((self.service.root / 'automation-batches' / batch_id / 'results.json').exists())
+        self.assertFalse(batch_contract.get_batch(self.service, batch_id, summary_only=True)['ready_to_fill'])
+        detail = batch_contract.get_batch(self.service, batch_id)
+        self.assertFalse(detail['ready_to_fill'])
+        self.assertEqual(detail['complete_count'], 2)
+
+        # Normal retry recovers ONLY the missing deliverable without touching intact sku-01 files.
+        sku1_paths = {
+            Path(r['local_path']): Path(r['local_path']).stat().st_mtime_ns
+            for r in detail['results'] if r['sku'] == 'sku-01'
+        }
+        rerendered = []
+
+        def spy_prepare(renderer, source, *args, **kwargs):
+            rerendered.append(source.parent.name)
+            return real_prepare(renderer, source, *args, **kwargs)
+
+        with patch.object(parallel_batch, 'prepare_product', side_effect=spy_prepare):
+            batch_contract.control_batch(self.service, batch_id, 'retry')
+            self.until(lambda: self._job(batch_id)['status'] == 'done' and self.service.control is None)
+
+        self.assertEqual(rerendered, ['second'])
+        for p, mtime_ns in sku1_paths.items():
+            self.assertEqual(p.stat().st_mtime_ns, mtime_ns)
+        recovered = batch_contract.get_batch(self.service, batch_id)
+        self.assertTrue(recovered['ready_to_fill'])
+        self.assertEqual(recovered['complete_count'], 3)
+        self.assertTrue(sku2_file.is_file())
+
+    def test_p1_missing_product_ledger_blocks_done_keeps_summary_consistent_and_recovers(self):
+        self.add_artwork('first', 'shirt', 'sku-01', 'red')
+        self.add_artwork('second', 'frame', 'sku-02', 'blue')
+        plan = self.plan()
+        real_prepare = parallel_batch.prepare_product
+
+        def fail_first(renderer, source, *args, **kwargs):
+            if source.parent.name == 'first':
+                raise PermissionError('fail shirt first')
+            return real_prepare(renderer, source, *args, **kwargs)
+
+        with patch.object(parallel_batch, 'prepare_product', side_effect=fail_first):
+            batch_id = batch_contract.submit_batch(self.service, plan['plan_id'], 'p1-missing-ledger')['batch_id']
+            self.until(lambda: self._job(batch_id)['status'] == 'partial' and self.service.control is None)
+
+        # Delete products/3.json while keeping sku-02's rendered PNG intact on disk.
+        ledger3 = self.service.root / 'automation-batches' / batch_id / 'products' / '3.json'
+        self.assertTrue(ledger3.is_file())
+        ledger3.unlink()
+
+        batch_contract.control_batch(self.service, batch_id, 'retry_failed')
+        self.until(lambda: self._job(batch_id)['status'] in ('partial', 'failed', 'done') and self.service.control is None)
+
+        job = self._job(batch_id)
+        self.assertNotEqual(job['status'], 'done')
+        self.assertIn('plan', job)
+        summary = batch_contract.get_batch(self.service, batch_id, summary_only=True)
+        detail = batch_contract.get_batch(self.service, batch_id)
+        self.assertFalse(summary['ready_to_fill'])
+        self.assertFalse(detail['ready_to_fill'])
+        self.assertIsNone(summary['manifest_path'])
+        self.assertIsNone(detail['manifest_path'])
+
+        # Normal retry rebuilds products/3.json from intact on-disk outputs with ZERO re-rendering.
+        with patch.object(parallel_batch, 'prepare_product', side_effect=AssertionError('must not re-render intact files')):
+            batch_contract.control_batch(self.service, batch_id, 'retry')
+            self.until(lambda: self._job(batch_id)['status'] == 'done' and self.service.control is None)
+
+        self.assertTrue(ledger3.is_file())
+        recovered = batch_contract.get_batch(self.service, batch_id)
+        self.assertTrue(recovered['ready_to_fill'])
+        self.assertEqual(recovered['complete_count'], 3)
+
+    def test_p1_results_json_permission_error_local_keeps_queue_running_and_recovers(self):
+        self.add_artwork('first', 'shirt', 'sku-01', 'red', artwork_id='art-p1', variant_id='var-p1')
+        self.add_artwork('second', 'frame', 'sku-02', 'blue', artwork_id='art-p2', variant_id='var-p2')
+        plan_a = self.plan()
+        self.document['export']['output'] = 'finished_b'
+        plan_b = self.plan()
+        real_prepare = parallel_batch.prepare_product
+
+        def fail_second(renderer, source, *args, **kwargs):
+            if source.parent.name == 'second':
+                raise PermissionError('transient failure on frame')
+            return real_prepare(renderer, source, *args, **kwargs)
+
+        with patch.object(parallel_batch, 'prepare_product', side_effect=fail_second):
+            batch_a = batch_contract.submit_batch(self.service, plan_a['plan_id'], 'p1-io-a')['batch_id']
+            self.until(lambda: self._job(batch_a)['status'] == 'partial' and self.service.control is None)
+
+        # Queue a pending batch B behind batch A and enable queue running so dispatch after A is verified.
+        self.service.queue.command('hold')
+        batch_b = batch_contract.submit_batch(self.service, plan_b['plan_id'], 'p1-io-b')['batch_id']
+        self.assertEqual(self._job(batch_b)['status'], 'pending')
+
+        orig_write_json = engine.write_json
+
+        def deny_results_json(path, data):
+            if Path(path).name == 'results.json' and Path(path).parent.name == batch_a:
+                raise PermissionError('results.json locked by external reader')
+            return orig_write_json(path, data)
+
+        self.service.queue.running = True
+        self.service.queue.held = False
+        with patch.object(engine, 'write_json', side_effect=deny_results_json):
+            batch_contract.control_batch(self.service, batch_a, 'retry_failed')
+            self.until(lambda: self._job(batch_b)['status'] == 'done' and self.service.control is None)
+
+        # Batch A must NOT falsely claim done/ready, must retain plan, and Batch B must have finished!
+        job_a = self._job(batch_a)
+        self.assertEqual(job_a['status'], 'failed')
+        self.assertIn('plan', job_a)
+        self.assertTrue(job_a.get('results_write_pending'))
+        self.assertFalse(batch_contract.get_batch(self.service, batch_a, summary_only=True)['ready_to_fill'])
+        self.assertFalse(batch_contract.get_batch(self.service, batch_a)['ready_to_fill'])
+        self.assertEqual(self._job(batch_b)['status'], 'done')
+
+        # Once the lock clears, retry_failed recovers batch A cleanly with ZERO re-rendering.
+        with patch.object(parallel_batch, 'prepare_product', side_effect=AssertionError('must not re-render')):
+            reply = batch_contract.control_batch(self.service, batch_a, 'retry_failed')
+        self.assertEqual(reply['status'], 'done')
+        results_file = self.service.root / 'automation-batches' / batch_a / 'results.json'
+        self.assertTrue(results_file.is_file())
+        done_a = batch_contract.get_batch(self.service, batch_a)
+        self.assertTrue(done_a['ready_to_fill'])
+        self.assertEqual(done_a['status'], 'done')
+        self.assertNotIn('plan', self._job(batch_a))
+
+    def test_p1_results_json_permission_error_cloud_does_not_fake_ready_and_recovers(self):
+        self.add_artwork('first', 'shirt', 'sku-01', 'red', artwork_id='art-cp1', variant_id='var-cp1')
+        self.add_artwork('second', 'frame', 'sku-02', 'blue', artwork_id='art-cp2', variant_id='var-cp2')
+        self.document['export'].update(mode='cloud', format='jpg', skip_excel_export=True)
+        plan = self.plan()
+        cloud = self.service.cloud
+        real_prepare = parallel_batch.prepare_product
+
+        def fail_second(renderer, source, *args, **kwargs):
+            if source.parent.name == 'second':
+                raise PermissionError('transient failure on frame')
+            return real_prepare(renderer, source, *args, **kwargs)
+
+        with patch.object(cloud, 'schedule'), \
+                patch.object(parallel_batch, 'prepare_product', side_effect=fail_second):
+            batch_id = batch_contract.submit_batch(self.service, plan['plan_id'], 'p1-io-cloud')['batch_id']
+            cloud_id = self._job(batch_id)['cloudId']
+            self.until(lambda: self._job(batch_id)['status'] == 'failed' and self.service.control is None)
+
+        with patch.object(cloud, 'schedule'):
+            batch_contract.control_batch(self.service, batch_id, 'retry_failed')
+            self.until(lambda: self._job(batch_id)['status'] == 'done' and self.service.control is None)
+
+        folder = cloud.root / cloud_id
+        sealed = json.loads((folder / 'items.json').read_bytes())
+        receipt = [
+            dict(number=i, file=item['file'], sha256=item['sha256'],
+                 fileId=f'cio-{i}', url=cloud.api + f'/img/cio-{i}')
+            for i, item in enumerate(sealed, 1)
+        ]
+        (folder / 'urls.json').write_text(json.dumps(dict(exportId=cloud_id, rows=receipt)), encoding='utf-8')
+
+        orig_write_json = engine.write_json
+
+        def deny_results_json(path, data):
+            if Path(path).name == 'results.json' and Path(path).parent.name == batch_id:
+                raise PermissionError('cloud results.json locked')
+            return orig_write_json(path, data)
+
+        with patch.object(engine, 'write_json', side_effect=deny_results_json):
+            cloud.schedule(cloud_id)
+            self.until(lambda: cloud.jobs[cloud_id]['upload'] == 'failed' and cloud.active is None)
+
+        # Must NOT report ready_to_fill=True when results.json failed to write!
+        self.assertEqual(cloud.jobs[cloud_id]['deliveryStage'], 'receipt')
+        summary = batch_contract.get_batch(self.service, batch_id, summary_only=True)
+        detail = batch_contract.get_batch(self.service, batch_id)
+        self.assertEqual(summary['status'], 'delivery_stopped')
+        self.assertFalse(summary['ready_to_fill'])
+        self.assertFalse(detail['ready_to_fill'])
+        self.assertFalse((self.service.root / 'automation-batches' / batch_id / 'results.json').exists())
+
+        # Once the lock clears, control_batch(..., 'retry') skips re-upload and writes results.json.
+        with patch.object(cloud, 'session', side_effect=AssertionError('must not re-upload')):
+            batch_contract.control_batch(self.service, batch_id, 'retry')
+            self.until(lambda: cloud.jobs[cloud_id]['upload'] == 'ready' and cloud.active is None)
+
+        results_file = self.service.root / 'automation-batches' / batch_id / 'results.json'
+        self.assertTrue(results_file.is_file())
+        done = batch_contract.get_batch(self.service, batch_id)
+        self.assertEqual((done['status'], done['upload'], done['ready_to_fill']), ('done', 'ready', True))
+        self.assertEqual([r['url'] for r in done['results']], [r['url'] for r in receipt])
+
     def test_contract_retry_failed_rejects_running_and_pre_render_failures(self):
         self.add_artwork('first', 'shirt', 'sku-01', 'red')
         self.add_artwork('second', 'frame', 'sku-02', 'blue')
         plan = self.plan()
 
-        # 1. Running batch must reject retry_failed cleanly.
         entered, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
         orig_run = self.service.run_prepared_batch
@@ -506,14 +855,13 @@ class ContractCompatAndRetryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '等待当前任务'):
                 self.service.queue.command('retry_failed', batch_id)
             release.set()
-            self.until(lambda: self.service.queue.jobs[-1]['status'] == 'done')
+            self.until(lambda: self._job(batch_id)['status'] == 'done')
 
-        # 2. Failed before any item ran (changed PSD) has 0 item-level failures -> reject retry_failed.
         self.service.queue.command('hold')
         failed_pre = batch_contract.submit_batch(self.service, plan['plan_id'], 'reject-prerender')['batch_id']
         (self.root / 'frame.psd').write_bytes(b'modified-before-start')
         self.service.queue.command('start')
-        self.until(lambda: self.service.queue.jobs[-1]['status'] == 'failed')
+        self.until(lambda: self._job(failed_pre)['status'] == 'failed')
         with self.assertRaisesRegex(ValueError, '没有可单独重跑'):
             batch_contract.control_batch(self.service, failed_pre, 'retry_failed')
         with self.assertRaisesRegex(ValueError, '没有可单独重跑'):

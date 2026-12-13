@@ -172,7 +172,16 @@ def _load_library():
             return _LIB
         _LOAD_ATTEMPTED = True
         lib_path, from_env = _resolve_library_path()
-        if not lib_path.is_file():
+        try:
+            exists = lib_path.is_file()
+        except OSError as exc:
+            _LOGGER.warning(
+                'Failed to inspect native library path (%s); falling back to Python renderer: %s',
+                lib_path,
+                exc,
+            )
+            return None
+        if not exists:
             if from_env:
                 _LOGGER.warning(
                     'HTC_NATIVE_CORE_PATH points to a missing native library (%s); falling back to Python renderer',
@@ -185,10 +194,18 @@ def _load_library():
             buf = lib.htc_engine_info()
             try:
                 if not buf.ptr or not buf.len:
+                    _LOGGER.warning(
+                        'Native library (%s) returned empty engine info; falling back to Python renderer',
+                        lib_path,
+                    )
                     return None
                 raw = ctypes.string_at(buf.ptr, buf.len)
                 info = json.loads(raw.decode('utf-8'))
                 if not isinstance(info, dict) or not info.get('version'):
+                    _LOGGER.warning(
+                        'Native library (%s) returned invalid engine info; falling back to Python renderer',
+                        lib_path,
+                    )
                     return None
             finally:
                 lib.htc_free_buffer(buf)

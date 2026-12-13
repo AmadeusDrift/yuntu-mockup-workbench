@@ -140,9 +140,9 @@ function progressView(state, selection, esc) {
   const label=j=>{
     if(j.render==='queued')return pendingRenders.includes(j.exportId)?'等待套图 · 第 '+(pendingRenders.indexOf(j.exportId)+1)+' 位':'准备套图';
     if(j.local||['queued','interrupted'].includes(j.render))return renderLabels[renderState(j)]||'等待套图';
-    if(j.upload==='ready')return 'Excel 已就绪';
+    if(j.upload==='ready')return j.skipExcelExport?'图链已就绪':'Excel 已就绪';
     if(isExcelBlocked(j))return /占用/.test(j.message||'')?'Excel 被占用 · 待重试':'Excel 待重新生成';
-    if(isExporting(j))return '正在生成 Excel';
+    if(isExporting(j))return j.skipExcelExport?'正在校验图链':'正在生成 Excel';
     if(j.upload==='waiting'&&!j.generated&&j.render==='running')return renderLabels[renderState(j)];
     return uploadLabel(j);
   };
@@ -181,15 +181,15 @@ function progressView(state, selection, esc) {
     if(j.upload==='ready'||(j.local&&rState==='complete')){
       return {
         tone:'ready',
-        title:j.upload==='ready'?'本批已就绪，可直接打开 Excel':'本批套图已完成',
+        title:j.upload==='ready'?(j.skipExcelExport?'本批已就绪（已跳过 Excel）':'本批已就绪，可直接打开 Excel'):'本批套图已完成',
         body:j.message||(j.upload==='ready'?'全部图片已传齐并完成云图校验。':'全部图片已导出至本地输出目录。')
       };
     }
-    const infoBody=j.message||context||(draining?'正在保存上传断点，保存完成后可继续。':j.upload==='assembling'?'云图已全部确认，正在生成最终 Excel 链接表。':'');
+    const infoBody=j.message||context||(draining?'正在保存上传断点，保存完成后可继续。':j.upload==='assembling'?(j.skipExcelExport?'云图已全部确认，正在校验最终图链回执。':'云图已全部确认，正在生成最终 Excel 链接表。'):'');
     if(infoBody){
       return {
         tone:'info',
-        title:draining?'正在暂停上传':j.upload==='assembling'?'正在生成 Excel':rState==='queued'?'排队等待中':rState==='paused'?'任务已暂停':'进度提示',
+        title:draining?'正在暂停上传':j.upload==='assembling'?(j.skipExcelExport?'正在校验图链':'正在生成 Excel'):rState==='queued'?'排队等待中':rState==='paused'?'任务已暂停':'进度提示',
         body:infoBody
       };
     }
@@ -215,7 +215,7 @@ function progressView(state, selection, esc) {
         if(active)actions+='<button'+(position===1?' class="primary"':'')+' data-transfer-id="'+esc(active.exportId)+'">查看当前批</button>';
         actions+=btn('pause','暂缓本批');
       }else if(canStart(j))actions+=btn('start','开始上传',true);
-      if(j.upload==='ready')actions+=btn('open','打开本批 Excel',true);
+      if(j.upload==='ready'&&!j.skipExcelExport)actions+=btn('open','打开本批 Excel',true);
       if(draining)context='正在保存上传断点，保存完成后可继续。';
       if(!draining&&['paused','interrupted','failed','retrying'].includes(j.upload))actions+=btn('retry',
         j.render==='interrupted'?'继续套图和上传':isExcelBlocked(j)?'仅重新生成表格':isExporting(j)?'重试生成 Excel':j.upload==='retrying'?'立即重试':'继续上传',true);
@@ -225,7 +225,9 @@ function progressView(state, selection, esc) {
     if(j===rendering&&['running','paused'].includes(task.status))actions+=btn(task.status==='paused'?'resume-render':'pause-render',task.status==='paused'?'继续套图':'暂停套图');
     const renderLabel=renderLabels[rState]||'等待套图';
     const pending=pendingCount(j);
-    const delivery=j.upload==='ready'?'Excel 已就绪':j.upload==='assembling'?'正在生成 Excel':isExcelBlocked(j)?'表格被占用，等待重新生成':isExporting(j)?'出表待重试':'云图确认全部图片后自动生成';
+    const delivery=j.skipExcelExport
+      ?(j.upload==='ready'?'已跳过 Excel（图链回执已就绪）':j.upload==='assembling'?'正在校验图链回执':'已配置跳过生成 Excel')
+      :(j.upload==='ready'?'Excel 已就绪':j.upload==='assembling'?'正在生成 Excel':isExcelBlocked(j)?'表格被占用，等待重新生成':isExporting(j)?'出表待重试':'云图确认全部图片后自动生成');
     const output=(j.upload==='ready'&&j.workbookPath)||j.output||[j.operatorId,j.groupLabel,j.archiveDate].filter(Boolean).join(' · ');
     const renderEta=estimateEta(j.exportId+':render',j.local&&j.live?task.progress||0:j.generated||0,j.local&&j.live?task.total||0:j.imageCount||0,rState==='running');
     const uploadEta=estimateEta(j.exportId+':upload',j.confirmed||0,j.imageCount||0,!j.local&&j.upload==='running');
