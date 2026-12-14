@@ -277,8 +277,9 @@ function runMockMain({
     if (updaterOverride && request === './updater.cjs' && parent && parent.filename === MAIN_PATH) return {Updater: updaterOverride};
     return originalLoad.call(this, request, parent, isMain);
   };
+  let mainExports;
   try {
-    require(MAIN_PATH);
+    mainExports = require(MAIN_PATH);
   } finally {
     Module._load = originalLoad;
     process.argv = originalArgv;
@@ -298,6 +299,7 @@ function runMockMain({
     dialogCalls,
     errorBoxes,
     backendCalls,
+    mainExports,
     get quitCalls() { return quitCalls; },
     trustedEvent() {
       const win = windows[0];
@@ -1035,5 +1037,56 @@ test('7. build.py excludes native-src/target/debug artifacts, guards Windows loc
         } catch {}
       }
     }
+  }
+});
+
+test('8. updater hardening: -I -X utf8 -B flag, friendly updating notice, clean traceback extraction, and dead-PID lock cleanup', async () => {
+  const dirUpdating = makeTempDir('updater-notice-');
+  const dirCrash = makeTempDir('updater-crash-');
+  const dirLock = makeTempDir('updater-lock-');
+  try {
+    // 8a. Updating traceback triggers friendly info dialog (not error box) and passes -I -X utf8 -B.
+    const updatingErr = Object.assign(
+      new Error('Command failed: python.exe -I -X utf8 -B backend_process.py\nTraceback (most recent call last):\n  File "backend_process.py", line 136\n    raise RuntimeError("套图工作台正在更新，请稍后重新连接。")\nRuntimeError: 套图工作台正在更新，请稍后重新连接。\n'),
+      {stderr: 'Traceback (most recent call last):\n  File "backend_process.py", line 136\n    raise RuntimeError("套图工作台正在更新，请稍后重新连接。")\nRuntimeError: 套图工作台正在更新，请稍后重新连接。\n'}
+    );
+    const u = runMockMain({backendUrl: 'http://127.0.0.1:1', dataDir: dirUpdating, startError: updatingErr});
+    await waitFor(() => u.dialogCalls.length === 1 && u.events.includes('app.quit'), 5000, 20, 'updating info dialog');
+    assert.deepEqual(u.backendCalls[0].slice(0, 4), ['-I', '-X', 'utf8', '-B']);
+    assert.equal(u.errorBoxes.length, 0, 'updating state must not show scary crash error box');
+    assert.equal(u.dialogCalls[0].type, 'info');
+    assert.equal(u.dialogCalls[0].title, '套图工作台正在更新');
+    assert.equal(u.dialogCalls[0].message, '套图工作台正在后台更新，请等待更新完成后重新打开。');
+    assert.equal(u.backendCalls.filter(args => args.includes('--stop')).length, 0, 'updating state must not invoke --stop');
+
+    // 8b. Real startup failure with Python traceback strips Command failed & Traceback lines.
+    const crashErr = Object.assign(
+      new Error('Command failed: python.exe -I -X utf8 -B backend_process.py'),
+      {stderr: 'Traceback (most recent call last):\n  File "backend_process.py", line 149\n    raise RuntimeError(...)\nRuntimeError: 工作台后台启动超时，请检查 backend.log\n最近日志：OSError: address in use\n'}
+    );
+    const c = runMockMain({backendUrl: 'http://127.0.0.1:1', dataDir: dirCrash, startError: crashErr});
+    await waitFor(() => c.errorBoxes.length === 1 && c.events.includes('app.quit'), 5000, 20, 'clean startup error box');
+    assert.equal(c.errorBoxes[0].title, '套图工作台未能打开');
+    assert.equal(c.errorBoxes[0].content, '工作台后台启动超时，请检查 backend.log\n最近日志：OSError: address in use');
+    assert.doesNotMatch(c.errorBoxes[0].content, /Command failed|Traceback/);
+
+    // 8c. isActiveMarker respects live PID & legacy marker, and auto-deletes dead PID marker.
+    const {isActiveMarker} = u.mainExports;
+    const markerPath = path.join(dirLock, 'backend-update.json');
+    fs.writeFileSync(markerPath, JSON.stringify({until: Date.now() / 1000 + 300, pid: process.pid, phase: 'installer'}));
+    assert.equal(isActiveMarker(markerPath), true, 'live PID marker must remain active');
+
+    const deadProc = spawn(process.execPath, ['-e', 'process.exit(0)'], {stdio: 'ignore'});
+    await new Promise(resolve => deadProc.once('exit', resolve));
+    fs.writeFileSync(markerPath, JSON.stringify({until: Date.now() / 1000 + 300, pid: deadProc.pid, phase: 'installer'}));
+    assert.equal(isActiveMarker(markerPath), false, 'dead PID marker must be treated as inactive');
+    assert.equal(fs.existsSync(markerPath), false, 'dead PID marker file must be auto-deleted');
+
+    fs.writeFileSync(markerPath, JSON.stringify({until: Date.now() / 1000 + 300}));
+    assert.equal(isActiveMarker(markerPath), true, 'legacy marker without PID must stay backward-compatible');
+  } finally {
+    fs.rmSync(dirUpdating, {recursive: true, force: true});
+    fs.rmSync(dirCrash, {recursive: true, force: true});
+    fs.rmSync(dirLock, {recursive: true, force: true});
   }
 });

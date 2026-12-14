@@ -18,6 +18,24 @@ EXECUTABLE = APP_ROOT.parent.parent / '套图工作台.exe'
 AUTOMATION_ROUTE = '/api/automation/v1/'
 LOCAL = build_opener(ProxyHandler({}))
 INSTALL_UPDATE_MARKER = '.workbench-mcp-update.json'
+HANDOFF_UPDATE_TTL = 45
+INSTALL_UPDATE_TTL = 600
+_SENSITIVE_LOG_RE = re.compile(
+    r'(authorization|cookie|set-cookie|token|password|passwd|secret|api[_-]?key)'
+    r'(\s*[:=]\s*(?:bearer\s+)?|\s+(?:bearer\s+)?)(\S+)'
+    r'|(bearer)(\s+)(\S+)',
+    re.IGNORECASE,
+)
+
+
+def configure_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, 'reconfigure', None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding='utf-8', errors='replace')
+            except Exception:
+                pass
 
 
 def app_version():
@@ -77,33 +95,65 @@ def discover(data_root):
 
 
 def active_marker(path):
+    path = Path(path)
     try:
         marker = json.loads(path.read_text(encoding='utf-8'))
-        return marker['until'] > time.time()
+        until = marker['until']
+        if not isinstance(until, (int, float)) or isinstance(until, bool):
+            return False
     except (OSError, ValueError, TypeError, KeyError):
         return False
+    if until <= time.time():
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+    if 'pid' in marker and marker['pid'] is not None:
+        pid = marker['pid']
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or not process_alive(pid):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+    return True
+
+
+def has_update_marker(data_root, *, install_root=None):
+    if (Path(data_root) / 'backend-update.json').is_file():
+        return True
+    if install_root and (Path(install_root) / INSTALL_UPDATE_MARKER).is_file():
+        return True
+    return False
 
 
 def updating(data_root):
-    return (active_marker(Path(data_root) / 'backend-update.json')
-            or EXECUTABLE.is_file() and active_marker(EXECUTABLE.parent / INSTALL_UPDATE_MARKER))
+    profile_active = active_marker(Path(data_root) / 'backend-update.json')
+    install_active = EXECUTABLE.is_file() and active_marker(EXECUTABLE.parent / INSTALL_UPDATE_MARKER)
+    return profile_active or install_active
 
 
-def write_marker(path):
+def write_marker(path, *, ttl=INSTALL_UPDATE_TTL, pid=None, phase=None):
+    payload = {'until': time.time() + ttl}
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        payload['pid'] = pid
+    if phase:
+        payload['phase'] = str(phase)
     temporary = path.with_name(f'.backend-update-{uuid.uuid4().hex}')
     try:
-        temporary.write_text(json.dumps({'until': time.time() + 600}), encoding='utf-8')
+        temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
 
 
-def hold_update(data_root, *, install_root=None):
+def hold_update(data_root, *, install_root=None, ttl=INSTALL_UPDATE_TTL, pid=None, phase=None):
     root = Path(data_root)
     root.mkdir(parents=True, exist_ok=True)
-    write_marker(root / 'backend-update.json')
+    write_marker(root / 'backend-update.json', ttl=ttl, pid=pid, phase=phase)
     if install_root and Path(install_root).is_dir():
-        write_marker(Path(install_root) / INSTALL_UPDATE_MARKER)
+        write_marker(Path(install_root) / INSTALL_UPDATE_MARKER, ttl=ttl, pid=pid, phase=phase)
 
 
 def release_update(data_root, *, install_root=None):
@@ -112,9 +162,62 @@ def release_update(data_root, *, install_root=None):
         (Path(install_root) / INSTALL_UPDATE_MARKER).unlink(missing_ok=True)
 
 
+def _sanitize_log_line(line):
+    def replace(match):
+        if match.group(1) is not None:
+            return f'{match.group(1)}{match.group(2)}[REDACTED]'
+        return f'{match.group(4)}{match.group(5)}[REDACTED]'
+    return _SENSITIVE_LOG_RE.sub(replace, line).strip()
+
+
+def read_log_tail_summary(log_path, *, start_offset=0, max_lines=5, max_chars=360):
+    path = Path(log_path)
+    if not path.is_file():
+        return ''
+    try:
+        size = path.stat().st_size
+        if size <= 0:
+            return ''
+        window = 8192
+        offset = start_offset if 0 < start_offset < size else max(0, size - window)
+        if size - offset > window:
+            offset = size - window
+        with path.open('rb') as stream:
+            stream.seek(offset)
+            raw = stream.read(window)
+    except OSError:
+        return ''
+    text = raw.decode('utf-8', errors='replace')
+    raw_lines = text.replace('\r\n', '\n').split('\n')
+    last_tb = -1
+    for index, line in enumerate(raw_lines):
+        if line.strip().startswith('Traceback (most recent call last):'):
+            last_tb = index
+    selected = []
+    if last_tb >= 0:
+        for line in raw_lines[last_tb + 1:]:
+            stripped = line.strip()
+            if not stripped or re.fullmatch(r'[~^]+', stripped):
+                continue
+            if line[:1].isspace() or stripped.startswith('File "') or stripped.startswith('During handling of the above exception'):
+                continue
+            selected.append(_sanitize_log_line(stripped))
+        selected = selected[-max_lines:]
+    if not selected:
+        cleaned = [_sanitize_log_line(line) for line in raw_lines]
+        cleaned = [line for line in cleaned if line and not re.fullmatch(r'[~^]+', line)]
+        selected = cleaned[-max_lines:]
+    if not selected:
+        return ''
+    summary = ' | '.join(selected)
+    if len(summary) > max_chars:
+        summary = summary[:max_chars - 1].rstrip() + '…'
+    return summary
+
+
 def start(data_root, version):
     runtime_root = APP_ROOT / 'python'
-    command = [sys.executable, '-I', '-B', str(ROOT / 'server.py'), '--no-open', '--managed',
+    command = [sys.executable, '-I', '-X', 'utf8', '-B', str(ROOT / 'server.py'), '--no-open', '--managed',
                '--data-root', str(data_root), '--app-version', version]
     env = dict(os.environ, PYTHONIOENCODING='utf-8')
     if runtime_root.is_dir():
@@ -131,6 +234,11 @@ def ensure_backend(data_root, version, *, timeout=45):
     child = None
     next_start = 0
     root.mkdir(parents=True, exist_ok=True)
+    log_path = root / 'backend.log'
+    try:
+        log_offset = log_path.stat().st_size if log_path.is_file() else 0
+    except OSError:
+        log_offset = 0
     while time.monotonic() < deadline:
         if updating(root):
             raise RuntimeError('套图工作台正在更新，请稍后重新连接。')
@@ -146,7 +254,10 @@ def ensure_backend(data_root, version, *, timeout=45):
             child = start(root, version)
             next_start = time.monotonic() + 1
         time.sleep(.15)
-    raise RuntimeError(f'工作台后台启动超时，请检查 {root / "backend.log"}')
+    summary = read_log_tail_summary(log_path, start_offset=log_offset)
+    if summary:
+        raise RuntimeError(f'工作台后台启动超时，请检查 {log_path}\n最近日志：{summary}')
+    raise RuntimeError(f'工作台后台启动超时，请检查 {log_path}')
 
 
 def stop_backend(data_root, *, timeout=300):
@@ -165,6 +276,8 @@ def stop_backend(data_root, *, timeout=300):
 
 
 def process_alive(pid):
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
     if os.name != 'nt':
         try:
             os.kill(pid, 0)
@@ -175,26 +288,38 @@ def process_alive(pid):
         return True
     import ctypes
     from ctypes import wintypes
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+    ERROR_ACCESS_DENIED = 5
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     kernel.OpenProcess.restype = wintypes.HANDLE
-    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    kernel.GetExitCodeProcess.restype = wintypes.BOOL
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
-    handle = kernel.OpenProcess(0x00100000, False, pid)
+    handle = kernel.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
-        return ctypes.get_last_error() == 5
+        return ctypes.get_last_error() == ERROR_ACCESS_DENIED
     try:
-        return kernel.WaitForSingleObject(handle, 0) != 0
+        exit_code = wintypes.DWORD()
+        if not kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            return False
+        return exit_code.value == STILL_ACTIVE
     finally:
         kernel.CloseHandle(handle)
 
 
 def main():
+    configure_stdio()
     parser = argparse.ArgumentParser()
     parser.add_argument('--data-root', type=Path)
     parser.add_argument('--version')
     parser.add_argument('--stop', action='store_true')
     parser.add_argument('--for-update', action='store_true')
+    parser.add_argument('--hold-update', action='store_true')
+    parser.add_argument('--update-pid', type=int)
+    parser.add_argument('--update-ttl', type=float)
+    parser.add_argument('--update-phase')
     parser.add_argument('--clear-update', action='store_true')
     parser.add_argument('--resolve-data-root', action='store_true')
     args = parser.parse_args()
@@ -204,9 +329,26 @@ def main():
     elif args.clear_update:
         release_update(root, install_root=EXECUTABLE.parent)
         result = {'ok': True}
+    elif args.hold_update:
+        ttl = args.update_ttl if args.update_ttl is not None else INSTALL_UPDATE_TTL
+        hold_update(
+            root,
+            install_root=EXECUTABLE.parent if EXECUTABLE.is_file() else None,
+            ttl=ttl,
+            pid=args.update_pid,
+            phase=args.update_phase or 'installer',
+        )
+        result = {'ok': True}
     elif args.stop:
         if args.for_update:
-            hold_update(root, install_root=EXECUTABLE.parent if EXECUTABLE.is_file() else None)
+            ttl = args.update_ttl if args.update_ttl is not None else HANDOFF_UPDATE_TTL
+            hold_update(
+                root,
+                install_root=EXECUTABLE.parent if EXECUTABLE.is_file() else None,
+                ttl=ttl,
+                pid=args.update_pid,
+                phase=args.update_phase or 'handoff',
+            )
         try:
             result = stop_backend(root)
         except Exception:

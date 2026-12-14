@@ -320,16 +320,32 @@ class Updater:
             return result
 
 
+def configure_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure=getattr(stream,'reconfigure',None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding='utf-8',errors='replace')
+            except Exception:
+                pass
+
+
 def main():
+    configure_stdio()
     parser=argparse.ArgumentParser();parser.add_argument('--payload',type=Path,required=True);parser.add_argument('--target',type=Path,required=True)
     parser.add_argument('--data-root',type=Path,required=True);parser.add_argument('--result',type=Path,required=True)
     parser.add_argument('--action',choices=('check','install','extract','stop'),default='install');parser.add_argument('--close-running',action='store_true')
+    parser.add_argument('--owner-pid',type=int)
     args=parser.parse_args();result={};code=0
     scripts=Path(__file__).resolve().parent/'workbench'
     sys.path.insert(0,str(scripts if scripts.is_dir() else Path(__file__).resolve().parents[1]))
-    from backend_process import hold_update, release_update
+    from backend_process import has_update_marker, hold_update, release_update
+    owner_pid=args.owner_pid if args.owner_pid and args.owner_pid>0 else (os.getppid() if os.getppid()>0 else os.getpid())
     try:
-        if args.action in ('install','stop'):hold_update(args.data_root,install_root=args.target)
+        if args.action in ('install','stop'):
+            hold_update(args.data_root,install_root=args.target,pid=owner_pid,phase=args.action)
+        elif args.action=='check' and has_update_marker(args.data_root,install_root=args.target):
+            hold_update(args.data_root,install_root=args.target,pid=owner_pid,phase='check')
         if args.action=='stop':
             close_applications(args.target,args.data_root)
             message='后台已停止，批次进度已保存。'
@@ -340,7 +356,7 @@ def main():
     except Exception as error:
         code=getattr(error,'code',10);message=str(error)
     finally:
-        if args.action=='install' or args.action=='stop' and code:
+        if args.action=='install' or (args.action in ('check','stop') and code):
             release_update(args.data_root,install_root=args.target)
     ini=configparser.ConfigParser(interpolation=None);ini['update']={**{key:str(value) for key,value in result.items()},'message':message,'code':str(code)}
     with args.result.open('w',encoding='utf-16') as stream:ini.write(stream)

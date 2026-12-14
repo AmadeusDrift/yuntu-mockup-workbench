@@ -51,15 +51,19 @@ async function installUpdate() {
     if(wasActive&&(latest.task.status==='failed'||latest.task.error))throw new Error('任务未能成功保存，请先处理：'+(latest.task.error||latest.task.message));
     stoppingForUpdate=true;closing=true;await stopBackend(true);
     const installer=spawn(file,['/AUTORESTART','/PROFILE="'+dataRoot+'"','/D='+path.dirname(app.getPath('exe'))],{detached:true,stdio:'ignore',windowsHide:false,windowsVerbatimArguments:true});
-    await new Promise((resolve,reject)=>{installer.once('spawn',resolve);installer.once('error',reject)});installer.unref();
+    await new Promise((resolve,reject)=>{installer.once('spawn',resolve);installer.once('error',reject)});
+    if(installer&&installer.pid&&typeof bindUpdateHoldPid==='function')bindUpdateHoldPid(installer.pid,600,'installer');
+    installer.unref();
     if(typeof destroyTray==='function')destroyTray();
     exiting=true;if(window&&(!window.isDestroyed||!window.isDestroyed()))window.destroy();app.quit();
   } catch(error) {
-    updater.set({status:'error',message:'安装未启动：'+error.message});
+    const message=typeof extractBackendError==='function'?extractBackendError(error):(error&&error.message?error.message:String(error));
+    updater.set({status:'error',message:'安装未启动：'+message});
     if(stoppingForUpdate){
-      await backendCommand(['--data-root',dataRoot,'--clear-update']).catch(()=>{});
+      if(typeof backendCommand==='function')await backendCommand(['--data-root',dataRoot,'--clear-update']).catch(()=>{});
+      if(typeof clearUpdateMarkerFiles==='function')clearUpdateMarkerFiles();
       if(typeof destroyTray==='function')destroyTray();
-      dialog.showErrorBox('更新未完成','请重新打开软件重试。原程序和数据仍保留。\n'+error.message);exiting=true;app.quit();
+      dialog.showErrorBox('更新未完成','请重新打开软件重试。原程序和数据仍保留。\n'+message);exiting=true;app.quit();
     }
   } finally {
     if(!exiting&&stoppingForUpdate)closing=false;
@@ -118,10 +122,135 @@ function formatTrayStatus(snapshot) {
   return '状态：空闲';
 }
 
+const UPDATING_FRIENDLY_MESSAGE = '套图工作台正在后台更新，请等待更新完成后重新打开。';
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return Boolean(error && error.code === 'EPERM');
+  }
+}
+
+function isUpdatingErrorMessage(text) {
+  return typeof text === 'string' && /正在(?:后台)?更新/.test(text);
+}
+
+function extractBackendError(error) {
+  if (!error) return '工作台后台启动失败，请重试。';
+  const stderr = typeof error.stderr === 'string' ? error.stderr.trim() : '';
+  const rawMessage = typeof error.message === 'string' ? error.message.trim() : String(error).trim();
+  const source = stderr || rawMessage;
+  if (!source) {
+    if (error.killed || error.code === 'ETIMEDOUT') return '工作台后台响应超时，请稍后重试。';
+    return '工作台后台启动失败，请重试。';
+  }
+  const lines = source.replace(/\r\n/g, '\n').split('\n');
+  let lastTraceback = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^Traceback \(most recent call last\):/.test(lines[i].trim())) lastTraceback = i;
+  }
+  let startIndex = 0;
+  if (lastTraceback >= 0) {
+    startIndex = lines.length;
+    for (let i = lastTraceback + 1; i < lines.length; i++) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (/^\s+/.test(line) || /^File ".*", line \d+/.test(trimmed) || /^[~^]+$/.test(trimmed)) continue;
+      startIndex = i;
+      break;
+    }
+  }
+  const cleanedLines = [];
+  for (let i = startIndex; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    if (i === 0 && /^Command failed:/i.test(trimmed)) continue;
+    if (/^Traceback \(most recent call last\):/.test(trimmed)) continue;
+    if (/^File ".*", line \d+/.test(trimmed)) continue;
+    if (/^During handling of the above exception/.test(trimmed)) continue;
+    if (/^[~^]+$/.test(trimmed)) continue;
+    cleanedLines.push(trimmed);
+  }
+  if (cleanedLines.length > 0) {
+    const excMatch = cleanedLines[0].match(/^(?:[\w.]*(?:Error|Exception)):\s*(.+)$/);
+    if (excMatch) cleanedLines[0] = excMatch[1].trim();
+    const joined = cleanedLines.filter(Boolean).join('\n').trim();
+    if (joined) return joined;
+  }
+  if (error.killed || error.code === 'ETIMEDOUT') return '工作台后台响应超时，请稍后重试。';
+  if (/^Command failed:/i.test(source) || lastTraceback >= 0) return '工作台后台启动失败，请重试或查看后台日志。';
+  return source;
+}
+
+function formatStartupError(error) {
+  const message = extractBackendError(error);
+  if (isUpdatingErrorMessage(message)) {
+    return {
+      updating: true,
+      title: '套图工作台正在更新',
+      message: UPDATING_FRIENDLY_MESSAGE
+    };
+  }
+  return {
+    updating: false,
+    title: '套图工作台未能打开',
+    message
+  };
+}
+
+function writeUpdateMarkerFile(filePath, payload) {
+  const temp = path.join(path.dirname(filePath), `.backend-update-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.tmp`);
+  try {
+    fs.writeFileSync(temp, JSON.stringify(payload), 'utf8');
+    fs.renameSync(temp, filePath);
+  } finally {
+    try { fs.unlinkSync(temp); } catch {}
+  }
+}
+
+function bindUpdateHoldPid(pid, ttlSeconds = 600, phase = 'installer') {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  const payload = {until: Date.now() / 1000 + ttlSeconds, pid, phase};
+  try {
+    fs.mkdirSync(dataRoot, {recursive: true});
+    writeUpdateMarkerFile(path.join(dataRoot, 'backend-update.json'), payload);
+  } catch {}
+  try {
+    const exePath = app.getPath('exe');
+    const exeDir = path.dirname(exePath);
+    if (fs.existsSync(exePath) && fs.existsSync(exeDir)) {
+      writeUpdateMarkerFile(path.join(exeDir, '.workbench-mcp-update.json'), payload);
+    }
+  } catch {}
+}
+
+function clearUpdateMarkerFiles() {
+  try { fs.unlinkSync(path.join(dataRoot, 'backend-update.json')); } catch {}
+  try {
+    const exeDir = path.dirname(app.getPath('exe'));
+    fs.unlinkSync(path.join(exeDir, '.workbench-mcp-update.json'));
+  } catch {}
+}
+
 function isActiveMarker(filePath) {
   try {
     const marker = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    return typeof marker.until === 'number' && marker.until * 1000 > Date.now();
+    if (typeof marker.until !== 'number') return false;
+    if (marker.until * 1000 <= Date.now()) {
+      try { fs.unlinkSync(filePath); } catch {}
+      return false;
+    }
+    if (marker.pid !== undefined && marker.pid !== null) {
+      if (!isProcessAlive(marker.pid)) {
+        try { fs.unlinkSync(filePath); } catch {}
+        return false;
+      }
+    }
+    return true;
   } catch {
     return false;
   }
@@ -130,8 +259,9 @@ function isActiveMarker(filePath) {
 function isUpdateHoldActive() {
   try {
     const exeDir = path.dirname(app.getPath('exe'));
-    return isActiveMarker(path.join(dataRoot, 'backend-update.json'))
-      || isActiveMarker(path.join(exeDir, '.workbench-mcp-update.json'));
+    const profileActive = isActiveMarker(path.join(dataRoot, 'backend-update.json'));
+    const installActive = isActiveMarker(path.join(exeDir, '.workbench-mcp-update.json'));
+    return profileActive || installActive;
   } catch {
     return false;
   }
@@ -328,11 +458,18 @@ async function backendCommand(args,timeout=50000) {
   const pythonRoot=path.join(__dirname,'python');
   const executable=path.join(pythonRoot,'runtime','python.exe');
   const script=path.join(__dirname,'workbench','backend_process.py');
-  const result=await runFile(executable,['-I','-B',script,...args],{
-    cwd:__dirname,windowsHide:true,timeout,
-    env:{...process.env,MOCKUP_NODE:process.execPath,MOCKUP_RUNTIME_ROOT:pythonRoot,PYTHONIOENCODING:'utf-8'}
-  });
-  return JSON.parse(result.stdout);
+  try {
+    const result=await runFile(executable,['-I','-X','utf8','-B',script,...args],{
+      cwd:__dirname,windowsHide:true,timeout,
+      env:{...process.env,MOCKUP_NODE:process.execPath,MOCKUP_RUNTIME_ROOT:pythonRoot,PYTHONIOENCODING:'utf-8'}
+    });
+    return JSON.parse(result.stdout);
+  } catch(error) {
+    const clean=new Error(extractBackendError(error));
+    clean.code=error&&error.code;
+    clean.stderr=error&&error.stderr;
+    throw clean;
+  }
 }
 
 if (!app.requestSingleInstanceLock()) app.quit();
@@ -412,8 +549,15 @@ else {
     setTimeout(()=>{if(!closing&&!exiting)updater.check(false)},5000);
   }).catch(async error=>{
     destroyTray();
-    await stopBackend(false).catch(()=>{});
-    if(!exiting)dialog.showErrorBox('套图工作台未能打开',error.message);
+    const formatted=formatStartupError(error);
+    if(!formatted.updating)await stopBackend(false).catch(()=>{});
+    if(!exiting){
+      if(formatted.updating){
+        await dialog.showMessageBox(undefined,{type:'info',title:formatted.title,message:formatted.message,buttons:['知道了']}).catch(()=>{});
+      }else{
+        dialog.showErrorBox(formatted.title,formatted.message);
+      }
+    }
     exiting=true;app.quit();
   });
   app.on('window-all-closed',()=>{if(exiting)app.quit()});
@@ -425,3 +569,5 @@ else {
   });
   app.on('will-quit',()=>{destroyTray()});
 }
+
+module.exports={extractBackendError,formatStartupError,isUpdatingErrorMessage,isProcessAlive,isActiveMarker,bindUpdateHoldPid,clearUpdateMarkerFiles};

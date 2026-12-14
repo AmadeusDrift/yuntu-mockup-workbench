@@ -251,83 +251,161 @@ def build_portable(mcp_vendor=None, electron_from=None, python_from=None):
     print(json.dumps({'portable':str(executable),'bytes':manifest['bytes']}),flush=True)
 
 
-def build_installer():
-    makensis=Path(os.environ['WORKBENCH_MAKENSIS']) if os.environ.get('WORKBENCH_MAKENSIS') else next((Path.home()/'AppData/Local/electron-builder/Cache').glob('nsis-*/nsis-*/Bin/makensis.exe'))
-    installer=release/'套图工作台安装.exe'
-    source=release/'installer.nsi'
-    def quote(value):return str(value).replace('$','$$').replace('"','$\\"')
-    lines=[
-        'Unicode true', f'Name "套图工作台 {VERSION}"', f'OutFile "{quote(installer)}"',
-        'InstallDir "$LOCALAPPDATA\\Programs\\YuntuMockupWorkbench"','RequestExecutionLevel user',
+def render_installer_script(stage_dir, installer_path, version):
+    stage_path = Path(stage_dir)
+    app_dir = stage_path / 'resources' / 'app'
+    def quote(value): return str(value).replace('$', '$$').replace('"', '$\\"')
+    python_helper = '"$PLUGINSDIR\\payload\\resources\\app\\python\\runtime\\python.exe" -I -X utf8 -B "$PLUGINSDIR\\payload\\resources\\app\\installer_helper.py" --payload "$PLUGINSDIR\\payload" --target "$INSTDIR" --data-root "$DataProfile" --result "$PLUGINSDIR\\update-result.ini"'
+    clear_update_markers = [
+        'Delete "$DataProfile\\backend-update.json"',
+        'Delete "$APPDATA\\套图工作台\\backend-update.json"',
+        'Delete "$INSTDIR\\.workbench-mcp-update.json"',
+    ]
+    lines = [
+        'Unicode true', f'Name "套图工作台 {version}"', f'OutFile "{quote(installer_path)}"',
+        'InstallDir "$LOCALAPPDATA\\Programs\\YuntuMockupWorkbench"', 'RequestExecutionLevel user',
         'InstallDirRegKey HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\YuntuMockupWorkbench" "UninstallString"',
-        'SetCompressor zlib','!include "MUI2.nsh"','!include "FileFunc.nsh"',
-        'AllowSkipFiles off','Var ExtractOnly','Var NoRegister','Var CloseArgument','Var ResultMessage','Var AutoRestart','Var DataProfile',
-        'Function .onInit','${GetParameters} $0','ClearErrors',
-        '${GetOptions} $0 "/EXTRACTONLY" $1','IfErrors normal_install',
-        'StrCpy $ExtractOnly "1"','normal_install:','ClearErrors',
-        '${GetOptions} $0 "/NOREGISTER" $1','IfErrors options_done','StrCpy $NoRegister "1"','options_done:','ClearErrors',
-        '${GetOptions} $0 "/AUTORESTART" $1','IfErrors auto_done','StrCpy $AutoRestart "1"','SetSilent silent','auto_done:', 'StrCpy $DataProfile "$APPDATA\\套图工作台"',
+        'SetCompressor zlib', '!include "MUI2.nsh"', '!include "FileFunc.nsh"',
+        'AllowSkipFiles off',
+        'Var ExtractOnly', 'Var NoRegister', 'Var CloseArgument', 'Var ResultMessage',
+        'Var AutoRestart', 'Var DataProfile', 'Var RetryCount',
+        'Function .onInit', '${GetParameters} $0', 'ClearErrors',
+        '${GetOptions} $0 "/EXTRACTONLY" $1', 'IfErrors normal_install',
+        'StrCpy $ExtractOnly "1"', 'normal_install:', 'ClearErrors',
+        '${GetOptions} $0 "/NOREGISTER" $1', 'IfErrors options_done',
+        'StrCpy $NoRegister "1"', 'options_done:', 'ClearErrors',
+        '${GetOptions} $0 "/AUTORESTART" $1', 'IfErrors auto_done',
+        'StrCpy $AutoRestart "1"', 'auto_done:',
+        'StrCpy $DataProfile "$APPDATA\\套图工作台"',
         'ReadRegStr $1 HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\YuntuMockupWorkbench" "DataLocation"',
-        'StrCmp $1 "" profile_default','StrCpy $DataProfile $1','profile_default:',
-        'ClearErrors', '${GetOptions} $0 "/PROFILE=" $1', 'IfErrors profile_done', 'StrCpy $DataProfile $1', 'profile_done:', 'FunctionEnd',
-        f'!define MUI_ICON "{quote(app_root/"app.ico")}"',
+        'StrCmp $1 "" profile_default', 'StrCpy $DataProfile $1', 'profile_default:',
+        'ClearErrors', '${GetOptions} $0 "/PROFILE=" $1', 'IfErrors profile_done',
+        'StrCpy $DataProfile $1', 'profile_done:', 'FunctionEnd',
+        'Function SkipPageForAutoRestart',
+        'StrCmp $AutoRestart "1" 0 skip_page_done',
+        'Abort',
+        'skip_page_done:',
+        'FunctionEnd',
+        '!define MUI_CUSTOMFUNCTION_ABORT OnUserAbortCleanup',
+        'Function OnUserAbortCleanup',
+        *clear_update_markers,
+        'FunctionEnd',
+        f'!define MUI_ICON "{quote(app_dir / "app.ico")}"',
         '!define MUI_WELCOMEPAGE_TEXT "安装或更新套图工作台。已有模板、设置和批次记录会保留；更新前会备份设置。请勿在更新过程中启动软件。"',
-        '!insertmacro MUI_PAGE_WELCOME','!insertmacro MUI_PAGE_DIRECTORY','!insertmacro MUI_PAGE_INSTFILES',
-        '!define MUI_FINISHPAGE_RUN "$INSTDIR\\套图工作台.exe"','!insertmacro MUI_PAGE_FINISH',
-        '!insertmacro MUI_UNPAGE_CONFIRM','!insertmacro MUI_UNPAGE_INSTFILES','!insertmacro MUI_LANGUAGE "SimpChinese"',
-        'Section "安装"','SetShellVarContext current','InitPluginsDir','SetOutPath "$PLUGINSDIR\\payload"',f'File /r "{quote(stage)}\\*"',
+        '!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipPageForAutoRestart',
+        '!insertmacro MUI_PAGE_WELCOME',
+        '!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipPageForAutoRestart',
+        '!insertmacro MUI_PAGE_DIRECTORY',
+        '!insertmacro MUI_PAGE_INSTFILES',
+        '!define MUI_FINISHPAGE_RUN "$INSTDIR\\套图工作台.exe"',
+        '!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipPageForAutoRestart',
+        '!insertmacro MUI_PAGE_FINISH',
+        '!insertmacro MUI_UNPAGE_CONFIRM', '!insertmacro MUI_UNPAGE_INSTFILES',
+        '!insertmacro MUI_LANGUAGE "SimpChinese"',
+        'Section "安装"', 'SetShellVarContext current', 'InitPluginsDir',
+        'SetOutPath "$PLUGINSDIR\\payload"', f'File /r "{quote(stage_path)}\\*"',
         'StrCmp $ExtractOnly "1" extract_only',
+        'StrCmp $AutoRestart "1" 0 check_existing',
+        'DetailPrint "正在更新套图工作台，请稍候…"',
+        'check_existing:',
         'DetailPrint "正在检查已有版本和运行状态…"',
-        'nsExec::ExecToLog \'"$PLUGINSDIR\\payload\\resources\\app\\python\\runtime\\python.exe" -I -B "$PLUGINSDIR\\payload\\resources\\app\\installer_helper.py" --payload "$PLUGINSDIR\\payload" --target "$INSTDIR" --data-root "$DataProfile" --result "$PLUGINSDIR\\update-result.ini" --action check\'',
-        'Pop $0','StrCmp $0 "0" apply_update','StrCmp $0 "20" close_running update_failed',
-        'close_running:','IfSilent update_failed',
+        f"nsExec::ExecToLog '{python_helper} --action check'",
+        'Pop $0', 'StrCmp $0 "0" apply_update', 'StrCmp $0 "20" close_running update_failed',
+        'close_running:',
+        'StrCmp $AutoRestart "1" auto_wait_running',
+        'IfSilent update_failed',
         'MessageBox MB_OKCANCEL|MB_ICONINFORMATION "检测到套图工作台正在运行。点击确定，将保存套图进度并关闭软件，然后继续更新。" IDOK allow_close',
-        'SetErrorLevel 20','Abort','allow_close:','StrCpy $CloseArgument "--close-running"',
-        'apply_update:','DetailPrint "正在备份设置并更新程序，请稍候…"','Delete "$PLUGINSDIR\\update-result.ini"',
-        'nsExec::ExecToLog \'"$PLUGINSDIR\\payload\\resources\\app\\python\\runtime\\python.exe" -I -B "$PLUGINSDIR\\payload\\resources\\app\\installer_helper.py" --payload "$PLUGINSDIR\\payload" --target "$INSTDIR" --data-root "$DataProfile" --result "$PLUGINSDIR\\update-result.ini" --action install $CloseArgument\'',
-        'Pop $0','StrCmp $0 "0" register_install update_failed',
+        *clear_update_markers,
+        'SetErrorLevel 20', 'Abort',
+        'auto_wait_running:',
+        'StrCpy $RetryCount 0',
+        'auto_retry_check:',
+        'DetailPrint "正在等待旧版套图工作台退出…"',
+        'Sleep 500',
+        'Delete "$PLUGINSDIR\\update-result.ini"',
+        f"nsExec::ExecToLog '{python_helper} --action check'",
+        'Pop $0', 'StrCmp $0 "0" auto_allow_close', 'StrCmp $0 "20" 0 update_failed',
+        'IntOp $RetryCount $RetryCount + 1',
+        'IntCmp $RetryCount 8 auto_force_close auto_retry_check auto_force_close',
+        'auto_force_close:',
+        'DetailPrint "正在关闭残留的旧版套图工作台…"',
+        'Delete "$PLUGINSDIR\\update-result.ini"',
+        f"nsExec::ExecToLog '{python_helper} --action stop --close-running'",
+        'Pop $0', 'StrCmp $0 "0" 0 update_failed',
+        'Delete "$PLUGINSDIR\\update-result.ini"',
+        f"nsExec::ExecToLog '{python_helper} --action check'",
+        'Pop $0', 'StrCmp $0 "0" auto_allow_close update_failed',
+        'auto_allow_close:',
+        'StrCpy $CloseArgument "--close-running"',
+        'Goto apply_update',
+        'allow_close:', 'StrCpy $CloseArgument "--close-running"',
+        'apply_update:', 'DetailPrint "正在备份设置并更新程序，请稍候…"',
+        'Delete "$PLUGINSDIR\\update-result.ini"',
+        f"nsExec::ExecToLog '{python_helper} --action install $CloseArgument'",
+        'Pop $0', 'StrCmp $0 "0" register_install update_failed',
         'extract_only:',
-        'nsExec::ExecToLog \'"$PLUGINSDIR\\payload\\resources\\app\\python\\runtime\\python.exe" -I -B "$PLUGINSDIR\\payload\\resources\\app\\installer_helper.py" --payload "$PLUGINSDIR\\payload" --target "$INSTDIR" --data-root "$DataProfile" --result "$PLUGINSDIR\\update-result.ini" --action extract\'',
-        'Pop $0','StrCmp $0 "0" install_done update_failed',
-        'register_install:','StrCmp $NoRegister "1" install_done','SetOutPath "$INSTDIR"',
+        f"nsExec::ExecToLog '{python_helper} --action extract'",
+        'Pop $0', 'StrCmp $0 "0" install_done update_failed',
+        'register_install:', 'StrCmp $NoRegister "1" install_done', 'SetOutPath "$INSTDIR"',
         'WriteUninstaller "$INSTDIR\\卸载套图工作台.exe"',
         'CreateDirectory "$SMPROGRAMS\\套图工作台"',
         'CreateShortcut "$DESKTOP\\套图工作台.lnk" "$INSTDIR\\套图工作台.exe" "" "$INSTDIR\\resources\\app\\app.ico"',
         'CreateShortcut "$SMPROGRAMS\\套图工作台\\套图工作台.lnk" "$INSTDIR\\套图工作台.exe" "" "$INSTDIR\\resources\\app\\app.ico"',
         'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\YuntuMockupWorkbench" "DisplayName" "套图工作台"',
-        f'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\YuntuMockupWorkbench" "DisplayVersion" "{VERSION}"',
+        f'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\YuntuMockupWorkbench" "DisplayVersion" "{version}"',
         'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\YuntuMockupWorkbench" "InstallLocation" "$INSTDIR"',
         'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\YuntuMockupWorkbench" "DataLocation" "$DataProfile"',
         'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\YuntuMockupWorkbench" "UninstallString" \'"$INSTDIR\\卸载套图工作台.exe"\'',
         'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\YuntuMockupWorkbench" "DisplayIcon" "$INSTDIR\\resources\\app\\app.ico"',
-        'Goto install_done','update_failed:','ReadINIStr $ResultMessage "$PLUGINSDIR\\update-result.ini" "update" "message"',
-        'StrCmp $ResultMessage "" 0 error_message_ready','StrCpy $ResultMessage "安装未完成，旧版未被覆盖或恢复记录已保留。请关闭软件后重新运行安装包。"',
-        'error_message_ready:','DetailPrint "$ResultMessage"','StrCmp $AutoRestart "1" show_update_error','IfSilent skip_update_error','show_update_error:','MessageBox MB_OK|MB_ICONSTOP "$ResultMessage"','skip_update_error:',
-        'SetErrorLevel 10','Abort','install_done:','StrCmp $AutoRestart "1" 0 restart_done','StrCmp $ExtractOnly "1" restart_done',
-        'Exec \'"$INSTDIR\\套图工作台.exe" --data-dir="$DataProfile"\'','restart_done:','SectionEnd','Section "Uninstall"','SetShellVarContext current']
-    lines.extend([
-        'InitPluginsDir','StrCpy $DataProfile "$APPDATA\\套图工作台"',
+        'Goto install_done',
+        'update_failed:',
+        *clear_update_markers,
+        'ReadINIStr $ResultMessage "$PLUGINSDIR\\update-result.ini" "update" "message"',
+        'StrCmp $ResultMessage "" 0 error_message_ready',
+        'StrCpy $ResultMessage "安装未完成，旧版未被覆盖或恢复记录已保留。请关闭软件后重新运行安装包。"',
+        'error_message_ready:', 'DetailPrint "$ResultMessage"',
+        'StrCmp $AutoRestart "1" show_update_error',
+        'IfSilent skip_update_error',
+        'show_update_error:', 'MessageBox MB_OK|MB_ICONSTOP "$ResultMessage"',
+        'skip_update_error:', 'SetErrorLevel 10', 'Abort',
+        'install_done:', 'StrCmp $AutoRestart "1" 0 restart_done',
+        'SetAutoClose true',
+        'StrCmp $ExtractOnly "1" restart_done',
+        'Exec \'"$INSTDIR\\套图工作台.exe" --data-dir="$DataProfile"\'',
+        'restart_done:', 'SectionEnd',
+        'Section "Uninstall"', 'SetShellVarContext current',
+        'InitPluginsDir', 'StrCpy $DataProfile "$APPDATA\\套图工作台"',
         'ReadRegStr $1 HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\YuntuMockupWorkbench" "DataLocation"',
-        'StrCmp $1 "" un_profile_default','StrCpy $DataProfile $1','un_profile_default:',
+        'StrCmp $1 "" un_profile_default', 'StrCpy $DataProfile $1', 'un_profile_default:',
         'IfFileExists "$INSTDIR\\resources\\app\\python\\runtime\\python.exe" 0 un_remove_files',
         'DetailPrint "正在保存进度并停止后台…"',
-        'nsExec::ExecToLog \'"$INSTDIR\\resources\\app\\python\\runtime\\python.exe" -I -B "$INSTDIR\\resources\\app\\installer_helper.py" --payload "$INSTDIR" --target "$INSTDIR" --data-root "$DataProfile" --result "$PLUGINSDIR\\uninstall-stop.ini" --action stop\'',
-        'Pop $0','StrCmp $0 "0" un_remove_files',
-        'IfSilent +2','MessageBox MB_OK|MB_ICONSTOP "套图后台仍在运行。批次和安装文件已保留。"',
-        'SetErrorLevel 20','Abort','un_remove_files:',
-    ])
+        'nsExec::ExecToLog \'"$INSTDIR\\resources\\app\\python\\runtime\\python.exe" -I -X utf8 -B "$INSTDIR\\resources\\app\\installer_helper.py" --payload "$INSTDIR" --target "$INSTDIR" --data-root "$DataProfile" --result "$PLUGINSDIR\\uninstall-stop.ini" --action stop\'',
+        'Pop $0', 'StrCmp $0 "0" un_remove_files',
+        *clear_update_markers,
+        'IfSilent +2', 'MessageBox MB_OK|MB_ICONSTOP "套图后台仍在运行。批次和安装文件已保留。"',
+        'SetErrorLevel 20', 'Abort', 'un_remove_files:',
+    ]
     # Delete only installed files, never recursively remove a user-selected directory.
-    for entry in sorted(stage.rglob('*')):
-        if entry.is_file():lines.append('Delete "$INSTDIR\\'+quote(entry.relative_to(stage))+'"')
-    lines.extend(['Delete "$INSTDIR\\卸载套图工作台.exe"',
-        'Delete "$INSTDIR\\.workbench-mcp-update.json"','Delete "$DataProfile\\backend-update.json"',
-        'Delete "$DESKTOP\\套图工作台.lnk"','Delete "$SMPROGRAMS\\套图工作台\\套图工作台.lnk"',
+    for entry in sorted(stage_path.rglob('*')):
+        if entry.is_file(): lines.append('Delete "$INSTDIR\\' + quote(entry.relative_to(stage_path)) + '"')
+    lines.extend([
+        'Delete "$INSTDIR\\卸载套图工作台.exe"',
+        'Delete "$INSTDIR\\.workbench-mcp-update.json"', 'Delete "$DataProfile\\backend-update.json"',
+        'Delete "$DESKTOP\\套图工作台.lnk"', 'Delete "$SMPROGRAMS\\套图工作台\\套图工作台.lnk"',
         'RMDir "$SMPROGRAMS\\套图工作台"',
-        'DeleteRegKey HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\YuntuMockupWorkbench"'])
-    for folder in sorted((p for p in stage.rglob('*') if p.is_dir()),key=lambda p:(-len(p.parts),p.as_posix())):
-        lines.append('RMDir "$INSTDIR\\'+quote(folder.relative_to(stage))+'"')
-    lines.extend(['RMDir "$INSTDIR"','SectionEnd'])
-    source.write_text('\n'.join(lines),encoding='utf-8-sig')
+        'DeleteRegKey HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\YuntuMockupWorkbench"',
+    ])
+    for folder in sorted((p for p in stage_path.rglob('*') if p.is_dir()), key=lambda p: (-len(p.parts), p.as_posix())):
+        lines.append('RMDir "$INSTDIR\\' + quote(folder.relative_to(stage_path)) + '"')
+    lines.extend(['RMDir "$INSTDIR"', 'SectionEnd'])
+    return '\n'.join(lines)
+
+
+def build_installer():
+    makensis=Path(os.environ['WORKBENCH_MAKENSIS']) if os.environ.get('WORKBENCH_MAKENSIS') else next((Path.home()/'AppData/Local/electron-builder/Cache').glob('nsis-*/nsis-*/Bin/makensis.exe'))
+    installer=release/'套图工作台安装.exe'
+    source=release/'installer.nsi'
+    source.write_text(render_installer_script(stage, installer, VERSION), encoding='utf-8-sig')
     print('Building offline installer...',flush=True)
     subprocess.run([str(makensis),'/V2',str(source)],check=True)
     print(json.dumps({'installer':str(installer),'bytes':installer.stat().st_size}),flush=True)

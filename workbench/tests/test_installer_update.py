@@ -163,3 +163,90 @@ class InstallerUpdateTests(unittest.TestCase):
             module.Updater(self.payload,self.target,self.data).install()
         self.assertEqual(stable.stat().st_mtime_ns,before)
         self.assertFalse(any(Path(call.args[0]).name=='stable.dll' for call in copied.call_args_list))
+
+    def test_check_failure_releases_update_markers_and_check_success_binds_existing_lock_pid(self):
+        import os, sys, time
+        module=self.helper()
+        result_ini=self.root/'result.ini'
+        profile_lock=self.data/'backend-update.json'
+        install_lock=self.target/'.workbench-mcp-update.json'
+        legacy=json.dumps({'until':time.time()+600})
+
+        # 1) --action check failing with exit code 20 must release both update markers.
+        profile_lock.write_text(legacy,encoding='utf-8')
+        install_lock.write_text(legacy,encoding='utf-8')
+        argv=['installer_helper.py','--payload',str(self.payload),'--target',str(self.target),
+              '--data-root',str(self.data),'--result',str(result_ini),'--action','check','--owner-pid',str(os.getpid())]
+        with patch.object(sys,'argv',argv), patch.object(module,'running_processes',return_value={999:'app.exe'}):
+            code=module.main()
+        self.assertEqual(code,20)
+        self.assertFalse(profile_lock.exists(),'check failure must remove profile update lock')
+        self.assertFalse(install_lock.exists(),'check failure must remove install update lock')
+
+        # 2) --action check failing with downgrade (21) must also release both update markers.
+        self.make_app(self.target,'0.2.7',{'套图工作台.exe':b'newer exe'})
+        profile_lock.write_text(legacy,encoding='utf-8')
+        install_lock.write_text(legacy,encoding='utf-8')
+        with patch.object(sys,'argv',argv), patch.object(module,'running_processes',return_value={}):
+            code=module.main()
+        self.assertEqual(code,21)
+        self.assertFalse(profile_lock.exists())
+        self.assertFalse(install_lock.exists())
+
+        # 3) --action check succeeding with an existing legacy lock binds owner_pid.
+        self.make_app(self.target,'0.2.5',{'套图工作台.exe':b'old exe'})
+        profile_lock.write_text(legacy,encoding='utf-8')
+        install_lock.write_text(legacy,encoding='utf-8')
+        with patch.object(sys,'argv',argv), patch.object(module,'running_processes',return_value={}):
+            code=module.main()
+        self.assertEqual(code,0)
+        bound=json.loads(profile_lock.read_text(encoding='utf-8'))
+        self.assertEqual(bound.get('pid'),os.getpid())
+        self.assertEqual(bound.get('phase'),'check')
+        install_bound=json.loads(install_lock.read_text(encoding='utf-8'))
+        self.assertEqual(install_bound.get('pid'),os.getpid())
+
+        # 4) --action check succeeding without pre-existing lock does NOT create a lock prematurely.
+        profile_lock.unlink()
+        install_lock.unlink()
+        with patch.object(sys,'argv',argv), patch.object(module,'running_processes',return_value={}):
+            code=module.main()
+        self.assertEqual(code,0)
+        self.assertFalse(profile_lock.exists())
+        self.assertFalse(install_lock.exists())
+
+    def test_build_nsis_script_uses_utf8_visible_autorestart_race_retry_and_lock_cleanup(self):
+        build_path=Path(__file__).resolve().parents[1]/'desktop'/'build.py'
+        spec=importlib.util.spec_from_file_location('desktop_build_nsis_test',build_path)
+        build_mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(build_mod)
+        script=build_mod.render_installer_script(self.payload,self.root/'setup.exe','1.5.1')
+
+        # Every python.exe invocation must pass -I -X utf8 -B and none may pass plain -I -B.
+        self.assertIn('python.exe" -I -X utf8 -B',script)
+        self.assertNotIn('python.exe" -I -B',script)
+
+        # /AUTORESTART must NOT switch to SetSilent silent; it skips wizard pages and auto-closes on completion.
+        self.assertNotIn('SetSilent silent',script)
+        self.assertIn('Function SkipPageForAutoRestart',script)
+        self.assertEqual(script.count('!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipPageForAutoRestart'),3)
+        self.assertIn('SetAutoClose true',script)
+
+        # close_running must route /AUTORESTART to auto_wait_running BEFORE IfSilent update_failed.
+        close_section=script.split('close_running:',1)[1].split('allow_close:',1)[0]
+        self.assertLess(
+            close_section.index('StrCmp $AutoRestart "1" auto_wait_running'),
+            close_section.index('IfSilent update_failed'),
+        )
+        self.assertIn('auto_retry_check:',close_section)
+        self.assertIn('auto_force_close:',close_section)
+        self.assertIn('--action stop --close-running',close_section)
+
+        # update_failed and MUI_CUSTOMFUNCTION_ABORT must clean both update marker files.
+        failed_section=script.split('update_failed:',1)[1].split('install_done:',1)[0]
+        self.assertIn('Delete "$DataProfile\\backend-update.json"',failed_section)
+        self.assertIn('Delete "$APPDATA\\套图工作台\\backend-update.json"',failed_section)
+        self.assertIn('Delete "$INSTDIR\\.workbench-mcp-update.json"',failed_section)
+        self.assertIn('!define MUI_CUSTOMFUNCTION_ABORT OnUserAbortCleanup',script)
+        abort_section=script.split('Function OnUserAbortCleanup',1)[1].split('FunctionEnd',1)[0]
+        self.assertIn('Delete "$APPDATA\\套图工作台\\backend-update.json"',abort_section)
+        self.assertIn('Delete "$INSTDIR\\.workbench-mcp-update.json"',abort_section)

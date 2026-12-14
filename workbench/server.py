@@ -27,7 +27,7 @@ import artwork_adjust_service
 def choose(kind, filename=None):
     if kind not in ('psd', 'folder', 'image', 'images') and not (kind == 'workbook' and filename):
         raise ValueError('选择类型无效')
-    command = [sys.executable, '-I', '-B', str(Path(__file__).with_name('choose.py')), kind]
+    command = [sys.executable, '-I', '-X', 'utf8', '-B', str(Path(__file__).with_name('choose.py')), kind]
     if filename:
         command.append(filename)
     process = subprocess.run(command, capture_output=True, encoding='utf-8')
