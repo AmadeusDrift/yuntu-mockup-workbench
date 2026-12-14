@@ -17,6 +17,7 @@ const REPO_ROOT = path.resolve(DESKTOP_DIR, '../..');
 const MAIN_PATH = path.join(DESKTOP_DIR, 'main.cjs');
 const PRELOAD_PATH = path.join(DESKTOP_DIR, 'preload.cjs');
 const PACKAGE_PATH = path.join(DESKTOP_DIR, 'package.json');
+const PACKAGE_VERSION = JSON.parse(fs.readFileSync(PACKAGE_PATH, 'utf8')).version;
 const BUILD_PATH = path.join(DESKTOP_DIR, 'build.py');
 const WINDOW_CONTROLS_PATH = path.join(WORKBENCH_DIR, 'web', 'window-controls.js');
 
@@ -28,7 +29,7 @@ const INSTALLED_MCP_VENDOR = path.join(INSTALLED_APP, 'mcp-vendor');
 const MOCK_RENDER_ENGINE = Object.freeze({
   available: true,
   active: 'rust',
-  version: '1.5.0',
+  version: PACKAGE_VERSION,
   mode: 'auto',
   performanceMode: 'balanced'
 });
@@ -104,7 +105,7 @@ function runMockMain({
       if (name === 'exe') return path.join(dataDir, 'fake-install', '套图工作台.exe');
       return dataDir;
     },
-    getVersion() { return '1.5.0'; },
+    getVersion() { return PACKAGE_VERSION; },
     requestSingleInstanceLock() { return true; },
     whenReady() { return Promise.resolve(); },
     quit() {
@@ -305,7 +306,7 @@ function runMockMain({
   };
 }
 
-test('1. static syntax checks and package version 1.5.0', () => {
+test(`1. static syntax checks and package version ${PACKAGE_VERSION}`, () => {
   for (const file of [MAIN_PATH, PRELOAD_PATH, WINDOW_CONTROLS_PATH]) {
     execFileSync(process.execPath, ['--check', file], {stdio: 'pipe'});
   }
@@ -314,7 +315,8 @@ test('1. static syntax checks and package version 1.5.0', () => {
   }
   const pkg = JSON.parse(fs.readFileSync(PACKAGE_PATH, 'utf8'));
   assert.equal(pkg.name, 'yuntu-mockup-workbench');
-  assert.equal(pkg.version, '1.5.0');
+  assert.match(pkg.version, /^\d+\.\d+\.\d+$/);
+  assert.equal(pkg.version, PACKAGE_VERSION);
 });
 
 test('2. preload exposes window.desktop.window.quit and window-controls labels close button as 最小化到托盘', async () => {
@@ -394,7 +396,7 @@ test('2. preload exposes window.desktop.window.quit and window-controls labels c
     }
   };
   const ctx = {
-    window: {desktop: {window: {state: async () => ({maximized: false, version: '1.5.0'}), action: async () => {}, onState: () => () => {}}}},
+    window: {desktop: {window: {state: async () => ({maximized: false, version: PACKAGE_VERSION}), action: async () => {}, onState: () => () => {}}}},
     document: doc,
     MutationObserver: class { observe() {} },
     console
@@ -727,7 +729,7 @@ test('6. P0/P1 regressions: startup orphan cleanup, quit-during-startup, no-tray
     mode = '500';
     await assert.rejects(() => d.ipcHandlers.get('window-quit')(d.trustedEvent()), /still saving/);
     assert.equal(seenRoutes.includes('/api/state'), false, 'non-404 /api/progress error must not fall back to /api/state');
-    assert.equal(d.windows[0].title, '套图工作台 v1.5.0', 'window title must be restored after stopBackend error');
+    assert.equal(d.windows[0].title, `套图工作台 v${PACKAGE_VERSION}`, 'window title must be restored after stopBackend error');
     assert.notEqual(d.trays[0].contextMenu.items[1].label, '状态：正在保存进度并退出…', 'tray label must not stay stuck on exiting');
 
     // Second quit attempt: /api/progress returns 404 -> falls back to /api/state -> succeeds cleanly.
@@ -809,7 +811,7 @@ test('7. build.py excludes native-src/target/debug artifacts, guards Windows loc
     'from unittest.mock import patch',
     `spec = importlib.util.spec_from_file_location("desktop_build_mod", r"${BUILD_PATH}")`,
     'mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)',
-    'assert mod.VERSION == "1.5.0"',
+    `assert mod.VERSION == ${JSON.stringify(PACKAGE_VERSION)}`,
     'assert mod.is_tracked_source(pathlib.Path("native/htc_native_core.dll")) is True',
     'assert mod.is_tracked_source(pathlib.Path("native/manifest.json")) is True',
     'assert mod.is_tracked_source(pathlib.Path("native/htc_native_core.pdb")) is False',
@@ -825,7 +827,7 @@ test('7. build.py excludes native-src/target/debug artifacts, guards Windows loc
     'for pat in ("*.pdb", "*.lib", "*.exp", "*.def", "*.tmp"): assert pat in mod.NATIVE_IGNORE_PATTERNS',
     // Verify clean_stage_directory handles readonly files and refuses destructive delete when locked.
     'test_rel = mod.project / "release" / "candidates" / "_unit_clean_check"',
-    'test_stage = test_rel / "套图工作台-v1.5.0"',
+    `test_stage = test_rel / ${JSON.stringify(`套图工作台-v${PACKAGE_VERSION}`)}`,
     'try:',
     '  test_stage.mkdir(parents=True, exist_ok=True)',
     '  ro = test_stage / "readonly.txt"; ro.write_text("x", encoding="utf-8"); os.chmod(ro, stat.S_IREAD)',
@@ -845,13 +847,13 @@ test('7. build.py excludes native-src/target/debug artifacts, guards Windows loc
   assert.equal(JSON.parse(unitResult.trim()).ok, true);
 
   // 7c. Real candidate portable build -> preserve any pre-existing user candidate -> verify manifest & live Electron E2E.
-  const candidateRoot = path.join(REPO_ROOT, 'release', 'candidates', '1.5.0');
-  const stageDir = path.join(candidateRoot, '套图工作台-v1.5.0');
+  const candidateRoot = path.join(REPO_ROOT, 'release', 'candidates', PACKAGE_VERSION);
+  const stageDir = path.join(candidateRoot, `套图工作台-v${PACKAGE_VERSION}`);
   const exePath = path.join(stageDir, '套图工作台.exe');
   const isolatedProfile = makeTempDir('electron-live-profile-');
   let backupCandidate = null;
   if (fs.existsSync(candidateRoot)) {
-    backupCandidate = path.join(makeTempDir('candidate-backup-'), '1.5.0');
+    backupCandidate = path.join(makeTempDir('candidate-backup-'), PACKAGE_VERSION);
     fs.renameSync(candidateRoot, backupCandidate);
   }
   let child = null;
@@ -876,11 +878,11 @@ test('7. build.py excludes native-src/target/debug artifacts, guards Windows loc
     // Verify passing an external --electron-from when stage cannot be cleanly replaced raises ValueError (no silent ignore).
     const fakeExternalElectron = makeTempDir('fake-electron-');
     try {
-      const fakeBuild = path.join(fakeExternalElectron, '套图工作台-v1.5.0');
+      const fakeBuild = path.join(fakeExternalElectron, `套图工作台-v${PACKAGE_VERSION}`);
       fs.mkdirSync(path.join(fakeBuild, 'resources', 'app'), {recursive: true});
       fs.writeFileSync(path.join(fakeBuild, '套图工作台.exe'), 'MZ');
-      fs.writeFileSync(path.join(fakeBuild, 'resources', 'app', 'package.json'), JSON.stringify({name: 'yuntu-mockup-workbench', version: '1.5.0'}));
-      fs.writeFileSync(path.join(fakeExternalElectron, 'desktop-build.json'), JSON.stringify({version: '1.5.0', electron: '45.1.0'}));
+      fs.writeFileSync(path.join(fakeBuild, 'resources', 'app', 'package.json'), JSON.stringify({name: 'yuntu-mockup-workbench', version: PACKAGE_VERSION}));
+      fs.writeFileSync(path.join(fakeExternalElectron, 'desktop-build.json'), JSON.stringify({version: PACKAGE_VERSION, electron: '45.1.0'}));
       assert.throws(() => {
         execFileSync(INSTALLED_PYTHON_EXE, [
           '-B', BUILD_PATH, '--portable-only', '--candidate',
@@ -896,8 +898,8 @@ test('7. build.py excludes native-src/target/debug artifacts, guards Windows loc
     const buildMetaPath = path.join(candidateRoot, 'desktop-build.json');
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
     const buildMeta = JSON.parse(fs.readFileSync(buildMetaPath, 'utf8'));
-    assert.equal(manifest.version, '1.5.0');
-    assert.equal(buildMeta.version, '1.5.0');
+    assert.equal(manifest.version, PACKAGE_VERSION);
+    assert.equal(buildMeta.version, PACKAGE_VERSION);
 
     const byPath = new Map(manifest.files.map(entry => [entry.path, entry]));
     for (const requiredRel of [
