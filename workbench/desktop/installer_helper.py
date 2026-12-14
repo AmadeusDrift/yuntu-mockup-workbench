@@ -1,6 +1,6 @@
 """Offline, recoverable file updates. Runs from the installer's temporary payload."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import configparser
 import ctypes
 import hashlib
@@ -241,8 +241,8 @@ class Updater:
         shutil.rmtree(native_path(transaction))
         return True
 
-    def install(self,close_running=False):
-        with update_lock(self.target):
+    def install(self,close_running=False,*,_locked=False):
+        with (nullcontext() if _locked else update_lock(self.target)):
             if not self.marker.exists():self.check(check_running=False)
             if running_processes(self.target,self.data):
                 if not close_running:raise UpdateError('旧版正在运行，需要先保存进度并关闭软件。',20)
@@ -330,37 +330,78 @@ def configure_stdio():
                 pass
 
 
+def _probe_update_lock_free(target):
+    if not target.parent.is_dir():
+        return True
+    try:
+        with update_lock(target):
+            return True
+    except UpdateError:
+        return False
+
+
 def main():
     configure_stdio()
     parser=argparse.ArgumentParser();parser.add_argument('--payload',type=Path,required=True);parser.add_argument('--target',type=Path,required=True)
     parser.add_argument('--data-root',type=Path,required=True);parser.add_argument('--result',type=Path,required=True)
-    parser.add_argument('--action',choices=('check','install','extract','stop'),default='install');parser.add_argument('--close-running',action='store_true')
+    parser.add_argument('--action',choices=('check','install','extract','stop','release-lock'),default='install');parser.add_argument('--close-running',action='store_true')
     parser.add_argument('--owner-pid',type=int)
+    parser.add_argument('--keep-lock-on-busy',action='store_true')
     args=parser.parse_args();result={};code=0
     scripts=Path(__file__).resolve().parent/'workbench'
     sys.path.insert(0,str(scripts if scripts.is_dir() else Path(__file__).resolve().parents[1]))
-    from backend_process import has_update_marker, hold_update, release_update
+    from backend_process import default_data_root, find_live_update_owner, has_update_marker, hold_update, release_marker, release_update
     owner_pid=args.owner_pid if args.owner_pid and args.owner_pid>0 else (os.getppid() if os.getppid()>0 else os.getpid())
+    can_release=False
     try:
-        if args.action in ('install','stop'):
-            hold_update(args.data_root,install_root=args.target,pid=owner_pid,phase=args.action)
-        elif args.action=='check' and has_update_marker(args.data_root,install_root=args.target):
-            hold_update(args.data_root,install_root=args.target,pid=owner_pid,phase='check')
-        if args.action=='stop':
-            close_applications(args.target,args.data_root)
-            message='后台已停止，批次进度已保存。'
-        else:
+        if args.action=='release-lock':
+            allow_unowned=_probe_update_lock_free(args.target)
+            released=release_update(args.data_root,install_root=args.target,owner_pid=owner_pid,allow_unowned=allow_unowned)
+            try:
+                default_root=default_data_root()
+                if default_root!=args.data_root.resolve():
+                    release_marker(default_root/'backend-update.json',owner_pid=owner_pid,allow_unowned=False)
+            except Exception:
+                pass
+            result={'released':released}
+            message='更新锁已清理。' if released else '已有其他安装程序正在运行，保留现有更新锁。'
+        elif args.action=='extract':
             updater=Updater(args.payload,args.target,args.data_root)
-            result=updater.check()[0] if args.action=='check' else updater.extract() if args.action=='extract' else updater.install(close_running=args.close_running)
+            result=updater.extract()
             message='安装完成，已有模板、设置和批次记录保留。'
+        else:
+            with update_lock(args.target):
+                live_owner=find_live_update_owner(args.data_root,install_root=args.target,exclude_pid=owner_pid)
+                if live_owner is not None:
+                    raise UpdateError('另一个安装程序正在更新，请等待它完成。',10)
+                can_release=True
+                if args.action in ('install','stop'):
+                    hold_update(args.data_root,install_root=args.target,pid=owner_pid,phase=args.action)
+                elif args.action=='check' and has_update_marker(args.data_root,install_root=args.target):
+                    hold_update(args.data_root,install_root=args.target,pid=owner_pid,phase='check')
+                if args.action=='stop':
+                    close_applications(args.target,args.data_root)
+                    message='后台已停止，批次进度已保存。'
+                else:
+                    updater=Updater(args.payload,args.target,args.data_root)
+                    result=updater.check()[0] if args.action=='check' else updater.install(close_running=args.close_running,_locked=True)
+                    message='安装完成，已有模板、设置和批次记录保留。'
     except Exception as error:
         code=getattr(error,'code',10);message=str(error)
     finally:
-        if args.action=='install' or (args.action in ('check','stop') and code):
-            release_update(args.data_root,install_root=args.target)
+        should_release=False
+        if can_release:
+            if args.action=='install':
+                should_release=True
+            elif args.action=='stop' and code:
+                should_release=True
+            elif args.action=='check' and code and not (code==20 and args.keep_lock_on_busy):
+                should_release=True
+        if should_release:
+            release_update(args.data_root,install_root=args.target,owner_pid=owner_pid,allow_unowned=True)
     ini=configparser.ConfigParser(interpolation=None);ini['update']={**{key:str(value) for key,value in result.items()},'message':message,'code':str(code)}
     with args.result.open('w',encoding='utf-16') as stream:ini.write(stream)
-    print(message.encode('ascii','backslashreplace').decode(),flush=True)
+    print(json.dumps({**result,'code':code,'message':message},ensure_ascii=False),flush=True)
     return code
 
 

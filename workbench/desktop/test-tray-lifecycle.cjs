@@ -1059,18 +1059,25 @@ test('8. updater hardening: -I -X utf8 -B flag, friendly updating notice, clean 
     assert.equal(u.dialogCalls[0].message, '套图工作台正在后台更新，请等待更新完成后重新打开。');
     assert.equal(u.backendCalls.filter(args => args.includes('--stop')).length, 0, 'updating state must not invoke --stop');
 
-    // 8b. Real startup failure with Python traceback strips Command failed & Traceback lines.
+    // 8b. Real startup failure with Python traceback strips Command failed & Traceback lines,
+    // and unrelated errors containing "正在更新" are NOT misclassified as app updating.
     const crashErr = Object.assign(
       new Error('Command failed: python.exe -I -X utf8 -B backend_process.py'),
-      {stderr: 'Traceback (most recent call last):\n  File "backend_process.py", line 149\n    raise RuntimeError(...)\nRuntimeError: 工作台后台启动超时，请检查 backend.log\n最近日志：OSError: address in use\n'}
+      {stderr: 'Traceback (most recent call last):\n  File "backend_process.py", line 149\n    raise RuntimeError(...)\nRuntimeError: 正在更新缓存失败\n'}
     );
     const c = runMockMain({backendUrl: 'http://127.0.0.1:1', dataDir: dirCrash, startError: crashErr});
     await waitFor(() => c.errorBoxes.length === 1 && c.events.includes('app.quit'), 5000, 20, 'clean startup error box');
+    assert.equal(c.dialogCalls.length, 0, 'cache update failure must not show updating info dialog');
+    assert.equal(c.backendCalls.filter(args => args.includes('--stop')).length, 1, 'non-updating failure must still run stopBackend cleanup');
     assert.equal(c.errorBoxes[0].title, '套图工作台未能打开');
-    assert.equal(c.errorBoxes[0].content, '工作台后台启动超时，请检查 backend.log\n最近日志：OSError: address in use');
+    assert.equal(c.errorBoxes[0].content, '正在更新缓存失败');
     assert.doesNotMatch(c.errorBoxes[0].content, /Command failed|Traceback/);
 
-    // 8c. isActiveMarker respects live PID & legacy marker, and auto-deletes dead PID marker.
+    // 8c. stopBackend(true) passes --for-update with current process PID and 600s TTL; clearUpdateMarkerFiles preserves another live PID.
+    const mainSrc = fs.readFileSync(MAIN_PATH, 'utf8');
+    assert.match(mainSrc, /'--for-update','--update-pid',String\(process\.pid\),'--update-ttl','600','--update-phase','stopping'/);
+
+    // 8d. isActiveMarker respects live PID & legacy marker, and auto-deletes dead PID marker.
     const {isActiveMarker} = u.mainExports;
     const markerPath = path.join(dirLock, 'backend-update.json');
     fs.writeFileSync(markerPath, JSON.stringify({until: Date.now() / 1000 + 300, pid: process.pid, phase: 'installer'}));

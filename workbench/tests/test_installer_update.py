@@ -165,29 +165,44 @@ class InstallerUpdateTests(unittest.TestCase):
         self.assertFalse(any(Path(call.args[0]).name=='stable.dll' for call in copied.call_args_list))
 
     def test_check_failure_releases_update_markers_and_check_success_binds_existing_lock_pid(self):
-        import os, sys, time
+        import io, os, sys, time
+        from contextlib import redirect_stdout
         module=self.helper()
         result_ini=self.root/'result.ini'
         profile_lock=self.data/'backend-update.json'
         install_lock=self.target/'.workbench-mcp-update.json'
         legacy=json.dumps({'until':time.time()+600})
 
-        # 1) --action check failing with exit code 20 must release both update markers.
+        # 1) --action check failing with exit code 20 WITHOUT --keep-lock-on-busy releases markers & prints clean UTF-8 JSON.
         profile_lock.write_text(legacy,encoding='utf-8')
         install_lock.write_text(legacy,encoding='utf-8')
         argv=['installer_helper.py','--payload',str(self.payload),'--target',str(self.target),
               '--data-root',str(self.data),'--result',str(result_ini),'--action','check','--owner-pid',str(os.getpid())]
-        with patch.object(sys,'argv',argv), patch.object(module,'running_processes',return_value={999:'app.exe'}):
+        buf=io.StringIO()
+        with patch.object(sys,'argv',argv), patch.object(module,'running_processes',return_value={999:'app.exe'}), redirect_stdout(buf):
             code=module.main()
         self.assertEqual(code,20)
-        self.assertFalse(profile_lock.exists(),'check failure must remove profile update lock')
-        self.assertFalse(install_lock.exists(),'check failure must remove install update lock')
+        self.assertFalse(profile_lock.exists(),'check failure without --keep-lock-on-busy must remove profile update lock')
+        self.assertFalse(install_lock.exists(),'check failure without --keep-lock-on-busy must remove install update lock')
+        out=buf.getvalue().strip()
+        self.assertNotIn('\\u',out,'stdout JSON must use ensure_ascii=False')
+        self.assertEqual(json.loads(out)['code'],20)
+        self.assertIn('旧版正在运行',json.loads(out)['message'])
 
-        # 2) --action check failing with downgrade (21) must also release both update markers.
-        self.make_app(self.target,'0.2.7',{'套图工作台.exe':b'newer exe'})
+        # 1b) --action check WITH --keep-lock-on-busy returning retryable code 20 KEEPS markers bound to owner_pid.
         profile_lock.write_text(legacy,encoding='utf-8')
         install_lock.write_text(legacy,encoding='utf-8')
-        with patch.object(sys,'argv',argv), patch.object(module,'running_processes',return_value={}):
+        argv_keep=argv+['--keep-lock-on-busy']
+        with patch.object(sys,'argv',argv_keep), patch.object(module,'running_processes',return_value={999:'app.exe'}), redirect_stdout(io.StringIO()):
+            code=module.main()
+        self.assertEqual(code,20)
+        self.assertTrue(profile_lock.exists(),'--keep-lock-on-busy must retain profile lock on retryable code 20')
+        self.assertTrue(install_lock.exists(),'--keep-lock-on-busy must retain install lock on retryable code 20')
+        self.assertEqual(json.loads(profile_lock.read_text(encoding='utf-8'))['pid'],os.getpid())
+
+        # 2) --action check failing with terminal downgrade (21) releases markers even WITH --keep-lock-on-busy.
+        self.make_app(self.target,'0.2.7',{'套图工作台.exe':b'newer exe'})
+        with patch.object(sys,'argv',argv_keep), patch.object(module,'running_processes',return_value={}), redirect_stdout(io.StringIO()):
             code=module.main()
         self.assertEqual(code,21)
         self.assertFalse(profile_lock.exists())
@@ -197,7 +212,7 @@ class InstallerUpdateTests(unittest.TestCase):
         self.make_app(self.target,'0.2.5',{'套图工作台.exe':b'old exe'})
         profile_lock.write_text(legacy,encoding='utf-8')
         install_lock.write_text(legacy,encoding='utf-8')
-        with patch.object(sys,'argv',argv), patch.object(module,'running_processes',return_value={}):
+        with patch.object(sys,'argv',argv), patch.object(module,'running_processes',return_value={}), redirect_stdout(io.StringIO()):
             code=module.main()
         self.assertEqual(code,0)
         bound=json.loads(profile_lock.read_text(encoding='utf-8'))
@@ -209,7 +224,61 @@ class InstallerUpdateTests(unittest.TestCase):
         # 4) --action check succeeding without pre-existing lock does NOT create a lock prematurely.
         profile_lock.unlink()
         install_lock.unlink()
-        with patch.object(sys,'argv',argv), patch.object(module,'running_processes',return_value={}):
+        with patch.object(sys,'argv',argv), patch.object(module,'running_processes',return_value={}), redirect_stdout(io.StringIO()):
+            code=module.main()
+        self.assertEqual(code,0)
+        self.assertFalse(profile_lock.exists())
+        self.assertFalse(install_lock.exists())
+
+    def test_concurrent_second_installer_never_overwrites_or_deletes_live_first_installer_lock(self):
+        import io, os, sys, time
+        from contextlib import redirect_stdout
+        module=self.helper()
+        result_ini=self.root/'result-second.ini'
+        profile_lock=self.data/'backend-update.json'
+        install_lock=self.target/'.workbench-mcp-update.json'
+        first_pid=os.getpid()
+        second_pid=first_pid+999999
+        first_marker=json.dumps({'until':time.time()+600,'pid':first_pid,'phase':'install'})
+        profile_lock.write_text(first_marker,encoding='utf-8')
+        install_lock.write_text(first_marker,encoding='utf-8')
+
+        # 1) Second installer check/install/stop must fail with code 10 and leave first installer's lock intact.
+        for action in ('check','stop','install'):
+            argv=['installer_helper.py','--payload',str(self.payload),'--target',str(self.target),
+                  '--data-root',str(self.data),'--result',str(result_ini),'--action',action,'--owner-pid',str(second_pid)]
+            with patch.object(sys,'argv',argv), redirect_stdout(io.StringIO()):
+                code=module.main()
+            self.assertEqual(code,10,f'concurrent {action} must fail with code 10')
+            self.assertEqual(json.loads(profile_lock.read_text(encoding='utf-8'))['pid'],first_pid)
+            self.assertEqual(json.loads(install_lock.read_text(encoding='utf-8'))['pid'],first_pid)
+
+        # 2) Second installer release-lock must preserve first installer's live lock.
+        argv_release=['installer_helper.py','--payload',str(self.payload),'--target',str(self.target),
+                      '--data-root',str(self.data),'--result',str(result_ini),'--action','release-lock','--owner-pid',str(second_pid)]
+        with patch.object(sys,'argv',argv_release), redirect_stdout(io.StringIO()):
+            code=module.main()
+        self.assertEqual(code,0)
+        self.assertTrue(profile_lock.exists(),'second installer release-lock must not delete first installer profile lock')
+        self.assertTrue(install_lock.exists(),'second installer release-lock must not delete first installer install lock')
+
+        # 3) Second installer release-lock must also preserve an unowned legacy lock while update_lock is held.
+        legacy=json.dumps({'until':time.time()+600})
+        profile_lock.write_text(legacy,encoding='utf-8')
+        install_lock.write_text(legacy,encoding='utf-8')
+        with module.update_lock(self.target):
+            with patch.object(sys,'argv',argv_release), redirect_stdout(io.StringIO()):
+                code=module.main()
+            self.assertEqual(code,0)
+            self.assertTrue(profile_lock.exists(),'active update_lock must protect legacy unowned lock')
+            self.assertTrue(install_lock.exists())
+
+        # 4) First installer release-lock cleanly removes its own lock.
+        profile_lock.write_text(first_marker,encoding='utf-8')
+        install_lock.write_text(first_marker,encoding='utf-8')
+        argv_owner_release=['installer_helper.py','--payload',str(self.payload),'--target',str(self.target),
+                            '--data-root',str(self.data),'--result',str(result_ini),'--action','release-lock','--owner-pid',str(first_pid)]
+        with patch.object(sys,'argv',argv_owner_release), redirect_stdout(io.StringIO()):
             code=module.main()
         self.assertEqual(code,0)
         self.assertFalse(profile_lock.exists())
@@ -225,8 +294,11 @@ class InstallerUpdateTests(unittest.TestCase):
         self.assertIn('python.exe" -I -X utf8 -B',script)
         self.assertNotIn('python.exe" -I -B',script)
 
-        # /AUTORESTART must NOT switch to SetSilent silent; it skips wizard pages and auto-closes on completion.
+        # /AUTORESTART must NOT switch to SetSilent silent; it skips wizard pages, keeps lock on busy check, and auto-closes.
         self.assertNotIn('SetSilent silent',script)
+        self.assertIn('StrCpy $CheckExtraArgs "--keep-lock-on-busy"',script)
+        self.assertIn('--action check $CheckExtraArgs',script)
+        self.assertIn('--action check --keep-lock-on-busy',script)
         self.assertIn('Function SkipPageForAutoRestart',script)
         self.assertEqual(script.count('!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipPageForAutoRestart'),3)
         self.assertIn('SetAutoClose true',script)
@@ -241,12 +313,19 @@ class InstallerUpdateTests(unittest.TestCase):
         self.assertIn('auto_force_close:',close_section)
         self.assertIn('--action stop --close-running',close_section)
 
-        # update_failed and MUI_CUSTOMFUNCTION_ABORT must clean both update marker files.
+        # update_failed and OnUserAbortCleanup must release locks safely via --action release-lock (not blind Delete)
+        # and IfSilent must take strict precedence over MessageBox even when /S /AUTORESTART are both passed.
         failed_section=script.split('update_failed:',1)[1].split('install_done:',1)[0]
-        self.assertIn('Delete "$DataProfile\\backend-update.json"',failed_section)
-        self.assertIn('Delete "$APPDATA\\套图工作台\\backend-update.json"',failed_section)
-        self.assertIn('Delete "$INSTDIR\\.workbench-mcp-update.json"',failed_section)
+        self.assertIn('--action release-lock',failed_section)
+        self.assertIn('release-result.ini',failed_section)
+        self.assertNotIn('Delete "$DataProfile\\backend-update.json"',failed_section)
+        self.assertNotIn('Delete "$INSTDIR\\.workbench-mcp-update.json"',failed_section)
+        self.assertNotIn('StrCmp $AutoRestart "1" show_update_error',failed_section)
+        self.assertLess(
+            failed_section.index('IfSilent skip_update_error'),
+            failed_section.index('MessageBox MB_OK|MB_ICONSTOP "$ResultMessage"'),
+        )
         self.assertIn('!define MUI_CUSTOMFUNCTION_ABORT OnUserAbortCleanup',script)
         abort_section=script.split('Function OnUserAbortCleanup',1)[1].split('FunctionEnd',1)[0]
-        self.assertIn('Delete "$APPDATA\\套图工作台\\backend-update.json"',abort_section)
-        self.assertIn('Delete "$INSTDIR\\.workbench-mcp-update.json"',abort_section)
+        self.assertIn('--action release-lock',abort_section)
+        self.assertNotIn('Delete "$DataProfile\\backend-update.json"',abort_section)

@@ -50,6 +50,7 @@ async function installUpdate() {
     latest=await api('/api/state',undefined,budget());
     if(wasActive&&(latest.task.status==='failed'||latest.task.error))throw new Error('任务未能成功保存，请先处理：'+(latest.task.error||latest.task.message));
     stoppingForUpdate=true;closing=true;await stopBackend(true);
+    if(typeof writeUpdateHandoffLock==='function')writeUpdateHandoffLock(45,'handoff');
     const installer=spawn(file,['/AUTORESTART','/PROFILE="'+dataRoot+'"','/D='+path.dirname(app.getPath('exe'))],{detached:true,stdio:'ignore',windowsHide:false,windowsVerbatimArguments:true});
     await new Promise((resolve,reject)=>{installer.once('spawn',resolve);installer.once('error',reject)});
     if(installer&&installer.pid&&typeof bindUpdateHoldPid==='function')bindUpdateHoldPid(installer.pid,600,'installer');
@@ -60,8 +61,9 @@ async function installUpdate() {
     const message=typeof extractBackendError==='function'?extractBackendError(error):(error&&error.message?error.message:String(error));
     updater.set({status:'error',message:'安装未启动：'+message});
     if(stoppingForUpdate){
-      if(typeof backendCommand==='function')await backendCommand(['--data-root',dataRoot,'--clear-update']).catch(()=>{});
-      if(typeof clearUpdateMarkerFiles==='function')clearUpdateMarkerFiles();
+      const ownPid=typeof process!=='undefined'&&process&&Number.isInteger(process.pid)?process.pid:undefined;
+      if(typeof backendCommand==='function')await backendCommand(['--data-root',dataRoot,'--clear-update',...(ownPid?['--update-pid',String(ownPid)]:[])]).catch(()=>{});
+      if(typeof clearUpdateMarkerFiles==='function')clearUpdateMarkerFiles(ownPid);
       if(typeof destroyTray==='function')destroyTray();
       dialog.showErrorBox('更新未完成','请重新打开软件重试。原程序和数据仍保留。\n'+message);exiting=true;app.quit();
     }
@@ -122,6 +124,7 @@ function formatTrayStatus(snapshot) {
   return '状态：空闲';
 }
 
+const UPDATING_BACKEND_MESSAGE = '套图工作台正在更新，请稍后重新连接。';
 const UPDATING_FRIENDLY_MESSAGE = '套图工作台正在后台更新，请等待更新完成后重新打开。';
 
 function isProcessAlive(pid) {
@@ -135,7 +138,11 @@ function isProcessAlive(pid) {
 }
 
 function isUpdatingErrorMessage(text) {
-  return typeof text === 'string' && /正在(?:后台)?更新/.test(text);
+  if (typeof text !== 'string') return false;
+  const normalized = text.trim();
+  return normalized === UPDATING_BACKEND_MESSAGE
+    || normalized === UPDATING_FRIENDLY_MESSAGE
+    || /^套图工作台正在(?:后台)?更新(?:[，,。！!]|$)/.test(normalized);
 }
 
 function extractBackendError(error) {
@@ -212,6 +219,21 @@ function writeUpdateMarkerFile(filePath, payload) {
   }
 }
 
+function writeUpdateHandoffLock(ttlSeconds = 45, phase = 'handoff') {
+  const payload = {until: Date.now() / 1000 + ttlSeconds, phase};
+  try {
+    fs.mkdirSync(dataRoot, {recursive: true});
+    writeUpdateMarkerFile(path.join(dataRoot, 'backend-update.json'), payload);
+  } catch {}
+  try {
+    const exePath = app.getPath('exe');
+    const exeDir = path.dirname(exePath);
+    if (fs.existsSync(exePath) && fs.existsSync(exeDir)) {
+      writeUpdateMarkerFile(path.join(exeDir, '.workbench-mcp-update.json'), payload);
+    }
+  } catch {}
+}
+
 function bindUpdateHoldPid(pid, ttlSeconds = 600, phase = 'installer') {
   if (!Number.isInteger(pid) || pid <= 0) return;
   const payload = {until: Date.now() / 1000 + ttlSeconds, pid, phase};
@@ -228,12 +250,21 @@ function bindUpdateHoldPid(pid, ttlSeconds = 600, phase = 'installer') {
   } catch {}
 }
 
-function clearUpdateMarkerFiles() {
-  try { fs.unlinkSync(path.join(dataRoot, 'backend-update.json')); } catch {}
+function clearUpdateMarkerFiles(ownerPid = process.pid) {
+  const paths = [path.join(dataRoot, 'backend-update.json')];
   try {
     const exeDir = path.dirname(app.getPath('exe'));
-    fs.unlinkSync(path.join(exeDir, '.workbench-mcp-update.json'));
+    paths.push(path.join(exeDir, '.workbench-mcp-update.json'));
   } catch {}
+  for (const filePath of paths) {
+    try {
+      const marker = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      const liveOther = Number.isInteger(marker.pid) && marker.pid > 0
+        && marker.pid !== ownerPid && isProcessAlive(marker.pid);
+      if (liveOther && typeof marker.until === 'number' && marker.until * 1000 > Date.now()) continue;
+    } catch {}
+    try { fs.unlinkSync(filePath); } catch {}
+  }
 }
 
 function isActiveMarker(filePath) {
@@ -379,7 +410,8 @@ function hideToTray() {
 async function stopBackend(forUpdate=false) {
   if (!backend && !backendStartAttempted) return;
   if(window&&!window.isDestroyed())window.setTitle('正在保存套图进度，请稍候…');
-  await backendCommand(['--data-root',dataRoot,'--stop',...(forUpdate?['--for-update']:[])],305000);
+  const extra=forUpdate?['--for-update','--update-pid',String(process.pid),'--update-ttl','600','--update-phase','stopping']:[];
+  await backendCommand(['--data-root',dataRoot,'--stop',...extra],305000);
   backend=null;
   backendStartAttempted=false;
 }
@@ -570,4 +602,4 @@ else {
   app.on('will-quit',()=>{destroyTray()});
 }
 
-module.exports={extractBackendError,formatStartupError,isUpdatingErrorMessage,isProcessAlive,isActiveMarker,bindUpdateHoldPid,clearUpdateMarkerFiles};
+module.exports={extractBackendError,formatStartupError,isUpdatingErrorMessage,isProcessAlive,isActiveMarker,writeUpdateHandoffLock,bindUpdateHoldPid,clearUpdateMarkerFiles};

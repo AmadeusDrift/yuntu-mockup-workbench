@@ -20,10 +20,22 @@ LOCAL = build_opener(ProxyHandler({}))
 INSTALL_UPDATE_MARKER = '.workbench-mcp-update.json'
 HANDOFF_UPDATE_TTL = 45
 INSTALL_UPDATE_TTL = 600
-_SENSITIVE_LOG_RE = re.compile(
-    r'(authorization|cookie|set-cookie|token|password|passwd|secret|api[_-]?key)'
-    r'(\s*[:=]\s*(?:bearer\s+)?|\s+(?:bearer\s+)?)(\S+)'
-    r'|(bearer)(\s+)(\S+)',
+_JSON_SENSITIVE_RE = re.compile(
+    r'((?:\\?["\'])(?:[a-z0-9_-]*(?:authorization|cookie|set-cookie|token|password|passwd|secret|api[_-]?key))[a-z0-9_-]*(?:\\?["\'])\s*:\s*)'
+    r'(\\?["\'])(?:\\.|[^"\'\\])*\2',
+    re.IGNORECASE,
+)
+_COOKIE_HEADER_RE = re.compile(
+    r'\b(set-cookie|cookie)(\s*[:=]\s*)([^\r\n]+)',
+    re.IGNORECASE,
+)
+_AUTH_HEADER_RE = re.compile(
+    r'\b(authorization)(\s*[:=]\s*)(?:(digest|aws4-hmac-sha256)\s+([^\r\n]+)|(?:([a-z][a-z0-9._-]{1,24})\s+)?(\S+))',
+    re.IGNORECASE,
+)
+_KV_SENSITIVE_RE = re.compile(
+    r'\b([a-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key))(\s*[:=]\s*)(\S+)'
+    r'|\b(bearer|basic)(\s+)(\S+)',
     re.IGNORECASE,
 )
 
@@ -94,16 +106,25 @@ def discover(data_root):
     return None
 
 
-def active_marker(path):
-    path = Path(path)
+def read_marker(path):
     try:
-        marker = json.loads(path.read_text(encoding='utf-8'))
+        marker = json.loads(Path(path).read_text(encoding='utf-8'))
+        if not isinstance(marker, dict):
+            return None
         until = marker['until']
         if not isinstance(until, (int, float)) or isinstance(until, bool):
-            return False
+            return None
+        return marker
     except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def active_marker(path):
+    path = Path(path)
+    marker = read_marker(path)
+    if marker is None:
         return False
-    if until <= time.time():
+    if marker['until'] <= time.time():
         try:
             path.unlink(missing_ok=True)
         except OSError:
@@ -118,6 +139,24 @@ def active_marker(path):
                 pass
             return False
     return True
+
+
+def find_live_update_owner(data_root, *, install_root=None, exclude_pid=None):
+    now = time.time()
+    paths = [Path(data_root) / 'backend-update.json']
+    if install_root:
+        paths.append(Path(install_root) / INSTALL_UPDATE_MARKER)
+    for path in paths:
+        marker = read_marker(path)
+        if marker is None or marker['until'] <= now:
+            continue
+        pid = marker.get('pid')
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+            if exclude_pid is not None and pid == exclude_pid:
+                continue
+            if process_alive(pid):
+                return pid
+    return None
 
 
 def has_update_marker(data_root, *, install_root=None):
@@ -156,21 +195,60 @@ def hold_update(data_root, *, install_root=None, ttl=INSTALL_UPDATE_TTL, pid=Non
         write_marker(Path(install_root) / INSTALL_UPDATE_MARKER, ttl=ttl, pid=pid, phase=phase)
 
 
-def release_update(data_root, *, install_root=None):
-    (Path(data_root) / 'backend-update.json').unlink(missing_ok=True)
+def release_marker(path, *, owner_pid=None, allow_unowned=True):
+    path = Path(path)
+    if not path.exists():
+        return True
+    if owner_pid is None:
+        path.unlink(missing_ok=True)
+        return True
+    marker = read_marker(path)
+    if marker is None or marker['until'] <= time.time():
+        path.unlink(missing_ok=True)
+        return True
+    existing_pid = marker.get('pid')
+    if isinstance(existing_pid, int) and not isinstance(existing_pid, bool) and existing_pid > 0:
+        if existing_pid != owner_pid and process_alive(existing_pid):
+            return False
+        path.unlink(missing_ok=True)
+        return True
+    if allow_unowned:
+        path.unlink(missing_ok=True)
+        return True
+    return False
+
+
+def release_update(data_root, *, install_root=None, owner_pid=None, allow_unowned=True):
+    released = release_marker(Path(data_root) / 'backend-update.json', owner_pid=owner_pid, allow_unowned=allow_unowned)
     if install_root:
-        (Path(install_root) / INSTALL_UPDATE_MARKER).unlink(missing_ok=True)
+        install_released = release_marker(
+            Path(install_root) / INSTALL_UPDATE_MARKER,
+            owner_pid=owner_pid,
+            allow_unowned=allow_unowned,
+        )
+        released = released and install_released
+    return released
 
 
 def _sanitize_log_line(line):
-    def replace(match):
+    text = _JSON_SENSITIVE_RE.sub(lambda m: f'{m.group(1)}{m.group(2)}[REDACTED]{m.group(2)}', line)
+    text = _COOKIE_HEADER_RE.sub(lambda m: f'{m.group(1)}{m.group(2)}[REDACTED]', text)
+    def replace_auth(match):
+        if match.group(3) is not None:
+            return f'{match.group(1)}{match.group(2)}{match.group(3)} [REDACTED]'
+        if match.group(5) is not None:
+            return f'{match.group(1)}{match.group(2)}{match.group(5)} [REDACTED]'
+        return f'{match.group(1)}{match.group(2)}[REDACTED]'
+    text = _AUTH_HEADER_RE.sub(replace_auth, text)
+    def replace_kv(match):
         if match.group(1) is not None:
             return f'{match.group(1)}{match.group(2)}[REDACTED]'
         return f'{match.group(4)}{match.group(5)}[REDACTED]'
-    return _SENSITIVE_LOG_RE.sub(replace, line).strip()
+    text = _KV_SENSITIVE_RE.sub(replace_kv, text)
+    return text.strip()
 
 
-def read_log_tail_summary(log_path, *, start_offset=0, max_lines=5, max_chars=360):
+def read_log_tail_summary(log_path, *, start_offset=None, max_lines=5, max_chars=360):
     path = Path(log_path)
     if not path.is_file():
         return ''
@@ -179,12 +257,15 @@ def read_log_tail_summary(log_path, *, start_offset=0, max_lines=5, max_chars=36
         if size <= 0:
             return ''
         window = 8192
-        offset = start_offset if 0 < start_offset < size else max(0, size - window)
-        if size - offset > window:
-            offset = size - window
+        if start_offset is not None:
+            if size <= start_offset:
+                return ''
+            offset = max(start_offset, size - window)
+        else:
+            offset = max(0, size - window)
         with path.open('rb') as stream:
             stream.seek(offset)
-            raw = stream.read(window)
+            raw = stream.read(size - offset)
     except OSError:
         return ''
     text = raw.decode('utf-8', errors='replace')
@@ -235,10 +316,7 @@ def ensure_backend(data_root, version, *, timeout=45):
     next_start = 0
     root.mkdir(parents=True, exist_ok=True)
     log_path = root / 'backend.log'
-    try:
-        log_offset = log_path.stat().st_size if log_path.is_file() else 0
-    except OSError:
-        log_offset = 0
+    launch_log_offset = None
     while time.monotonic() < deadline:
         if updating(root):
             raise RuntimeError('套图工作台正在更新，请稍后重新连接。')
@@ -251,10 +329,15 @@ def ensure_backend(data_root, version, *, timeout=45):
         elif time.monotonic() >= next_start and (child is None or child.poll() is not None):
             if (EXECUTABLE.parent / '.workbench-update.json').is_file():
                 raise RuntimeError('工作台更新尚未完成，请先完成安装。')
+            if launch_log_offset is None:
+                try:
+                    launch_log_offset = log_path.stat().st_size if log_path.is_file() else 0
+                except OSError:
+                    launch_log_offset = 0
             child = start(root, version)
             next_start = time.monotonic() + 1
         time.sleep(.15)
-    summary = read_log_tail_summary(log_path, start_offset=log_offset)
+    summary = read_log_tail_summary(log_path, start_offset=launch_log_offset) if launch_log_offset is not None else ''
     if summary:
         raise RuntimeError(f'工作台后台启动超时，请检查 {log_path}\n最近日志：{summary}')
     raise RuntimeError(f'工作台后台启动超时，请检查 {log_path}')
@@ -327,7 +410,12 @@ def main():
     if args.resolve_data_root:
         result = {'dataRoot': str(root)}
     elif args.clear_update:
-        release_update(root, install_root=EXECUTABLE.parent)
+        release_update(
+            root,
+            install_root=EXECUTABLE.parent,
+            owner_pid=args.update_pid,
+            allow_unowned=True,
+        )
         result = {'ok': True}
     elif args.hold_update:
         ttl = args.update_ttl if args.update_ttl is not None else INSTALL_UPDATE_TTL
@@ -341,19 +429,26 @@ def main():
         result = {'ok': True}
     elif args.stop:
         if args.for_update:
-            ttl = args.update_ttl if args.update_ttl is not None else HANDOFF_UPDATE_TTL
+            default_ttl = INSTALL_UPDATE_TTL if args.update_pid else HANDOFF_UPDATE_TTL
+            default_phase = 'stopping' if args.update_pid else 'handoff'
+            ttl = args.update_ttl if args.update_ttl is not None else default_ttl
             hold_update(
                 root,
                 install_root=EXECUTABLE.parent if EXECUTABLE.is_file() else None,
                 ttl=ttl,
                 pid=args.update_pid,
-                phase=args.update_phase or 'handoff',
+                phase=args.update_phase or default_phase,
             )
         try:
             result = stop_backend(root)
         except Exception:
             if args.for_update:
-                release_update(root, install_root=EXECUTABLE.parent)
+                release_update(
+                    root,
+                    install_root=EXECUTABLE.parent,
+                    owner_pid=args.update_pid,
+                    allow_unowned=args.update_pid is None,
+                )
             raise
     else:
         result = ensure_backend(root, args.version or app_version())

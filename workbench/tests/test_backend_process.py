@@ -103,6 +103,7 @@ class BackendProcessTests(unittest.TestCase):
             root = Path(directory).resolve()
             script = Path(module.__file__).resolve()
             before = time.time()
+            # Without --update-pid, --stop --for-update writes a 45s handoff lock.
             res = subprocess.run(
                 [sys.executable, '-I', '-X', 'utf8', '-B', str(script), '--data-root', str(root), '--stop', '--for-update'],
                 capture_output=True, text=True, encoding='utf-8', check=True,
@@ -115,6 +116,19 @@ class BackendProcessTests(unittest.TestCase):
             self.assertGreater(ttl, 20)
             self.assertLessEqual(ttl, 60)
 
+            # With --update-pid (used by main.cjs during up-to-300s shutdown), TTL is 600s and bound to PID.
+            res_stop_pid = subprocess.run(
+                [sys.executable, '-I', '-X', 'utf8', '-B', str(script),
+                 '--data-root', str(root), '--stop', '--for-update',
+                 '--update-pid', str(os.getpid()), '--update-ttl', '600', '--update-phase', 'stopping'],
+                capture_output=True, text=True, encoding='utf-8', check=True,
+            )
+            self.assertEqual(json.loads(res_stop_pid.stdout)['ok'], True)
+            stopping_marker = json.loads((root / 'backend-update.json').read_text(encoding='utf-8'))
+            self.assertEqual(stopping_marker['pid'], os.getpid())
+            self.assertEqual(stopping_marker['phase'], 'stopping')
+            self.assertGreater(stopping_marker['until'] - before, 500)
+
             # Refreshing lock via --hold-update binds PID and extends TTL.
             res2 = subprocess.run(
                 [sys.executable, '-I', '-X', 'utf8', '-B', str(script),
@@ -126,6 +140,36 @@ class BackendProcessTests(unittest.TestCase):
             self.assertEqual(bound['pid'], os.getpid())
             self.assertEqual(bound['phase'], 'installer')
             self.assertGreater(bound['until'] - before, 500)
+
+    def test_release_update_respects_live_owner_pid_and_unowned_policy(self):
+        module = self.backend()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            profile = root / 'profile'
+            program = root / 'installation'
+            profile.mkdir()
+            program.mkdir()
+            module.hold_update(profile, install_root=program, ttl=600, pid=os.getpid(), phase='install')
+
+            # Another installer PID must NOT delete a live owner's markers.
+            other_pid = os.getpid() + 999999
+            self.assertEqual(module.find_live_update_owner(profile, install_root=program, exclude_pid=other_pid), os.getpid())
+            self.assertIsNone(module.find_live_update_owner(profile, install_root=program, exclude_pid=os.getpid()))
+            self.assertFalse(module.release_update(profile, install_root=program, owner_pid=other_pid, allow_unowned=True))
+            self.assertTrue((profile / 'backend-update.json').exists())
+            self.assertTrue((program / module.INSTALL_UPDATE_MARKER).exists())
+
+            # The owning PID can release its own markers.
+            self.assertTrue(module.release_update(profile, install_root=program, owner_pid=os.getpid(), allow_unowned=False))
+            self.assertFalse((profile / 'backend-update.json').exists())
+            self.assertFalse((program / module.INSTALL_UPDATE_MARKER).exists())
+
+            # Unowned/legacy marker is preserved when allow_unowned=False and cleaned when allow_unowned=True.
+            module.hold_update(profile, install_root=program, ttl=600)
+            self.assertFalse(module.release_update(profile, install_root=program, owner_pid=other_pid, allow_unowned=False))
+            self.assertTrue((profile / 'backend-update.json').exists())
+            self.assertTrue(module.release_update(profile, install_root=program, owner_pid=other_pid, allow_unowned=True))
+            self.assertFalse((profile / 'backend-update.json').exists())
 
     def test_process_alive_treats_access_denied_as_alive_on_windows(self):
         module = self.backend()
@@ -181,30 +225,60 @@ class BackendProcessTests(unittest.TestCase):
             self.assertEqual(server.choose('folder'), {'paths': []})
         self.assertEqual(captured_choose[0][1:5], ['-I', '-X', 'utf8', '-B'])
 
-    def test_startup_timeout_includes_sanitized_backend_log_summary(self):
+    def test_startup_timeout_reads_only_new_launch_log_and_redacts_all_secret_formats(self):
         module = self.backend()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             log_path = root / 'backend.log'
-            log_path.write_text(
-                'Traceback (most recent call last):\n'
-                '  File "server.py", line 18, in <module>\n'
-                '    boot()\n'
-                'RuntimeError: 端口绑定失败 Authorization: Bearer super-secret-token-123\n',
-                encoding='utf-8',
-            )
+            log_path.write_text('RuntimeError: OLD_STALE_LOG_LINE_MUST_NOT_LEAK\n', encoding='utf-8')
+
             class FakeChild:
                 def poll(self):
                     return None
+
+            # Case 1: start() writes nothing new -> old log must NOT leak into timeout error.
             with patch.object(module, 'discover', return_value=None), \
                  patch.object(module, 'start', return_value=FakeChild()):
+                with self.assertRaises(RuntimeError) as ctx_empty:
+                    module.ensure_backend(root, '1.5.1', timeout=0.05)
+            self.assertNotIn('OLD_STALE_LOG_LINE_MUST_NOT_LEAK', str(ctx_empty.exception))
+            self.assertNotIn('最近日志：', str(ctx_empty.exception))
+
+            # Case 2: start() appends new error lines containing JSON secrets, Basic/Bearer auth, and multi-value Cookie.
+            def fake_start_append(data_root, version):
+                with (Path(data_root) / 'backend.log').open('a', encoding='utf-8') as stream:
+                    stream.write(
+                        'Traceback (most recent call last):\n'
+                        '  File "server.py", line 18, in <module>\n'
+                        '    boot()\n'
+                        'RuntimeError: 端口绑定失败 {"token": "tok_json_1", "api_key": "ak_json_2", "secret": "sec_3", "password": "pw 4"}\n'
+                        'Authorization: Basic dXNlcjpwYXNzMTIz\n'
+                        'Authorization: Bearer super-secret-token-123\n'
+                        'Cookie: sid=cookie_secret_a; csrftoken=cookie_secret_b; session=cookie_secret_c\n'
+                    )
+                return FakeChild()
+
+            with patch.object(module, 'discover', return_value=None), \
+                 patch.object(module, 'start', side_effect=fake_start_append):
                 with self.assertRaises(RuntimeError) as ctx:
                     module.ensure_backend(root, '1.5.1', timeout=0.05)
             message = str(ctx.exception)
             self.assertIn('工作台后台启动超时', message)
             self.assertIn('最近日志：', message)
             self.assertIn('端口绑定失败', message)
-            self.assertNotIn('super-secret-token-123', message)
+            self.assertNotIn('OLD_STALE_LOG_LINE_MUST_NOT_LEAK', message)
+            for leaked in (
+                'tok_json_1',
+                'ak_json_2',
+                'sec_3',
+                'pw 4',
+                'dXNlcjpwYXNzMTIz',
+                'super-secret-token-123',
+                'cookie_secret_a',
+                'cookie_secret_b',
+                'cookie_secret_c',
+            ):
+                self.assertNotIn(leaked, message, f'secret leaked: {leaked}')
             self.assertIn('[REDACTED]', message)
 
 
