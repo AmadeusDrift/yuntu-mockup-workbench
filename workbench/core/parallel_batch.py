@@ -525,16 +525,32 @@ def checkpoint(api,dest,state,files,journal=None):
     if journal is not None:
         journal.seek(0);journal.truncate();journal.flush();os.fsync(journal.fileno())
 
+def discover_inputs(api, source, settings, *, excluded_paths=None, excluded_dirs=None, filtered_duplicates=None):
+    if 'input_layout' not in settings:
+        from artwork_sources import legacy_discover
+        return legacy_discover(source, api.EXTENSIONS)
+    selected = settings.get('selected_artworks', []) if settings.get('export_scope') == 'selected' else []
+    top_level = selected and all(Path(p).parent == source for p in selected)
+    recursive = bool(settings.get('input_recursive', True)) and not top_level
+    return discover(
+        source,
+        api.EXTENSIONS,
+        exclude=settings.get('input_exclude'),
+        recursive=recursive,
+        excluded_paths=excluded_paths,
+        exclude_junk_dirs=bool(settings.get('exclude_junk_dirs', False)),
+        junk_dir_keywords=settings.get('junk_dir_keywords'),
+        excluded_dirs=excluded_dirs,
+        prefer_png_over_jpg=bool(settings.get('prefer_png_over_jpg', False)),
+        restored_duplicates=settings.get('restored_duplicate_artworks'),
+        filtered_duplicates=filtered_duplicates,
+    )
+
+
 def batch_inputs(api, source, settings, limit):
     from artwork_selection import select_paths
     if limit<0:raise ValueError('测试数量不能为负数')
-    if 'input_layout' not in settings:
-        from artwork_sources import legacy_discover
-        paths = legacy_discover(source, api.EXTENSIONS)
-    else:
-        selected = settings.get('selected_artworks', []) if settings.get('export_scope') == 'selected' else []
-        top_level = selected and all(Path(p).parent == source for p in selected)
-        paths = discover(source, api.EXTENSIONS, exclude=settings.get('input_exclude'), recursive=not top_level)
+    paths = discover_inputs(api, source, settings)
     paths = select_paths(paths, settings)
     if limit:paths=paths[:limit]
     if not paths: raise ValueError('输入文件夹中没有可处理的印花图片')

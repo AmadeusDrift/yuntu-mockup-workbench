@@ -19,6 +19,7 @@ import bootstrap
 from backend_process import AUTOMATION_ROUTE, app_version, updating
 from cloud_export import AuthExpiredUploadError, RetryableUploadError
 import engine
+from export_naming import NamingConflictError
 from service import Service
 import artwork_adjust_service
 
@@ -134,9 +135,12 @@ def create_server(service, port=0, identity=None):
                     result = service.save_overview(data['folder'])
                 elif route == '/api/batch':
                     result = service.batch(data['ids'], data['input'], data.get('output', ''), data['settings'],
-                                           data.get('limit', 0), scene_selection=data.get('scene_selection'), nas=data.get('nas'), cloud=data.get('cloud'))
+                                           data.get('limit', 0), scene_selection=data.get('scene_selection'), nas=data.get('nas'), cloud=data.get('cloud'),
+                                           excluded_paths=data.get('excluded_paths'), name_overrides=data.get('name_overrides'))
                 elif route == '/api/batch/preflight':
                     result = service.preflight(data)
+                elif route == '/api/naming/preflight':
+                    result = service.naming_preflight(data)
                 elif route in ('/api/batch/delete-preview', '/api/batch/delete'):
                     preview = route.endswith('-preview')
                     fields = {'path'} if preview else {'path', 'token'}
@@ -154,7 +158,8 @@ def create_server(service, port=0, identity=None):
                     result = {'groups':service.cloud.groups(data['operatorId'])}
                 elif route == '/api/cloud/preview':
                     plan = service.prepare_batch(data['ids'], data['input'], data.get('output',''), data['settings'], data.get('limit',0),
-                                                 data.get('scene_selection'), cloud=data['cloud'])
+                                                 data.get('scene_selection'), cloud=data['cloud'],
+                                                 excluded_paths=data.get('excluded_paths'), name_overrides=data.get('name_overrides'))
                     rows = plan['cloud']['rows']
                     result = dict(skuCount=len({r['sku'] for r in rows}), imageCount=len(rows), examples=rows[:9])
                 elif route == '/api/cloud/control':
@@ -163,7 +168,8 @@ def create_server(service, port=0, identity=None):
                     result = service.nas.locations()
                 elif route == '/api/nas/preview':
                     plan = service.prepare_batch(data['ids'], data['input'], '', data['settings'],
-                                                 data.get('limit', 0), data.get('scene_selection'), nas=data['nas'])
+                                                 data.get('limit', 0), data.get('scene_selection'), nas=data['nas'],
+                                                 excluded_paths=data.get('excluded_paths'), name_overrides=data.get('name_overrides'))
                     nas = plan['nas']
                     directory = service.nas.allocate(nas, reserve=False)
                     result = dict(**directory, archiveDate=nas['archiveDate'], parentDirectory=nas['parentDirectory'], product=nas['product'],
@@ -197,17 +203,28 @@ def create_server(service, port=0, identity=None):
                 elif route == '/api/remove-template':
                     result = service.remove(data['id'])
                 elif route == '/api/artworks':
-                    result = service.artworks(data['folder'], data.get('offset', 0), data.get('limit', 40), data.get('exclude'),
-                                              query=data.get('query', ''), skipped=data.get('skipped'))
+                    result = service.artworks(
+                        data['folder'], data.get('offset', 0), data.get('limit', 40), data.get('exclude'),
+                        query=data.get('query', ''), skipped=data.get('skipped'),
+                        recursive=data.get('recursive', True),
+                        exclude_junk_dirs=data.get('exclude_junk_dirs', False),
+                        junk_dir_keywords=data.get('junk_dir_keywords'),
+                        prefer_png_over_jpg=data.get('prefer_png_over_jpg', False),
+                        restored_duplicates=data.get('restored_duplicates'),
+                    )
                 elif route == '/api/overview-invert':
                     result = service.invert_overview_selection(data['folder'], data.get('exclude'), data['added'], data['selected'])
                 elif route == '/api/preferences':
                     result = service.save_preferences(data)
                 elif route == '/api/open-output':
                     result = service.open_output(data['path'])
+                elif route == '/api/open-artwork-folder':
+                    result = service.open_artwork_folder(data.get('input', ''), data['path'])
                 else:
                     return self.reply({'error': '接口不存在'}, 404)
                 self.reply(result)
+            except NamingConflictError as exc:
+                self.reply({'error': str(exc), 'code': 'naming_conflict', 'conflicts': exc.conflicts}, 400)
             except (ValueError, KeyError, OSError, TypeError, RetryableUploadError, AuthExpiredUploadError) as exc:
                 self.reply({'error': str(exc)}, 400)
     return ThreadingHTTPServer(('127.0.0.1', port), Handler)

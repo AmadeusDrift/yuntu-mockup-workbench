@@ -28,10 +28,17 @@ PERFORMANCE_MODES = {'balanced', 'turbo'}
 
 
 def safe_name(value):
-    value = re.sub(r'[\\/:*?"<>|\x00-\x1f]', '_', value).strip().rstrip('.')[:100]
-    if not value or re.match(r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)', value, re.I):
-        value = '_' + (value or 'image')
-    return value
+    raw = str(value)
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]', '_', raw).strip().rstrip('.')
+    if len(cleaned) > 100:
+        suffix = '_' + hashlib.sha256(raw.encode('utf-8')).hexdigest()[:6]
+        cleaned = cleaned[:100 - len(suffix)].rstrip(' .') + suffix
+    if not cleaned or re.match(r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)', cleaned, re.I):
+        cleaned = '_' + (cleaned or 'image')
+        if len(cleaned) > 100:
+            suffix = '_' + hashlib.sha256(raw.encode('utf-8')).hexdigest()[:6]
+            cleaned = cleaned[:100 - len(suffix)].rstrip(' .') + suffix
+    return cleaned
 
 
 def write_json(path, data):
@@ -1518,6 +1525,18 @@ def settings_checked(settings):
     if 'fit_policy' in s and (isinstance(s['fit_policy'],bool) or s['fit_policy'] not in (1,2)):raise ValueError('图片适配版本无效')
     if 'input_layout' in s and s['input_layout'] not in ('folders','flat'):raise ValueError('印花分组方式无效')
     if 'input_exclude' in s and (not isinstance(s['input_exclude'],list) or len(s['input_exclude'])>100 or any(not isinstance(x,str) or len(x)>100 for x in s['input_exclude'])):raise ValueError('排除关键词无效')
+    if 'input_recursive' in s and type(s['input_recursive']) is not bool:
+        raise ValueError('包含子文件夹设置无效')
+    if 'exclude_junk_dirs' in s and type(s['exclude_junk_dirs']) is not bool:
+        raise ValueError('自动排除杂项目录设置无效')
+    if 'junk_dir_keywords' in s and (not isinstance(s['junk_dir_keywords'], list) or len(s['junk_dir_keywords']) > 100 or any(not isinstance(x, str) or len(x) > 100 for x in s['junk_dir_keywords'])):
+        raise ValueError('杂项目录排除关键词无效')
+    if 'prefer_png_over_jpg' in s and type(s['prefer_png_over_jpg']) is not bool:
+        raise ValueError('同名 PNG 优先设置无效')
+    if 'name_overrides' in s:
+        for override_key, override_val in s['name_overrides'].items():
+            if not override_val or '/' in override_val or '\\' in override_val or override_val in ('.', '..') or safe_name(override_val) != override_val:
+                raise ValueError(f'临时输出名称无效：{override_val!r}')
     if 'naming' in s:
         from export_naming import checked_naming
         s['naming']=checked_naming(s['naming'],safe_name)

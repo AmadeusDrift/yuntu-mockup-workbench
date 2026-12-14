@@ -8,11 +8,11 @@ import catalog
 import compatibility
 import engine
 import nas_export
-from artwork_sources import group_members, source_key
-from artwork_selection import for_source, for_scene
+from artwork_sources import cached_thumbnail, group_members, source_key
+from artwork_selection import for_source, for_scene, select_paths
 from cache import cache_key
 from export_naming import plan_flat_outputs, plan_outputs
-from parallel_batch import batch_inputs
+from parallel_batch import batch_inputs, discover_inputs
 from PIL import Image, UnidentifiedImageError
 
 
@@ -172,7 +172,10 @@ def run(service, data, default_layout):
         issue('error', '交付位置', '每批只能选择一个导出位置', '在导出步骤重新选择交付方式。')
     settings = None
     try:
-        settings = engine.settings_checked(copy.deepcopy(data.get('settings', {})))
+        merged_settings = service._merge_naming_overrides(
+            data.get('settings', {}), data.get('excluded_paths'), data.get('name_overrides')
+        )
+        settings = engine.settings_checked(merged_settings)
         if cloud is not None or nas is not None:
             settings['format'] = 'jpg'
         for key in ('input_layout', 'input_exclude'):
@@ -180,13 +183,28 @@ def run(service, data, default_layout):
     except (KeyError, TypeError, ValueError) as exc:
         issue('error', '导出设置', exc, '检查尺寸、图片格式、质量及命名设置。')
     files = []
+    excluded_dirs = []
+    filtered_duplicates = []
     folder = data.get('input', '')
     source = Path(folder).resolve()
     try:
         if not str(folder).strip() or not source.is_dir():
             raise ValueError('请选择存在的印花文件夹')
         if settings is not None:
-            files = batch_inputs(engine, source, settings, int(data.get('limit', 0)))
+            discovered = discover_inputs(
+                engine, source, settings,
+                excluded_dirs=excluded_dirs, filtered_duplicates=filtered_duplicates,
+            )
+            selected_paths = select_paths(discovered, settings)
+            limit_val = int(data.get('limit', 0))
+            if limit_val < 0:
+                raise ValueError('测试数量不能为负数')
+            if limit_val:
+                selected_paths = selected_paths[:limit_val]
+            if not selected_paths:
+                raise ValueError('输入文件夹中没有可处理的印花图片')
+            from artwork_sources import signature
+            files = [(path, *signature(path)) for path in selected_paths]
     except (ValueError, TypeError, OSError) as exc:
         issue('error', '印花来源', exc, '核对印花目录、勾选范围、排除词和测试数量。')
     counts['artworks'] = len(files)
@@ -224,10 +242,11 @@ def run(service, data, default_layout):
         check_output(output)
     except (OSError, ValueError) as exc:
         issue('error', '输出目录', exc, '选择与印花目录分开的可写文件夹。')
+    naming_report = {}
     if settings and files and templates:
         try:
             flat = settings.get('output_layout') == 'flat'
-            plans = plan_flat_outputs(files, numbers, settings, engine.safe_name, source) if flat else None
+            plans = plan_flat_outputs(files, numbers, settings, engine.safe_name, source, report=naming_report) if flat else None
             if nas is not None or cloud is not None:
                 plan = dict(templates=templates, settings=settings, scene_numbers=numbers, flat_plans=plans,
                             input=str(source), output=str(data.get('output', '')))
@@ -241,9 +260,230 @@ def run(service, data, default_layout):
                     if len(str(cloud.get('product', '')).strip()) > 150:
                         raise ValueError('产品名称超过 150 个字符')
                     nas_export.product_rows(plan, files, cloud=True)
+                if not flat:
+                    for name, scenes in numbers[:1]:
+                        plan_outputs(files, len(scenes), settings, engine.safe_name, source, name, report=naming_report)
+                else:
+                    sku_settings = dict(settings, naming=dict(settings.get('naming', {}), image='{scene:02}'))
+                    plan_outputs(files, len(numbers[0][1]), sku_settings, engine.safe_name, source,
+                                 numbers[0][0], report=naming_report, context='cloud_flat')
             elif not flat:
-                for name, scenes in numbers:
-                    plan_outputs(files, len(scenes), settings, engine.safe_name, source, name)
+                for idx_t, (name, scenes) in enumerate(numbers):
+                    plan_outputs(files, len(scenes), settings, engine.safe_name, source, name,
+                                 report=naming_report if idx_t == 0 else None)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             issue('error', '成品命名与图位', exc, '核对导出命名规则、首图和选中的图位。')
-    return dict(ok=not errors, counts=counts, issues=(blockers + notices)[:100], errorCount=errors, warningCount=warnings)
+    excluded_dirs_summary = dict(
+        dir_count=len(excluded_dirs),
+        image_count=sum(item['image_count'] for item in excluded_dirs),
+        dirs=excluded_dirs[:100],
+    )
+    return dict(
+        ok=not errors,
+        counts=counts,
+        issues=(blockers + notices)[:100],
+        errorCount=errors,
+        warningCount=warnings,
+        conflicts=naming_report.get('conflicts', []),
+        auto_renamed=naming_report.get('auto_renamed', []),
+        auto_renamed_groups=naming_report.get('auto_renamed_groups', []),
+        filtered_duplicates=filtered_duplicates[:200],
+        excluded_dirs_summary=excluded_dirs_summary,
+        suggest_grouped_layout=bool(naming_report.get('suggest_grouped_layout', False)),
+        rule_warning=naming_report.get('rule_warning', ''),
+    )
+
+
+def _attach_thumbnails(service, items):
+    cache = service.root / 'artworks'
+    cache.mkdir(exist_ok=True)
+    url_cache = {}
+    for item in items:
+        raw_path = item.get('path')
+        if not raw_path:
+            item['thumb_url'] = ''
+            continue
+        if raw_path in url_cache:
+            item['thumb_url'] = url_cache[raw_path]
+            continue
+        try:
+            path = Path(raw_path)
+            resolved = path.resolve()
+            thumb, _, _, _ = cached_thumbnail(path, cache, resolved)
+            url = '/media/artworks/' + thumb.name
+        except (OSError, ValueError):
+            url = ''
+        url_cache[raw_path] = url
+        item['thumb_url'] = url
+
+
+def run_naming(service, data, default_layout):
+    """Fast read-only naming & collision preflight for real-time UI indicators and conflict resolution."""
+    if not isinstance(data, dict):
+        raise ValueError('命名预检参数无效')
+    folder = str(data.get('input', '')).strip()
+    empty_result = dict(
+        ok=True,
+        error='',
+        total_artworks=0,
+        total_scanned=0,
+        auto_dedupe=False,
+        input_layout='flat',
+        output_layout='folders',
+        conflicts=[],
+        auto_renamed=[],
+        auto_renamed_groups=[],
+        filtered_duplicates=[],
+        excluded_dirs_summary=dict(dir_count=0, image_count=0, dirs=[]),
+        suggest_grouped_layout=False,
+        rule_warning='',
+        occupied_names=[],
+    )
+    if not folder or not Path(folder).is_dir():
+        return dict(empty_result, ok=False, error='请选择存在的印花文件夹')
+    source = Path(folder).resolve()
+    cloud = data.get('cloud')
+    nas = data.get('nas')
+    merged_settings = service._merge_naming_overrides(
+        data.get('settings', {}), data.get('excluded_paths'), data.get('name_overrides')
+    )
+    try:
+        settings = engine.settings_checked(merged_settings)
+    except (KeyError, TypeError, ValueError) as exc:
+        return dict(empty_result, ok=False, error=str(exc))
+    if cloud is not None or nas is not None:
+        settings['format'] = 'jpg'
+    for key in ('input_layout', 'input_exclude'):
+        settings.setdefault(key, default_layout[key])
+
+    excluded_dirs = []
+    filtered_duplicates = []
+    excluded_paths = []
+    discovered = discover_inputs(
+        engine, source, settings,
+        excluded_paths=excluded_paths,
+        excluded_dirs=excluded_dirs,
+        filtered_duplicates=filtered_duplicates,
+    )
+    excluded_dirs_summary = dict(
+        dir_count=len(excluded_dirs),
+        image_count=sum(item['image_count'] for item in excluded_dirs),
+        dirs=excluded_dirs[:100],
+    )
+    base_meta = dict(
+        total_scanned=len(discovered),
+        auto_dedupe=bool(settings.get('naming', {}).get('auto_dedupe', False)),
+        input_layout=settings.get('input_layout', 'flat'),
+        output_layout=settings.get('output_layout', 'folders'),
+        filtered_duplicates=filtered_duplicates[:200],
+        excluded_dirs_summary=excluded_dirs_summary,
+    )
+    try:
+        selected_paths = select_paths(discovered, settings)
+        limit_val = int(data.get('limit', 0))
+        if limit_val < 0:
+            raise ValueError('测试数量不能为负数')
+        if limit_val:
+            selected_paths = selected_paths[:limit_val]
+    except (ValueError, TypeError) as exc:
+        return dict(empty_result, **base_meta, ok=False, error=str(exc))
+
+    files = []
+    for path in selected_paths:
+        try:
+            size = path.stat().st_size if path.is_file() else 0
+        except OSError:
+            size = 0
+        files.append((path, size, 0))
+
+    if not files:
+        return dict(empty_result, **base_meta, ok=True, total_artworks=0)
+
+    # Determine scene count and template list (optional for Step 2 preflight).
+    ids = data.get('ids') or []
+    scene_selection = data.get('scene_selection') or {}
+    scene_numbers = []
+    with service.lock:
+        for ident in dict.fromkeys(ids):
+            tpl = next((copy.deepcopy(t) for t in service.templates if t['id'] == ident), None)
+            if tpl:
+                try:
+                    scene_numbers.append(select_scenes(tpl, scene_selection))
+                except ValueError:
+                    pass
+    if not scene_numbers:
+        scene_numbers = [('模板', [1, 2, 3])]
+
+    flat = settings.get('output_layout') == 'flat'
+    naming_report = {'_no_raise': True}
+    error = ''
+    try:
+        if flat:
+            sku_settings = dict(settings, naming=dict(settings.get('naming', {}), image='{scene:02}'))
+            plan_outputs(
+                files, len(scene_numbers[0][1]), sku_settings, engine.safe_name, source,
+                scene_numbers[0][0], report=naming_report,
+                context='cloud_flat' if (cloud is not None or nas is not None) else None,
+            )
+            flat_report = {'_no_raise': True}
+            plan_flat_outputs(files, scene_numbers, settings, engine.safe_name, source, report=flat_report)
+            if flat_report.get('flat_conflicts') and not naming_report.get('conflicts'):
+                # Surface flat-image-level conflicts when SKU names didn't already conflict.
+                path_by_rel = {source_key(p, source): (p, sz) for p, sz, _ in files}
+                flat_groups = []
+                for folded, rels in flat_report['flat_conflicts'].items():
+                    items = []
+                    for rel in rels:
+                        p, sz = path_by_rel.get(rel, (source / rel, 0))
+                        items.append(dict(
+                            path=str(p.resolve()),
+                            rel_path=rel,
+                            name=p.name,
+                            stem=p.stem,
+                            ext=p.suffix.lower(),
+                            size=sz,
+                            base_output_name=folded,
+                            current_output_name=folded,
+                            editable_name=p.stem,
+                            override_name='',
+                            excluded=False,
+                        ))
+                    flat_groups.append(dict(
+                        target_name=folded,
+                        reason_code='same_name',
+                        reason_label='导出图片重名',
+                        items=items,
+                    ))
+                naming_report['conflicts'] = flat_groups
+        else:
+            plan_outputs(
+                files, len(scene_numbers[0][1]), settings, engine.safe_name, source,
+                scene_numbers[0][0], report=naming_report,
+            )
+    except ValueError as exc:
+        error = str(exc)
+
+    conflicts = naming_report.get('conflicts', [])
+    auto_renamed = naming_report.get('auto_renamed', [])
+    auto_renamed_groups = naming_report.get('auto_renamed_groups', [])
+
+    # Attach cached thumbnails only for items that need visual inspection (conflicts, auto-renamed, duplicates).
+    thumb_targets = []
+    for grp in (*conflicts, *auto_renamed_groups):
+        thumb_targets.extend(grp.get('items', []))
+    thumb_targets.extend(auto_renamed)
+    thumb_targets.extend(filtered_duplicates[:200])
+    _attach_thumbnails(service, thumb_targets)
+
+    return dict(
+        ok=not conflicts and not error,
+        error=error,
+        total_artworks=len(files),
+        **base_meta,
+        conflicts=conflicts,
+        auto_renamed=auto_renamed,
+        auto_renamed_groups=auto_renamed_groups,
+        suggest_grouped_layout=bool(naming_report.get('suggest_grouped_layout', False)),
+        rule_warning=naming_report.get('rule_warning', ''),
+        occupied_names=naming_report.get('occupied_names', []),
+    )

@@ -86,7 +86,8 @@ def product_rows(plan, files, *, cloud=False, local_layout=False):
             # Only the product rule applies to the SKU. Flat image names have their own plan.
             naming_settings = dict(settings, naming=dict(settings.get('naming', {}), image='{scene:02}'))
         product_plan = plan_outputs(files, len(scenes), naming_settings, engine.safe_name, root,
-                                    template_name, index_offset=index_offset)
+                                    template_name, index_offset=index_offset,
+                                    context='cloud_flat' if (cloud and flat) else None)
         template_skus = set()
         for source, product in product_plan.items():
             sku = smb.component(product['folder'].replace('/', '-') if local_layout else product['folder'].split('/')[0], 100)

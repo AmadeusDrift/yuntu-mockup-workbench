@@ -24,6 +24,20 @@ def checked(settings):
         raise ValueError('套图范围无效')
     checked_paths(result.get('selected_artworks', []), '选中印花')
     checked_paths(result.get('skipped_artworks', []), '跳过印花')
+    if 'restored_duplicate_artworks' in result:
+        checked_paths(result['restored_duplicate_artworks'], '恢复副本印花')
+    if 'name_overrides' in result:
+        overrides = result['name_overrides']
+        if not isinstance(overrides, dict) or len(overrides) > 10000:
+            raise ValueError('临时命名覆盖设置无效')
+        normalized_overrides = {}
+        for path, name in overrides.items():
+            if not isinstance(path, str) or not path or len(path) > 4096:
+                raise ValueError('临时命名覆盖路径无效')
+            if not isinstance(name, str) or not name.strip() or len(name) > 100:
+                raise ValueError('临时输出名称不能为空或超过 100 个字符')
+            normalized_overrides[path_key(path)] = name.strip()
+        result['name_overrides'] = normalized_overrides
     if 'artwork_page_size' in result and (type(result['artwork_page_size']) is not int
                                          or not 1 <= result['artwork_page_size'] <= 100):
         raise ValueError('每页数量应为 1 到 100 的整数')

@@ -18,12 +18,13 @@ import artwork_adjust_service
 import batch_delete
 import batch_recovery
 import nas_export
+from artwork_sources import DEFAULT_JUNK_DIR_KEYWORDS
 from cloud_export import CloudExports
 from cache import DiskCache
 from preview_session import PreviewSession, file_identity
 from task_queue import TaskQueue
 
-PREFERENCES_VERSION = 3
+PREFERENCES_VERSION = 4
 FLAT_BATCH_METADATA = '.套图批次'
 DEFAULT_PLACEMENT = {'fit': 'auto', 'orientation': 'original', 'rotation': 0,
                      'input_layout': 'flat', 'input_exclude': []}
@@ -31,8 +32,12 @@ DEFAULT_PLACEMENT = {'fit': 'auto', 'orientation': 'original', 'rotation': 0,
 DEFAULTS = {'input': '', 'output': '', 'remember_output': True, 'settings': {'width': 0, 'height': 0,
             'ppi': 72, 'quality': 100, 'format': 'jpg', 'trim': False, 'fit_policy': 2, 'brightness': 0,
             **DEFAULT_PLACEMENT,
+            'input_recursive': True,
+            'exclude_junk_dirs': True,
+            'junk_dir_keywords': list(DEFAULT_JUNK_DIR_KEYWORDS),
+            'prefer_png_over_jpg': True,
             'scale': 100, 'offset_x': 0, 'offset_y': 0,
-            'naming': {'folder': '{name}', 'image': '{scene:02}', 'start': 1}},
+            'naming': {'folder': '{name}', 'image': '{scene:02}', 'start': 1, 'auto_dedupe': True}},
             'limit': 0, 'preferences_version': PREFERENCES_VERSION}
 
 
@@ -51,7 +56,15 @@ class Service:
             old = self.preferences.setdefault('settings', {})
             if preferences_version < 2 and (old.get('width'), old.get('height'), old.get('fit')) == (1254, 1254, 'contain'):
                 old.update(width=0, height=0)
-            old.update(copy.deepcopy(DEFAULT_PLACEMENT))
+            if preferences_version < 3:
+                old.update(copy.deepcopy(DEFAULT_PLACEMENT))
+            if preferences_version < 4:
+                old.setdefault('input_recursive', True)
+                old.setdefault('exclude_junk_dirs', True)
+                old.setdefault('junk_dir_keywords', list(DEFAULT_JUNK_DIR_KEYWORDS))
+                old.setdefault('prefer_png_over_jpg', True)
+                if isinstance(old.get('naming'), dict):
+                    old['naming'].setdefault('auto_dedupe', True)
             self.preferences['preferences_version'] = PREFERENCES_VERSION
             self.save('preferences.json',self.preferences)
         self.history = self._read('history.json', [])
@@ -369,22 +382,43 @@ class Service:
         return None
 
     @staticmethod
-    def input_images(folder, exclude=None, *, excluded_paths=None):
+    def input_images(folder, exclude=None, *, excluded_paths=None, recursive=True,
+                     exclude_junk_dirs=False, junk_dir_keywords=None, excluded_dirs=None,
+                     prefer_png_over_jpg=False, restored_duplicates=None, filtered_duplicates=None):
         from artwork_sources import discover
-        return discover(folder,engine.EXTENSIONS,exclude=exclude,excluded_paths=excluded_paths)
+        return discover(
+            folder, engine.EXTENSIONS, exclude=exclude, recursive=recursive,
+            excluded_paths=excluded_paths, exclude_junk_dirs=exclude_junk_dirs,
+            junk_dir_keywords=junk_dir_keywords, excluded_dirs=excluded_dirs,
+            prefer_png_over_jpg=prefer_png_over_jpg, restored_duplicates=restored_duplicates,
+            filtered_duplicates=filtered_duplicates,
+        )
 
-    def artworks(self, folder, offset=0, limit=40, exclude=None, *, query='', skipped=None):
+    def artworks(self, folder, offset=0, limit=40, exclude=None, *, query='', skipped=None,
+                 recursive=True, exclude_junk_dirs=False, junk_dir_keywords=None,
+                 prefer_png_over_jpg=False, restored_duplicates=None):
         offset=int(offset);limit=min(100,max(1,int(limit)))
         if offset<0:raise ValueError('图片分页位置不能为负数')
         if not str(folder).strip():
             raise ValueError('请选择存在的印花文件夹')
         if not isinstance(query, str) or len(query) > 500:
             raise ValueError('印花搜索词无效')
+        if type(recursive) is not bool or type(exclude_junk_dirs) is not bool or type(prefer_png_over_jpg) is not bool:
+            raise ValueError('印花读取规则参数无效')
         from artwork_selection import checked_paths, path_key
         skipped_keys = {path_key(path) for path in checked_paths([] if skipped is None else skipped, '跳过印花')}
+        if restored_duplicates is not None:
+            checked_paths(restored_duplicates, '恢复副本印花')
         source = Path(folder).resolve()
         excluded_paths=[]
-        images=self.input_images(source,exclude,excluded_paths=excluded_paths)
+        excluded_dirs=[]
+        filtered_duplicates=[]
+        images=self.input_images(
+            source, exclude, excluded_paths=excluded_paths, recursive=recursive,
+            exclude_junk_dirs=exclude_junk_dirs, junk_dir_keywords=junk_dir_keywords,
+            excluded_dirs=excluded_dirs, prefer_png_over_jpg=prefer_png_over_jpg,
+            restored_duplicates=restored_duplicates, filtered_duplicates=filtered_duplicates,
+        )
         files=[]
         from artwork_sources import cached_thumbnail, source_key
         needle = query.strip().replace('\\', '/').casefold()
@@ -407,9 +441,18 @@ class Service:
         for path in cached[512:]:
             if path.resolve().parent==cache.resolve() and len(path.stem)==64:
                 path.unlink(missing_ok=True)
+        excluded_dirs_summary = dict(
+            dir_count=len(excluded_dirs),
+            image_count=sum(item['image_count'] for item in excluded_dirs),
+            dirs=excluded_dirs[:100],
+        )
         return dict(folder=str(source),total=len(filtered),total_all=len(images),skipped_count=skipped_count,
                     offset=offset,files=files,excluded_count=len(excluded_paths),
-                    excluded=[source_key(path,source) for path in excluded_paths[:100]])
+                    excluded=[source_key(path,source) for path in excluded_paths[:100]],
+                    excluded_dirs=excluded_dirs[:100],
+                    excluded_dirs_summary=excluded_dirs_summary,
+                    auto_filtered_duplicates=filtered_duplicates[:200],
+                    auto_filtered_duplicates_count=len(filtered_duplicates))
 
     @staticmethod
     def output_directory(value, input_folder=''):
@@ -472,6 +515,26 @@ class Service:
         os.startfile(str(target))
         return {'ok':True}
 
+    def open_artwork_folder(self, input_folder, file_path):
+        if not str(file_path).strip():
+            raise ValueError('未指定印花文件路径')
+        base = str(input_folder or self.preferences.get('input', '')).strip()
+        if not base or not Path(base).is_dir():
+            raise ValueError('请先选择有效的印花文件夹')
+        root = Path(base).resolve()
+        candidate = Path(file_path)
+        if candidate.is_symlink() or (hasattr(candidate, 'is_junction') and candidate.is_junction()):
+            raise ValueError('不能打开链接文件路径')
+        target = candidate.resolve()
+        if root not in target.parents or not target.is_file():
+            raise ValueError('只能定位当前印花文件夹内的图片')
+        if os.name == 'nt':
+            import subprocess
+            subprocess.Popen(['explorer', '/select,' + str(target)])
+        else:
+            os.startfile(str(target.parent))
+        return {'ok': True}
+
     @staticmethod
     def checked_scene(template, scene):
         scenes = [s for s in template['scenes'] if s.get('mode') != 'skip']
@@ -488,7 +551,14 @@ class Service:
         requested_source = str(source)
         source = Path(source)
         if source.is_dir():
-            images = self.input_images(source, settings.get('input_exclude'))
+            images = self.input_images(
+                source, settings.get('input_exclude'),
+                recursive=bool(settings.get('input_recursive', True)),
+                exclude_junk_dirs=bool(settings.get('exclude_junk_dirs', False)),
+                junk_dir_keywords=settings.get('junk_dir_keywords'),
+                prefer_png_over_jpg=bool(settings.get('prefer_png_over_jpg', False)),
+                restored_duplicates=settings.get('restored_duplicate_artworks'),
+            )
             if not images:raise ValueError('印花文件夹里没有支持的图片')
             source = images[0]
         if not source.is_file():raise ValueError('请先选择一张印花图片')
@@ -542,7 +612,14 @@ class Service:
         requested_source = str(source)
         source = Path(source)
         if source.is_dir():
-            images = self.input_images(source,settings.get('input_exclude'))
+            images = self.input_images(
+                source, settings.get('input_exclude'),
+                recursive=bool(settings.get('input_recursive', True)),
+                exclude_junk_dirs=bool(settings.get('exclude_junk_dirs', False)),
+                junk_dir_keywords=settings.get('junk_dir_keywords'),
+                prefer_png_over_jpg=bool(settings.get('prefer_png_over_jpg', False)),
+                restored_duplicates=settings.get('restored_duplicate_artworks'),
+            )
             if not images:
                 raise ValueError('印花文件夹里没有支持的图片')
             source = images[0]
@@ -708,7 +785,9 @@ class Service:
                     indices=list(range(len(renderer.data['scenes']))) if scene is None else [scene]
                     total=len(paths)*len(indices)
                     self.update(total=total,progress=0)
-                    non_pixel=('naming','input_layout','input_exclude','engine_mode','performance_mode')
+                    non_pixel=('naming','input_layout','input_exclude','input_recursive','exclude_junk_dirs',
+                               'junk_dir_keywords','prefer_png_over_jpg','restored_duplicate_artworks',
+                               'name_overrides','skipped_artworks','engine_mode','performance_mode')
                     pixel_settings={k:v for k,v in settings.items() if k not in non_pixel}
                     expected_scenes=[{k:s.get(k,{}) for k in ('id','mode','targets','artwork_roles')} for s in template['scenes']]
                     for source in paths:
@@ -769,10 +848,32 @@ class Service:
         with target.open('xb') as stream:stream.write(source.read_bytes())
         return {'path':str(target)}
 
-    def batch(self, ids, input_folder, output_folder, settings, limit=0, resume=None, scene_selection=None, *, nas=None, cloud=None):
+    @staticmethod
+    def _merge_naming_overrides(settings, excluded_paths=None, name_overrides=None):
+        merged = copy.deepcopy(settings) if isinstance(settings, dict) else {}
+        if excluded_paths is not None:
+            from artwork_selection import checked_paths, path_key
+            extra = checked_paths(excluded_paths, '跳过印花')
+            existing = list(merged.get('skipped_artworks', []))
+            seen = {path_key(p) for p in existing}
+            for item in extra:
+                if path_key(item) not in seen:
+                    existing.append(item)
+                    seen.add(path_key(item))
+            merged['skipped_artworks'] = existing
+        if name_overrides is not None:
+            if not isinstance(name_overrides, dict):
+                raise ValueError('临时命名覆盖设置无效')
+            combined = dict(merged.get('name_overrides') or {})
+            combined.update(name_overrides)
+            merged['name_overrides'] = combined
+        return merged
+
+    def batch(self, ids, input_folder, output_folder, settings, limit=0, resume=None, scene_selection=None, *, nas=None, cloud=None, excluded_paths=None, name_overrides=None):
         with self.lock:
             self.idle_required()
-        plan = self.prepare_batch(ids, input_folder, output_folder, settings, limit, scene_selection, resume=resume, nas=nas, cloud=cloud)
+        plan = self.prepare_batch(ids, input_folder, output_folder, settings, limit, scene_selection, resume=resume, nas=nas, cloud=cloud,
+                                  excluded_paths=excluded_paths, name_overrides=name_overrides)
         if 'cloud' in plan:
             with self.lock:
                 self.idle_required()
@@ -795,7 +896,11 @@ class Service:
         from batch_preflight import run
         return run(self, data, DEFAULT_PLACEMENT)
 
-    def prepare_batch(self, ids, input_folder, output_folder, settings, limit=0, scene_selection=None, resume=None, *, nas=None, cloud=None, recorded_files=None):
+    def naming_preflight(self, data):
+        from batch_preflight import run_naming
+        return run_naming(self, data, DEFAULT_PLACEMENT)
+
+    def prepare_batch(self, ids, input_folder, output_folder, settings, limit=0, scene_selection=None, resume=None, *, nas=None, cloud=None, recorded_files=None, excluded_paths=None, name_overrides=None):
         from batch_preflight import select_scenes
         if nas is not None and cloud is not None:
             raise ValueError('每批只能选择一个导出位置')
@@ -813,7 +918,7 @@ class Service:
             scene_numbers.append(select_scenes(template, scene_selection))
             if not resume:
                 compatibility.require(template)
-        settings = engine.settings_checked(copy.deepcopy(settings))
+        settings = engine.settings_checked(self._merge_naming_overrides(settings, excluded_paths, name_overrides))
         if nas is not None or cloud is not None:
             settings['format'] = 'jpg'
         settings.pop('batch_scene_ids', None)
@@ -847,6 +952,10 @@ class Service:
         if settings.get('output_layout') == 'flat':
             from export_naming import plan_flat_outputs
             flat_plans = plan_flat_outputs(files, scene_numbers, settings, engine.safe_name, source)
+        elif nas is None and cloud is None and not resume and 'naming' in settings:
+            from export_naming import plan_outputs
+            for template_name, scenes in scene_numbers:
+                plan_outputs(files, len(scenes), settings, engine.safe_name, source, template_name)
         plan = dict(templates=templates, input=str(source), output=str(output), settings=settings, limit=limit,
                     files=[[path.relative_to(source).as_posix(), size, stamp] for path, size, stamp in files],
                     scene_selection=copy.deepcopy(scene_selection), scene_numbers=scene_numbers, flat_plans=flat_plans)

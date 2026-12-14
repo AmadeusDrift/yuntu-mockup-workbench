@@ -72,7 +72,8 @@ class TaskQueue:
             if existing:
                 return {key: existing[key] for key in ('id', 'exportId', 'partCount', 'cloudId') if key in existing}
         plan = service.prepare_batch(data['ids'], data['input'], data.get('output', ''), data['settings'],
-                                     data.get('limit', 0), data.get('scene_selection'), nas=data.get('nas'), cloud=data.get('cloud'))
+                                     data.get('limit', 0), data.get('scene_selection'), nas=data.get('nas'), cloud=data.get('cloud'),
+                                     excluded_paths=data.get('excluded_paths'), name_overrides=data.get('name_overrides'))
         return self.add_prepared(plan, ident, auto_start=data.get('auto_start') is True)
 
     def add_prepared(self, plan, ident, *, auto_start=False, contract=None):
