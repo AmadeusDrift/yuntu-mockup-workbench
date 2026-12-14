@@ -15,7 +15,7 @@ import engine
 import nas_export
 import server
 from artwork_sources import DEFAULT_JUNK_DIR_KEYWORDS, discover
-from export_naming import NamingConflictError, folder_rule_warning, plan_flat_outputs, plan_outputs
+from export_naming import NamingConflictError, cloud_sku_name, folder_rule_warning, plan_flat_outputs, plan_outputs
 from service import DEFAULTS, PREFERENCES_VERSION, Service
 
 
@@ -676,6 +676,179 @@ class NamingConflictGuardTests(unittest.TestCase):
                 exclude_junk_dirs=True, prefer_png_over_jpg=True,
             )
             self.assertEqual(inverted['selected'], [str((inv_dir / 'other.png').resolve())])
+
+    def test_round2_p1_resume_does_not_leak_transient_exclusions_to_preferences(self):
+        for output_layout in ('folders', 'flat'):
+            with self.subTest(output_layout=output_layout), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                source = root / 'input'
+                output = root / 'output'
+                a_dog = save_img(source / 'a' / 'dog.png', 'red')
+                b_dog = save_img(source / 'b' / 'dog.png', 'blue')
+                keep_skip = save_img(source / 'c' / 'permanent_skip.png', 'green')
+                app, _, _, _ = make_service_with_template(root)
+                self.addCleanup(app.nas.shutdown)
+
+                base_settings = dict(
+                    width=0, height=0, ppi=72, quality=95, fit='auto', format='jpg',
+                    input_layout='flat', input_exclude=[], output_layout=output_layout,
+                    skipped_artworks=[str(keep_skip)],
+                    naming=dict(folder='{name}', image='{scene:02}', start=1, auto_dedupe=False),
+                )
+                if output_layout == 'flat':
+                    base_settings['flat_naming'] = '{artwork}_{scene:02}'
+
+                # Seed preferences.json with persistent skipped_artworks=[keep_skip].
+                app.save_preferences(dict(input=str(source), output=str(output), settings=base_settings))
+
+                # Submit batch with temporary excluded_paths=[b_dog].
+                app.batch(
+                    ['tpl1'], str(source), str(output), base_settings,
+                    excluded_paths=[str(b_dog)],
+                )
+                task = wait_idle(app)
+                self.assertEqual(task['status'], 'done', task.get('error'))
+
+                prefs_after_first = json.loads((root / 'data' / 'preferences.json').read_text(encoding='utf-8'))
+                self.assertEqual(prefs_after_first['settings']['skipped_artworks'], [str(keep_skip.resolve())])
+
+                # Simulate interruption/partial output then resume from history.
+                entry = app.history[0]
+                batch_dir = Path(entry['path'])
+                jpgs = sorted(batch_dir.rglob('*.jpg'))
+                self.assertTrue(jpgs)
+                jpgs[0].unlink()
+
+                app.resume(entry['path'])
+                task2 = wait_idle(app)
+                self.assertEqual(task2['status'], 'done', task2.get('error'))
+                self.assertTrue(jpgs[0].is_file())
+
+                # Verify preferences.json on disk & after restart never leaked b_dog, while keep_skip remains intact.
+                prefs_after_resume = json.loads((root / 'data' / 'preferences.json').read_text(encoding='utf-8'))
+                self.assertEqual(prefs_after_resume['settings']['skipped_artworks'], [str(keep_skip.resolve())])
+                reopened = Service(root / 'data')
+                self.addCleanup(reopened.nas.shutdown)
+                self.assertEqual(reopened.preferences['settings']['skipped_artworks'], [str(keep_skip.resolve())])
+
+                # Next fresh batch without transient excluded_paths still sees a/dog + b/dog conflict (b/dog not dropped!).
+                pre_next = reopened.naming_preflight(dict(
+                    input=str(source), ids=['tpl1'], settings=reopened.preferences['settings'],
+                ))
+                self.assertFalse(pre_next['ok'])
+                self.assertEqual(len(pre_next['conflicts']), 1)
+                self.assertEqual(len(pre_next['conflicts'][0]['items']), 2)
+                self.assertEqual(str(a_dog.resolve()), pre_next['conflicts'][0]['items'][0]['path'])
+                self.assertEqual(str(b_dog.resolve()), pre_next['conflicts'][0]['items'][1]['path'])
+
+    def test_round2_p1_flat_missing_artwork_var_and_ancestor_and_limit_reverify(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            app, _, _, _ = make_service_with_template(root)
+            self.addCleanup(app.nas.shutdown)
+
+            # 1) Strict flat multi-artwork rule '{scene:02}' (lacks {artwork} and {index}) -> rule_level conflict.
+            s_flat = root / 'flat_scene_only'
+            save_img(s_flat / 'a.png', 'red')
+            save_img(s_flat / 'b.png', 'blue')
+            flat_settings = dict(
+                width=0, height=0, ppi=72, quality=95, fit='auto', format='jpg',
+                input_layout='flat', input_exclude=[], output_layout='flat', flat_naming='{scene:02}',
+                naming=dict(folder='{name}', image='{scene:02}', start=1, auto_dedupe=False),
+            )
+            pre = app.naming_preflight(dict(input=str(s_flat), ids=['tpl1'], settings=flat_settings))
+            self.assertFalse(pre['ok'])
+            self.assertEqual(len(pre['conflicts']), 1)
+            self.assertTrue(pre['conflicts'][0]['rule_level'])
+            self.assertEqual(pre['conflicts'][0]['reason_code'], 'missing_artwork_var')
+            self.assertIn('{artwork}', pre['conflicts'][0]['resolution_hint'])
+            # Even with manual name_overrides, rule still cannot distinguish artworks.
+            pre_ovr = app.naming_preflight(dict(
+                input=str(s_flat), ids=['tpl1'], settings=flat_settings,
+                name_overrides={str(s_flat / 'b.png'): 'b_renamed'},
+            ))
+            self.assertFalse(pre_ovr['ok'])
+            self.assertTrue(pre_ovr['conflicts'][0]['rule_level'])
+            self.assertEqual(pre_ovr['conflicts'][0]['reason_code'], 'missing_artwork_var')
+            # Excluding one of the 2 artworks leaves only 1 artwork -> resolves cleanly!
+            pre_one = app.naming_preflight(dict(
+                input=str(s_flat), ids=['tpl1'], settings=flat_settings,
+                excluded_paths=[str(s_flat / 'b.png')],
+            ))
+            self.assertTrue(pre_one['ok'])
+
+            # 2) Strict folders ancestor_collision (Style.png + Style/cat.png) -> resolves when root Style.png is renamed.
+            s_anc = root / 'anc_input'
+            f_root = save_img(s_anc / 'Style.png', 'red')
+            save_img(s_anc / 'Style' / 'cat.png', 'blue')
+            anc_settings = dict(
+                width=0, height=0, ppi=72, quality=95, fit='auto', format='jpg',
+                input_layout='folders', input_exclude=[], output_layout='folders',
+                naming=dict(folder='{name}', image='{scene:02}', start=1, auto_dedupe=False),
+            )
+            pre_anc = app.naming_preflight(dict(input=str(s_anc), ids=['tpl1'], settings=anc_settings))
+            self.assertFalse(pre_anc['ok'])
+            self.assertEqual(pre_anc['conflicts'][0]['reason_code'], 'ancestor_collision')
+            pre_anc_ok = app.naming_preflight(dict(
+                input=str(s_anc), ids=['tpl1'], settings=anc_settings,
+                name_overrides={str(f_root): 'Style_2'},
+            ))
+            self.assertTrue(pre_anc_ok['ok'])
+
+            # 3) limit=2 server re-verify surfaces newly slid-in c/sun.png override collision.
+            s_lim = root / 'lim_input'
+            f_a = save_img(s_lim / 'a' / 'dog.png', 'red')
+            f_b = save_img(s_lim / 'b' / 'dog.png', 'blue')
+            f_c = save_img(s_lim / 'c' / 'sun.png', 'green')
+            lim_settings = dict(
+                width=0, height=0, ppi=72, quality=95, fit='auto', format='jpg',
+                input_layout='flat', input_exclude=[], output_layout='folders',
+                naming=dict(folder='{name}', image='{scene:02}', start=1, auto_dedupe=False),
+            )
+            pre_lim = app.naming_preflight(dict(
+                input=str(s_lim), ids=['tpl1'], settings=lim_settings, limit=2,
+                excluded_paths=[str(f_b)], name_overrides={str(f_a): 'sun'},
+            ))
+            self.assertFalse(pre_lim['ok'])
+            self.assertEqual(len(pre_lim['conflicts']), 1)
+            self.assertEqual(pre_lim['conflicts'][0]['reason_code'], 'override_collision')
+            paths_in_conflict = {it['path'] for it in pre_lim['conflicts'][0]['items']}
+            self.assertEqual(paths_in_conflict, {str(f_a.resolve()), str(f_c.resolve())})
+
+    def test_round2_p2_cloud_folders_long_sku_100_char_parity_folders_and_flat(self):
+        import nas_protocol as smb
+
+        for output_layout in ('folders', 'flat'):
+            with self.subTest(output_layout=output_layout), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                source = root / 'input'
+                output = root / 'output'
+                stem_a = 'a' * 93 + '_1'  # 95 chars; Style- + 95 = 101 chars
+                stem_b = 'a' * 93 + '_2'  # 95 chars; shares first 93 chars, distinct hash!
+                save_img(source / 'Style' / f'{stem_a}.png', 'red')
+                save_img(source / 'Style' / f'{stem_b}.png', 'blue')
+                app, _, _, _ = make_service_with_template(root)
+                self.addCleanup(app.nas.shutdown)
+
+                settings = dict(
+                    width=0, height=0, ppi=72, quality=95, fit='auto', format='jpg',
+                    input_layout='folders', input_exclude=[], output_layout=output_layout,
+                    naming=dict(folder='{name}', image='{scene:02}', start=1, auto_dedupe=False),
+                )
+                pre = app.naming_preflight(dict(input=str(source), ids=['tpl1'], settings=settings, cloud={}))
+                self.assertTrue(pre['ok'], pre)
+                self.assertEqual(pre['conflicts'], [])
+
+                plan = app.prepare_batch(['tpl1'], str(source), str(output), settings, cloud={})
+                skus = sorted({row['sku'] for row in plan['cloud']['rows']})
+                expected_a = cloud_sku_name(f'Style/{stem_a}', sku_mode='dash', max_len=100)
+                expected_b = cloud_sku_name(f'Style/{stem_b}', sku_mode='dash', max_len=100)
+                self.assertNotEqual(expected_a, expected_b)
+                self.assertEqual(skus, sorted([expected_a, expected_b]))
+                for sku in skus:
+                    self.assertLessEqual(smb.length(sku), 100)
+                    self.assertEqual(smb.component(sku, 100), sku)
+                self.assertEqual(sorted(pre['occupied_skus']), sorted([expected_a.casefold(), expected_b.casefold()]))
 
 
 if __name__ == '__main__':

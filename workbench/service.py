@@ -927,6 +927,11 @@ class Service:
             scene_numbers.append(select_scenes(template, scene_selection))
             if not resume:
                 compatibility.require(template)
+        has_base_skipped = isinstance(settings, dict) and 'skipped_artworks' in settings
+        base_skipped_artworks = None
+        if excluded_paths and has_base_skipped:
+            from artwork_selection import checked_paths
+            base_skipped_artworks = checked_paths(settings.get('skipped_artworks'), '跳过印花')
         settings = engine.settings_checked(self._merge_naming_overrides(settings, excluded_paths, name_overrides))
         if nas is not None or cloud is not None:
             settings['format'] = 'jpg'
@@ -968,7 +973,9 @@ class Service:
         plan = dict(templates=templates, input=str(source), output=str(output), settings=settings, limit=limit,
                     files=[[path.relative_to(source).as_posix(), size, stamp] for path, size, stamp in files],
                     scene_selection=copy.deepcopy(scene_selection), scene_numbers=scene_numbers, flat_plans=flat_plans,
-                    has_transient_exclusions=bool(excluded_paths))
+                    has_transient_exclusions=bool(excluded_paths),
+                    had_base_skipped_key=has_base_skipped,
+                    base_skipped_artworks=base_skipped_artworks)
         if nas is not None:
             if isinstance(nas, dict) and 'groupByProduct' not in nas:
                 grouped = self.nas.preferences.get('groupedOperators', [])
@@ -1076,16 +1083,19 @@ class Service:
                 with self.cache.use(manifest):
                     hashes.append(hashlib.sha256(manifest.read_bytes()).hexdigest())
         if self.control.stop.is_set():return
-        if not queue_id and not failed_only:
+        if not queue_id and not failed_only and not resume and not prior:
             with self.lock:
                 persisted_settings = copy.deepcopy(settings)
                 persisted_settings.pop('name_overrides', None)
                 if plan.get('has_transient_exclusions'):
-                    prev_skipped = self.preferences.get('settings', {}).get('skipped_artworks')
-                    if prev_skipped is None:
-                        persisted_settings.pop('skipped_artworks', None)
+                    if plan.get('had_base_skipped_key'):
+                        persisted_settings['skipped_artworks'] = copy.deepcopy(plan.get('base_skipped_artworks') or [])
                     else:
-                        persisted_settings['skipped_artworks'] = copy.deepcopy(prev_skipped)
+                        prev_skipped = self.preferences.get('settings', {}).get('skipped_artworks')
+                        if prev_skipped is None:
+                            persisted_settings.pop('skipped_artworks', None)
+                        else:
+                            persisted_settings['skipped_artworks'] = copy.deepcopy(prev_skipped)
                 self.preferences.update(input=str(input_folder), output=str(output), settings=persisted_settings, limit=limit,
                                         preferences_version=PREFERENCES_VERSION)
                 self.save('preferences.json', self.preferences)

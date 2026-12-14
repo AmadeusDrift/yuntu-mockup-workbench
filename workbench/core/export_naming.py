@@ -51,12 +51,42 @@ def _ancestors(folded_path):
     return ['/'.join(components[:i]) for i in range(1, len(components))]
 
 
-def _sku_for_folder(folder, sku_mode):
+def _utf16_len(value):
+    return len(value.encode('utf-16-le')) // 2
+
+
+def _truncate_utf16(value, max_units):
+    if _utf16_len(value) <= max_units:
+        return value
+    out = []
+    used = 0
+    for ch in value:
+        w = len(ch.encode('utf-16-le')) // 2
+        if used + w > max_units:
+            break
+        out.append(ch)
+        used += w
+    return ''.join(out)
+
+
+def cloud_sku_name(folder, *, sku_mode='dash', max_len=100):
+    """Normalize a planned product folder into a safe cloud/NAS SKU within max_len UTF-16 units."""
     if sku_mode == 'dash':
-        return folder.replace('/', '-')[:100]
-    if sku_mode == 'top':
-        return folder.split('/')[0][:100]
-    return None
+        raw = folder.replace('/', '-')
+    elif sku_mode == 'top':
+        raw = folder.split('/')[0]
+    else:
+        return None
+    if _utf16_len(raw) <= max_len:
+        return raw
+    digest = '_' + hashlib.sha256(raw.encode('utf-8')).hexdigest()[:6]
+    max_prefix = max(1, max_len - _utf16_len(digest))
+    prefix = _truncate_utf16(raw, max_prefix).rstrip(' .') or _truncate_utf16(raw, max_prefix)
+    return prefix + digest
+
+
+def _sku_for_folder(folder, sku_mode):
+    return cloud_sku_name(folder, sku_mode=sku_mode, max_len=100)
 
 
 def _dedupe_segment(segment, number, safe_name, *, max_len=100):
@@ -176,6 +206,11 @@ def plan_flat_outputs(files, templates, settings, safe_name, source_root, *, rep
     from artwork_sources import source_key
 
     pattern = settings.get('flat_naming')
+    pattern_fields = (
+        {field for _, field, _, _ in Formatter().parse(pattern) if field is not None}
+        if pattern else {'index'}
+    )
+    flat_distinguishes_artwork = ('artwork' in pattern_fields) or ('index' in pattern_fields)
     auto_dedupe = bool(settings.get('naming', {}).get('auto_dedupe', False))
     overrides = _normalize_overrides(settings.get('name_overrides'))
     ext = '.' + settings['format']
@@ -253,19 +288,97 @@ def plan_flat_outputs(files, templates, settings, safe_name, source_root, *, rep
             normal_hit = normal_owner.get(folded) if folded in normal_reserved else None
             override_hit = first_override_owner.get(folded) if folded in assigned_override else None
             if normal_hit is not None and normal_hit['rel_key'] != rel_key:
-                gkey = ('override', entry['artwork'].casefold())
-                add_group_member(
-                    conflict_groups_map, gkey, entry['artwork'],
-                    'override_collision', '手动改名冲突', [normal_hit, entry],
-                )
-                resolved_name = entry['name']
+                if not flat_distinguishes_artwork:
+                    rc = 'missing_artwork_var'
+                    rl = '文件规则缺少 {artwork} 或 {index} 变量'
+                    hint = '多图平铺输出请在文件命名规则中加入 {artwork} 或 {index}（当前规则无法区分不同印花，修改单图名无效）'
+                    if auto_dedupe:
+                        cursor_key = entry['stem'].casefold()
+                        n = dedupe_cursors.get(cursor_key, 2)
+                        cand_name = None
+                        for _ in range(max_suffix_tries):
+                            cand_stem = _dedupe_segment(entry['stem'], n, safe_name, max_len=100 - len(ext))
+                            cand = cand_stem + ext
+                            cand_folded = cand.casefold()
+                            n += 1
+                            if cand_folded not in reserved and cand_folded not in assigned_all:
+                                cand_name = cand
+                                break
+                        dedupe_cursors[cursor_key] = n
+                        if cand_name is None:
+                            digest = hashlib.sha256(f'{entry["name"]}:{len(assigned_all)}'.encode('utf-8')).hexdigest()[:6]
+                            cand_name = _dedupe_segment(entry['stem'], digest, safe_name, max_len=100 - len(ext)) + ext
+                        resolved_name = cand_name
+                        auto_renamed.append(dict(
+                            path=str(entry['path'].resolve()),
+                            rel_path=rel_key,
+                            name=entry['path'].name,
+                            ext=entry['path'].suffix.lower(),
+                            size=entry['size'],
+                            original_name=entry['name'],
+                            resolved_name=resolved_name,
+                            reason_code=rc,
+                            reason_label=rl,
+                        ))
+                        add_group_member(dedupe_groups_map, ('rule', rc), pattern, rc, rl, [normal_hit, entry], rule_level=True, resolution_hint=hint)
+                    else:
+                        add_group_member(conflict_groups_map, ('rule', rc), pattern, rc, rl, [normal_hit, entry], rule_level=True, resolution_hint=hint)
+                        if hint not in rule_conflict_messages:
+                            rule_conflict_messages.append(hint)
+                        resolved_name = entry['name']
+                else:
+                    gkey = ('override', entry['artwork'].casefold())
+                    add_group_member(
+                        conflict_groups_map, gkey, entry['artwork'],
+                        'override_collision', '手动改名冲突', [normal_hit, entry],
+                    )
+                    resolved_name = entry['name']
             elif override_hit is not None and override_hit['rel_key'] != rel_key:
-                gkey = ('override', entry['artwork'].casefold())
-                add_group_member(
-                    conflict_groups_map, gkey, entry['artwork'],
-                    'override_collision', '手动改名冲突', [override_hit, entry],
-                )
-                resolved_name = entry['name']
+                if not flat_distinguishes_artwork:
+                    rc = 'missing_artwork_var'
+                    rl = '文件规则缺少 {artwork} 或 {index} 变量'
+                    hint = '多图平铺输出请在文件命名规则中加入 {artwork} 或 {index}（当前规则无法区分不同印花，修改单图名无效）'
+                    if auto_dedupe:
+                        cursor_key = entry['stem'].casefold()
+                        n = dedupe_cursors.get(cursor_key, 2)
+                        cand_name = None
+                        for _ in range(max_suffix_tries):
+                            cand_stem = _dedupe_segment(entry['stem'], n, safe_name, max_len=100 - len(ext))
+                            cand = cand_stem + ext
+                            cand_folded = cand.casefold()
+                            n += 1
+                            if cand_folded not in reserved and cand_folded not in assigned_all:
+                                cand_name = cand
+                                break
+                        dedupe_cursors[cursor_key] = n
+                        if cand_name is None:
+                            digest = hashlib.sha256(f'{entry["name"]}:{len(assigned_all)}'.encode('utf-8')).hexdigest()[:6]
+                            cand_name = _dedupe_segment(entry['stem'], digest, safe_name, max_len=100 - len(ext)) + ext
+                        resolved_name = cand_name
+                        auto_renamed.append(dict(
+                            path=str(entry['path'].resolve()),
+                            rel_path=rel_key,
+                            name=entry['path'].name,
+                            ext=entry['path'].suffix.lower(),
+                            size=entry['size'],
+                            original_name=entry['name'],
+                            resolved_name=resolved_name,
+                            reason_code=rc,
+                            reason_label=rl,
+                        ))
+                        add_group_member(dedupe_groups_map, ('rule', rc), pattern, rc, rl, [override_hit, entry], rule_level=True, resolution_hint=hint)
+                    else:
+                        add_group_member(conflict_groups_map, ('rule', rc), pattern, rc, rl, [override_hit, entry], rule_level=True, resolution_hint=hint)
+                        if hint not in rule_conflict_messages:
+                            rule_conflict_messages.append(hint)
+                        resolved_name = entry['name']
+                else:
+                    gkey = ('override', entry['artwork'].casefold())
+                    add_group_member(
+                        conflict_groups_map, gkey, entry['artwork'],
+                        'override_collision', '手动改名冲突', [override_hit, entry],
+                    )
+                    resolved_name = entry['name']
             elif override_hit is not None and override_hit['rel_key'] == rel_key:
                 # Same overridden artwork colliding across multiple scenes/templates -> rule-level conflict!
                 same_tpl = override_hit['t_idx'] == t_idx
@@ -321,11 +434,22 @@ def plan_flat_outputs(files, templates, settings, safe_name, source_root, *, rep
                 same_source = anchor['rel_key'] == rel_key
                 same_tpl = anchor['t_idx'] == t_idx
                 if same_source:
+                    is_rule_level = True
                     rc = 'missing_scene_var' if same_tpl else 'missing_template_var'
                     rl = '文件规则缺少 {scene} 变量' if same_tpl else '文件规则缺少 {template} 变量'
                     hint = ('多场景平铺输出请在文件命名规则中加入 {scene:02}（当前规则无法区分同一印花的多个场景）'
                             if same_tpl else '多模板平铺输出请在文件命名规则中加入 {template} 或 {index}')
+                    gkey = ('rule', rc, rel_key)
+                    target_name = anchor['artwork']
+                elif not flat_distinguishes_artwork:
+                    is_rule_level = True
+                    rc = 'missing_artwork_var'
+                    rl = '文件规则缺少 {artwork} 或 {index} 变量'
+                    hint = '多图平铺输出请在文件命名规则中加入 {artwork} 或 {index}（当前规则无法区分不同印花，修改单图名无效）'
+                    gkey = ('rule', rc)
+                    target_name = pattern
                 else:
+                    is_rule_level = False
                     parents = {os.path.normcase(str(anchor['path'].parent)), os.path.normcase(str(entry['path'].parent))}
                     stems = {anchor['path'].stem.casefold(), entry['path'].stem.casefold()}
                     if len(parents) == 1 and len(stems) == 1:
@@ -335,6 +459,8 @@ def plan_flat_outputs(files, templates, settings, safe_name, source_root, *, rep
                     else:
                         rc, rl = 'same_name', '导出图片重名'
                     hint = ''
+                    gkey = ('art', anchor['artwork'].casefold())
+                    target_name = anchor['artwork']
 
                 if auto_dedupe:
                     cursor_key = entry['stem'].casefold()
@@ -364,13 +490,11 @@ def plan_flat_outputs(files, templates, settings, safe_name, source_root, *, rep
                         reason_code=rc,
                         reason_label=rl,
                     ))
-                    gkey = ('rule', rc, rel_key) if same_source else ('art', anchor['artwork'].casefold())
-                    add_group_member(dedupe_groups_map, gkey, anchor['artwork'], rc, rl, [anchor, entry], rule_level=same_source, resolution_hint=hint)
+                    add_group_member(dedupe_groups_map, gkey, target_name, rc, rl, [anchor, entry], rule_level=is_rule_level, resolution_hint=hint)
                 else:
                     resolved_name = entry['name']
-                    gkey = ('rule', rc, rel_key) if same_source else ('art', anchor['artwork'].casefold())
-                    add_group_member(conflict_groups_map, gkey, anchor['artwork'], rc, rl, [anchor, entry], rule_level=same_source, resolution_hint=hint)
-                    if same_source and hint not in rule_conflict_messages:
+                    add_group_member(conflict_groups_map, gkey, target_name, rc, rl, [anchor, entry], rule_level=is_rule_level, resolution_hint=hint)
+                    if is_rule_level and hint not in rule_conflict_messages:
                         rule_conflict_messages.append(hint)
 
         entry['resolved_name'] = resolved_name

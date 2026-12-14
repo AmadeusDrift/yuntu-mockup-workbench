@@ -21,7 +21,7 @@ import nas_cleanup
 import nas_group
 from nas_spool import Ledger
 from nas_stream import RenderUploads
-from export_naming import NamingConflictError, plan_outputs
+from export_naming import NamingConflictError, cloud_sku_name, plan_outputs
 
 
 class Stopped(Exception):
@@ -91,7 +91,8 @@ def product_rows(plan, files, *, cloud=False, local_layout=False):
                                     sku_mode='dash' if (cloud and local_layout) else None)
         template_skus = set()
         for source, product in product_plan.items():
-            sku = smb.component(product['folder'].replace('/', '-') if local_layout else product['folder'].split('/')[0], 100)
+            raw_sku = cloud_sku_name(product['folder'], sku_mode='dash' if local_layout else 'top', max_len=100)
+            sku = smb.component(raw_sku, 100)
             qualifier = ''
             if cloud and len(plan['templates']) > 1 and (local_layout or not numbered_skus):
                 qualifier = f'{index+1:02}-{engine.safe_name(template_name)}'
