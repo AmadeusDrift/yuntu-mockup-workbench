@@ -578,7 +578,7 @@ def matches_identity(saved, current, records):
         for before, after in zip(original, latest))
 
 
-def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=None,control=None,progress=lambda *args:None,workers=None,flat_output=None,input_files=None,on_product=None,explicit_output=None,failed_only=False):
+def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=None,control=None,progress=lambda *args:None,workers=None,flat_output=None,input_files=None,on_product=None,explicit_output=None,failed_only=False,sku_mode=None):
     start=time.perf_counter()
     explicit_workers = workers is not None
     if explicit_workers and (isinstance(workers,bool) or not isinstance(workers,int) or workers < 1 or workers > 4):
@@ -607,7 +607,8 @@ def run_batch(api,manifest,input_folder,output_folder,settings,limit=0,resume=No
             files = input_files if input_files is not None else batch_inputs(api, source, settings, limit)
         plans = (explicit_output['plans'] if explicit_output else
                  plan_outputs(files, len(template_data['scenes']), settings, api.safe_name, source_root=source,
-                              template_name=settings.get('batch_template_name', Path(manifest).stem)))
+                              template_name=settings.get('batch_template_name', Path(manifest).stem),
+                              sku_mode=sku_mode))
         output = None
         schema = 'custom_patterns_v2' if 'naming' in settings else 'source_sequence_v1'
     def input_key(path):

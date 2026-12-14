@@ -21,7 +21,7 @@ import nas_cleanup
 import nas_group
 from nas_spool import Ledger
 from nas_stream import RenderUploads
-from export_naming import plan_outputs
+from export_naming import NamingConflictError, plan_outputs
 
 
 class Stopped(Exception):
@@ -87,7 +87,8 @@ def product_rows(plan, files, *, cloud=False, local_layout=False):
             naming_settings = dict(settings, naming=dict(settings.get('naming', {}), image='{scene:02}'))
         product_plan = plan_outputs(files, len(scenes), naming_settings, engine.safe_name, root,
                                     template_name, index_offset=index_offset,
-                                    context='cloud_flat' if (cloud and flat) else None)
+                                    context='cloud_flat' if (cloud and flat) else None,
+                                    sku_mode='dash' if (cloud and local_layout) else None)
         template_skus = set()
         for source, product in product_plan.items():
             sku = smb.component(product['folder'].replace('/', '-') if local_layout else product['folder'].split('/')[0], 100)
@@ -105,8 +106,8 @@ def product_rows(plan, files, *, cloud=False, local_layout=False):
                 position = (sku.lower(), slot)
                 origin = f'{template_name} / {source}'
                 if position in occupied:
-                    raise ValueError(f'{sku} 的图位 {slot} 重复：{occupied[position]}、{origin}。'
-                                     '需要同时导出时，请将产品命名改为顺序编号。')
+                    raise NamingConflictError(f'{sku} 的图位 {slot} 重复：{occupied[position]}、{origin}。'
+                                              '需要同时导出时，请将产品命名改为顺序编号。')
                 if relative.lower() in paths:
                     raise ValueError('本批 NAS 图片路径重复：' + relative)
                 occupied[position] = origin

@@ -432,6 +432,251 @@ class NamingConflictGuardTests(unittest.TestCase):
             self.assertIs(reopened.preferences['settings']['prefer_png_over_jpg'], False)
             self.assertIs(reopened.preferences['settings']['naming']['auto_dedupe'], False)
 
+    def test_p0_folders_ancestor_conflict_no_infinite_loop_and_no_keyerror(self):
+        with tempfile.TemporaryDirectory() as td:
+            source = Path(td)
+            f_root1 = save_img(source / 'Style.png', 'red')
+            f_root2 = save_img(source / 'Style.tif', 'yellow')
+            f_sub1 = save_img(source / 'Style' / 'cat.png', 'blue')
+            f_sub2 = save_img(source / 'Style' / 'cat.tif', 'green')
+
+            # Repro A: auto_dedupe=True with Style.png + Style/cat.png + Style/cat.tif must finish fast with unique folders.
+            auto_settings = dict(
+                format='jpg', input_layout='folders',
+                naming=dict(folder='{name}', image='{scene:02}', start=1, auto_dedupe=True),
+            )
+            t0 = time.perf_counter()
+            report = {}
+            plans = plan_outputs([(f_root1, 10, 0), (f_sub1, 10, 0), (f_sub2, 10, 0)], 2, auto_settings, engine.safe_name, source, report=report)
+            elapsed = time.perf_counter() - t0
+            self.assertLess(elapsed, 1.0)
+            folders = [p['folder'].casefold() for p in plans.values()]
+            self.assertEqual(len(set(folders)), 3)
+            # Ensure no assigned folder is an ancestor of another assigned folder.
+            for f in folders:
+                parts = f.split('/')
+                for i in range(1, len(parts)):
+                    self.assertNotIn('/'.join(parts[:i]), folders)
+            self.assertEqual(report['conflicts'], [])
+            self.assertEqual(len(report['auto_renamed']), 2)
+
+            # Repro B: strict mode (auto_dedupe=False) with Style/cat.png + Style.png + Style.tif must NOT KeyError('style').
+            strict_settings = dict(
+                format='jpg', input_layout='folders',
+                naming=dict(folder='{name}', image='{scene:02}', start=1, auto_dedupe=False),
+            )
+            with self.assertRaises(NamingConflictError) as ctx:
+                plan_outputs([(f_sub1, 10, 0), (f_root1, 10, 0), (f_root2, 10, 0)], 2, strict_settings, engine.safe_name, source)
+            self.assertEqual(len(ctx.exception.conflicts), 1)
+            self.assertEqual(len(ctx.exception.conflicts[0]['items']), 3)
+
+    def test_p1_manual_override_never_hijacks_innocent_normal_image_or_pollutes_preferences(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / 'input'
+            output = root / 'output'
+            output.mkdir()
+            f_a = save_img(source / 'a' / 'dog.png', 'red')
+            f_b = save_img(source / 'b' / 'dog.png', 'blue')
+            f_c = save_img(source / 'c' / 'sun.png', 'green')
+
+            app, _, _, _ = make_service_with_template(root)
+            self.addCleanup(app.nas.shutdown)
+            auto_settings = dict(
+                width=0, height=0, ppi=72, quality=95, fit='auto', format='png',
+                input_layout='flat', input_exclude=[],
+                naming=dict(folder='{name}', image='{scene:02}', start=1, auto_dedupe=True),
+            )
+
+            # Manual override a/dog -> 'sun' collides with innocent normal image c/sun -> MUST be rejected even with auto_dedupe=True!
+            pre = app.naming_preflight(dict(
+                input=str(source), ids=['tpl1'], settings=auto_settings,
+                name_overrides={str(f_a): 'sun'},
+            ))
+            self.assertFalse(pre['ok'])
+            self.assertEqual(len(pre['conflicts']), 1)
+            self.assertEqual(pre['conflicts'][0]['reason_code'], 'override_collision')
+            with self.assertRaises(NamingConflictError):
+                app.batch(['tpl1'], source, output, auto_settings, name_overrides={str(f_a): 'sun'})
+
+            # Same check with limit=2 when a/dog and c/sun are the 2 included files (b/dog excluded).
+            pre_lim = app.naming_preflight(dict(
+                input=str(source), ids=['tpl1'], settings=auto_settings, limit=2,
+                excluded_paths=[str(f_b)], name_overrides={str(f_a): 'sun'},
+            ))
+            self.assertFalse(pre_lim['ok'])
+            self.assertEqual(pre_lim['conflicts'][0]['reason_code'], 'override_collision')
+
+            # Valid override + temporary excluded_path run batch WITHOUT polluting preferences.json!
+            app.save_preferences(dict(input=str(source), output=str(output), settings=dict(auto_settings, name_overrides={str(f_a): 'should_strip'})))
+            self.assertNotIn('name_overrides', app.preferences['settings'])
+            app.batch(
+                ['tpl1'], source, output, auto_settings,
+                excluded_paths=[str(f_b)], name_overrides={str(f_a): 'dog_custom'},
+            )
+            task = wait_idle(app)
+            self.assertEqual(task['status'], 'done', task['error'])
+            reopened = Service(root / 'data')
+            self.addCleanup(reopened.nas.shutdown)
+            self.assertNotIn('name_overrides', reopened.preferences['settings'])
+            self.assertNotIn(str(f_b), reopened.preferences['settings'].get('skipped_artworks', []))
+
+    def test_p1_unified_preflight_for_local_flat_and_cloud_sku_normalization(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / 'input'
+            output = root / 'output'
+            output.mkdir()
+            save_img(source / 'a' / 'dog.png', 'red')
+            save_img(source / 'b' / 'dog.png', 'blue')
+
+            app, _, _, _ = make_service_with_template(root)
+            self.addCleanup(app.nas.shutdown)
+
+            # 1) local + flat with default sequential numbering (1.jpg..4.jpg) has NO conflict even in strict mode!
+            local_flat_seq = dict(
+                width=0, height=0, ppi=72, quality=95, fit='auto', format='jpg',
+                input_layout='flat', input_exclude=[], output_layout='flat',
+                naming=dict(folder='{name}', image='{scene:02}', start=1, auto_dedupe=False),
+            )
+            pre_seq = app.naming_preflight(dict(input=str(source), ids=['tpl1'], settings=local_flat_seq))
+            self.assertTrue(pre_seq['ok'], pre_seq)
+            self.assertEqual(pre_seq['conflicts'], [])
+
+            # 2) local + flat with custom {artwork}_{scene:02} and auto_dedupe=True returns flat_auto_renamed!
+            local_flat_auto = dict(
+                local_flat_seq, flat_naming='{artwork}_{scene:02}',
+                naming=dict(folder='{name}', image='{scene:02}', start=1, auto_dedupe=True),
+            )
+            pre_flat_auto = app.naming_preflight(dict(input=str(source), ids=['tpl1'], settings=local_flat_auto))
+            self.assertTrue(pre_flat_auto['ok'])
+            self.assertEqual(len(pre_flat_auto['flat_auto_renamed']), 2)
+            self.assertEqual(len(pre_flat_auto['auto_renamed']), 2)
+
+            # 3) folders + persistent cloud with A/B.png and A-B.png: unified cloud SKU collision detection & auto-dedupe!
+            sku_source = root / 'sku_input'
+            save_img(sku_source / 'A' / 'B.png', 'red')
+            save_img(sku_source / 'A-B.png', 'blue')
+            cloud_strict = dict(
+                width=0, height=0, ppi=72, quality=95, fit='auto', format='jpg',
+                input_layout='folders', input_exclude=[],
+                naming=dict(folder='{name}', image='{scene:02}', start=1, auto_dedupe=False),
+            )
+            pre_sku = app.naming_preflight(dict(
+                input=str(sku_source), ids=['tpl1'], settings=cloud_strict, cloud={'product': 'demo'},
+            ))
+            self.assertFalse(pre_sku['ok'])
+            self.assertEqual(len(pre_sku['conflicts']), 1)
+            self.assertEqual(pre_sku['conflicts'][0]['reason_code'], 'cloud_sku_collision')
+            with self.assertRaises(NamingConflictError):
+                app.prepare_batch(['tpl1'], sku_source, output, cloud_strict, cloud={'product': 'demo'})
+
+            # With auto_dedupe=True, persistent cloud prepare_batch resolves A/B vs A-B into unique SKUs!
+            cloud_auto = dict(cloud_strict, naming=dict(folder='{name}', image='{scene:02}', start=1, auto_dedupe=True))
+            plan = app.prepare_batch(['tpl1'], sku_source, output, cloud_auto, cloud={'product': 'demo'})
+            skus = {row['sku'] for row in plan['cloud']['rows']}
+            self.assertEqual(skus, {'A-B', 'A-B_2'})
+
+    def test_p1_strict_flat_missing_scene_rule_conflict_and_clean_artwork_base_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / 'input'
+            f_single = save_img(source / 'dog.png', 'red')
+            app, _, _, _ = make_service_with_template(root)
+            self.addCleanup(app.nas.shutdown)
+
+            # Single image + 2 scenes + flat_naming='{artwork}' (missing {scene}) -> rule_level conflict!
+            bad_flat = dict(
+                width=0, height=0, ppi=72, quality=95, fit='auto', format='jpg',
+                input_layout='flat', input_exclude=[], output_layout='flat', flat_naming='{artwork}',
+                naming=dict(folder='{name}', image='{scene:02}', start=1, auto_dedupe=False),
+            )
+            pre = app.naming_preflight(dict(input=str(source), ids=['tpl1'], settings=bad_flat))
+            self.assertFalse(pre['ok'])
+            self.assertEqual(len(pre['conflicts']), 1)
+            self.assertTrue(pre['conflicts'][0]['rule_level'])
+            self.assertEqual(pre['conflicts'][0]['reason_code'], 'missing_scene_var')
+            self.assertIn('{scene:02}', pre['conflicts'][0]['resolution_hint'])
+            with self.assertRaisesRegex(NamingConflictError, 'scene:02'):
+                plan_flat_outputs([(f_single, 10, 0)], [('DemoTpl', [1, 2])], bad_flat, engine.safe_name, source)
+
+            # Multi-scene artwork collision uses clean editable_name='dog' (never 'dog_02.jpg').
+            source2 = root / 'input2'
+            f1 = save_img(source2 / 'd1' / 'dog.png', 'red')
+            f2 = save_img(source2 / 'd2' / 'dog.png', 'blue')
+            flat_with_scene = dict(bad_flat, flat_naming='{artwork}_{scene:02}')
+            pre2 = app.naming_preflight(dict(input=str(source2), ids=['tpl1'], settings=flat_with_scene))
+            self.assertFalse(pre2['ok'])
+            self.assertEqual(len(pre2['conflicts']), 1)
+            self.assertFalse(pre2['conflicts'][0]['rule_level'])
+            self.assertEqual([it['editable_name'] for it in pre2['conflicts'][0]['items']], ['dog', 'dog'])
+            plans = plan_flat_outputs(
+                [(f1, 10, 0), (f2, 10, 0)], [('DemoTpl', [1, 2])],
+                dict(flat_with_scene, name_overrides={str(f2): 'dog_2'}), engine.safe_name, source2,
+            )
+            self.assertEqual(plans[0]['d1/dog.png']['files'], ['dog_01.jpg', 'dog_02.jpg'])
+            self.assertEqual(plans[0]['d2/dog.png']['files'], ['dog_2_01.jpg', 'dog_2_02.jpg'])
+
+    def test_p2_performance_long_flat_names_true_counts_overview_invert_and_constant_rule_suggestion(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1) O(N) performance for 1000 items under constant folder rule + suggest_grouped_layout=False!
+            fake_files = [(root / f'sub{i % 5}' / f'art_{i}.png', 100, 0) for i in range(1000)]
+            const_settings = dict(
+                format='jpg', input_layout='flat',
+                naming=dict(folder='固定款', image='{scene:02}', start=1, auto_dedupe=True),
+            )
+            t0 = time.perf_counter()
+            report = {}
+            plans = plan_outputs(fake_files, 2, const_settings, engine.safe_name, root, report=report)
+            self.assertLess(time.perf_counter() - t0, 1.5)
+            self.assertEqual(len(plans), 1000)
+            self.assertFalse(report['suggest_grouped_layout'])
+
+            # 2) Flat mode long stem (>100 chars) safely hash-truncated without collision.
+            long_a = root / ('x' * 110 + '_alpha.png')
+            long_b = root / ('x' * 110 + '_beta.png')
+            flat_plans = plan_flat_outputs(
+                [(long_a, 10, 0), (long_b, 10, 0)], [('Tpl', [1])],
+                dict(format='jpg', output_layout='flat', flat_naming='{artwork}_{scene:02}'),
+                engine.safe_name, root,
+            )
+            names = [p['files'][0] for p in flat_plans[0].values()]
+            self.assertEqual(len(set(names)), 2)
+            self.assertTrue(all(len(n) <= 100 for n in names))
+
+            # 3) True total count (205 > 200 cap) & overview invert respects junk dir + prefer_png!
+            dup_dir = root / 'many_dups'
+            dup_dir.mkdir()
+            img_bytes_png = root / '_tpl.png'
+            img_bytes_jpg = root / '_tpl.jpg'
+            save_img(img_bytes_png, 'red', (4, 4))
+            save_img(img_bytes_jpg, 'blue', (4, 4))
+            png_raw = img_bytes_png.read_bytes()
+            jpg_raw = img_bytes_jpg.read_bytes()
+            for i in range(205):
+                (dup_dir / f'item_{i:03d}.png').write_bytes(png_raw)
+                (dup_dir / f'item_{i:03d}.jpg').write_bytes(jpg_raw)
+            (dup_dir / '参考').mkdir()
+            (dup_dir / '参考' / 'junk.png').write_bytes(png_raw)
+
+            app = Service(root / 'data')
+            self.addCleanup(app.nas.shutdown)
+            listing = app.artworks(dup_dir, limit=10, exclude=[], exclude_junk_dirs=True, prefer_png_over_jpg=True)
+            self.assertEqual(listing['filtered_duplicates_total'], 205)
+            self.assertEqual(len(listing['auto_filtered_duplicates']), 200)
+
+            inv_dir = root / 'inv_dir'
+            save_img(inv_dir / 'keep.png', 'red', (8, 8))
+            save_img(inv_dir / 'keep.jpg', 'blue', (8, 8))
+            save_img(inv_dir / 'other.png', 'green', (8, 8))
+            save_img(inv_dir / 'old' / 'stale.png', 'yellow', (8, 8))
+            inverted = app.invert_overview_selection(
+                str(inv_dir), [], [], [str((inv_dir / 'keep.png').resolve())],
+                exclude_junk_dirs=True, prefer_png_over_jpg=True,
+            )
+            self.assertEqual(inverted['selected'], [str((inv_dir / 'other.png').resolve())])
+
 
 if __name__ == '__main__':
     unittest.main()

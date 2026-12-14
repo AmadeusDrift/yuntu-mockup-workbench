@@ -20,7 +20,8 @@ let page = 'workbench', selectedId = '', selectedIds = new Set(), sceneDraft = n
 const batchSceneSelection = new Map();
 let batchSceneOpen = false;
 let importOptionsOpen = false;
-let input = '', output = '', source = '', settings = {width:0,height:0,ppi:72,quality:100,fit:'auto',format:'jpg',trim:false,fit_policy:2,orientation:'original',rotation:0,brightness:0,scale:100,offset_x:0,offset_y:0,input_layout:'flat',input_exclude:[],input_recursive:true,exclude_junk_dirs:true,junk_dir_keywords:[...DEFAULT_JUNK_DIR_KEYWORDS],prefer_png_over_jpg:true,restored_duplicate_artworks:[],name_overrides:{},engine_mode:'auto',performance_mode:'balanced',naming:{folder:'{name}',image:'{scene:02}',start:1,auto_dedupe:true}}, limit = 0;
+let input = '', output = '', source = '', settings = {width:0,height:0,ppi:72,quality:100,fit:'auto',format:'jpg',trim:false,fit_policy:2,orientation:'original',rotation:0,brightness:0,scale:100,offset_x:0,offset_y:0,input_layout:'flat',input_exclude:[],input_recursive:true,exclude_junk_dirs:true,junk_dir_keywords:[...DEFAULT_JUNK_DIR_KEYWORDS],prefer_png_over_jpg:true,restored_duplicate_artworks:[],engine_mode:'auto',performance_mode:'balanced',naming:{folder:'{name}',image:'{scene:02}',start:1,auto_dedupe:true}}, limit = 0;
+let tempConflictExcluded = [], tempNameOverrides = {}, submitInFlight = false;
 let rememberOutput = true, outputPathEdited = false;
 let placementScope='all';
 const artworkKey=path=>String(path||'').replaceAll('/',String.fromCharCode(92)).toLowerCase();
@@ -62,7 +63,7 @@ let customSize = {width:1254,height:1254}, lastTaskSignature = '';
 let initialized = false, busyRequest = false, connected = false, catalogSignature = '', previewSignature = '', toastTimer;
 let artworkFiles = [], artworkTotal = 0, artworkOffset = 0, artworkFolder = '', artworkLoading = false, artworkError = '', artworkRequest = 0;
 let artworkMatched=0, artworkSkipped=0, artworkSearch='', artworkSearchTimer;
-let artworkExcludedDirs = {dir_count:0, image_count:0, dirs:[]}, artworkFilteredDuplicates = [];
+let artworkExcludedTotal = 0, artworkExcludedDirs = {dir_count:0, image_count:0, dirs:[]}, artworkFilteredDuplicates = [], artworkFilteredDuplicatesTotal = 0;
 const artworkPageSize=()=>settings.artwork_page_size||40;
 const pausedBatch=()=>state.task?.kind==='batch'&&state.task.status==='paused';
 const canImportPSD=()=>pausedBatch() ? connected&&!busyRequest&&!window.workbenchUpdateInstalling : !blocked();
@@ -145,17 +146,18 @@ const namingGuard = createNamingGuard({
   escapeHTML,
   getInput:()=>input,
   getSettings:()=>settings,
+  getTempResolution:()=>({excluded_paths:[...tempConflictExcluded], name_overrides:{...tempNameOverrides}}),
   getBatchBody:()=>batchBody(),
-  applyResolution:async ({skipped_artworks, name_overrides})=>{
-    settings.skipped_artworks=skipped_artworks||[];
-    settings.name_overrides=name_overrides||{};
-    await persistPreferences();
-    await loadArtworks(artworkOffset,false,true);
+  applyResolution:async ({excluded_paths, name_overrides})=>{
+    // Keep conflict overrides strictly in memory for this batch; never pollute preferences.json.
+    tempConflictExcluded = Array.isArray(excluded_paths) ? [...excluded_paths] : [];
+    tempNameOverrides = name_overrides && typeof name_overrides === 'object' ? {...name_overrides} : {};
     renderPage();
   },
   switchToGroupedLayout:async ()=>{
     settings.input_layout='folders';
-    settings.name_overrides={};
+    tempConflictExcluded=[];
+    tempNameOverrides={};
     savePreferences();
     renderPage();
     await namingGuard.runPreflightNow(true);
@@ -168,7 +170,7 @@ const namingGuard = createNamingGuard({
   },
   onReportChange:()=>paintNamingGuardBanners(),
 });
-const blocked = () => !!window.workbenchUpdateInstalling || !connected || activeStatuses.includes(state.task?.status) || busyRequest || !!editorFlight || editorRecovering;
+const blocked = () => !!window.workbenchUpdateInstalling || !connected || activeStatuses.includes(state.task?.status) || busyRequest || submitInFlight || !!editorFlight || editorRecovering;
 const artworkBlocked = () => !!window.workbenchUpdateInstalling || !connected || busyRequest || (activeStatuses.includes(state.task?.status)&&!['editor','preview'].includes(state.task?.kind));
 const editorBlocked = () => artworkBlocked() || compatibilityBlocked(currentTemplate());
 const currentTemplate = () => state.templates.find((t) => t.id === selectedId);
@@ -363,11 +365,15 @@ function renderScanDiagnostics() {
     parts.push(`<details class="guard-scan-notice"><summary>已自动跳过 ${artworkExcludedDirs.dir_count} 个杂项目录（共 ${artworkExcludedDirs.image_count} 张图片）</summary><div class="guard-scan-detail"><ul class="guard-scan-list">${dirs.map(d => `<li><span>${escapeHTML(d.rel_path)}</span><small>命中「${escapeHTML(d.keyword)}」· ${d.image_count} 张</small></li>`).join('')}</ul><div class="guard-scan-actions"><button type="button" data-action="disable-junk-dirs" data-edit>关闭杂项目录排除并重扫</button></div></div></details>`);
   }
   const restoredList = settings.restored_duplicate_artworks || [];
-  if (artworkFilteredDuplicates.length > 0 || restoredList.length > 0) {
-    const summaryText = artworkFilteredDuplicates.length > 0
-      ? `已自动忽略 ${artworkFilteredDuplicates.length} 张同名 JPG 预览副本（保留同名 PNG）${restoredList.length ? ` · 已恢复 ${restoredList.length} 张` : ''}`
+  const dupTotal = Math.max(artworkFilteredDuplicatesTotal || 0, artworkFilteredDuplicates.length);
+  if (dupTotal > 0 || restoredList.length > 0) {
+    const summaryText = dupTotal > 0
+      ? `已自动忽略 ${dupTotal} 张同名 JPG 预览副本（保留同名 PNG）${restoredList.length ? ` · 已恢复 ${restoredList.length} 张` : ''}`
       : `已恢复 ${restoredList.length} 张同名 JPG 预览副本纳入本次任务`;
-    parts.push(`<details class="guard-scan-notice"><summary>${summaryText}</summary><div class="guard-scan-detail">${artworkFilteredDuplicates.length ? `<ul class="guard-scan-list">${artworkFilteredDuplicates.map(d => `<li><span>${escapeHTML(d.rel_path)} <small>→ 已保留 ${escapeHTML(d.kept_name)}</small></span><button type="button" class="text" data-restore-duplicate="${attr(d.path)}" data-edit>恢复纳入</button></li>`).join('')}</ul>` : ''}<div class="guard-scan-actions">${restoredList.length ? '<button type="button" data-action="clear-restored-duplicates" data-edit>重新忽略已恢复的 JPG</button>' : ''}<button type="button" data-action="disable-prefer-png" data-edit>关闭 PNG 优先并重扫</button></div></div></details>`);
+    const capHint = dupTotal > artworkFilteredDuplicates.length
+      ? `<small class="guard-cap-hint">仅列出前 ${artworkFilteredDuplicates.length} 条，共 ${dupTotal} 张。</small>`
+      : '';
+    parts.push(`<details class="guard-scan-notice"><summary>${summaryText}</summary><div class="guard-scan-detail">${artworkFilteredDuplicates.length ? `<ul class="guard-scan-list">${artworkFilteredDuplicates.map(d => `<li><span>${escapeHTML(d.rel_path)} <small>→ 已保留 ${escapeHTML(d.kept_name)}</small></span><button type="button" class="text" data-restore-duplicate="${attr(d.path)}" data-edit>恢复纳入</button></li>`).join('')}</ul>${capHint}` : ''}<div class="guard-scan-actions">${restoredList.length ? '<button type="button" data-action="clear-restored-duplicates" data-edit>重新忽略已恢复的 JPG</button>' : ''}<button type="button" data-action="disable-prefer-png" data-edit>关闭 PNG 优先并重扫</button></div></div></details>`);
   }
   return parts.join('');
 }
@@ -377,9 +383,10 @@ function renderArtworks() {
   if(!input.trim()) return '<div class="artwork-empty">选择文件夹后自动读取子目录；支持任意名称、任意数量的印花，可按子文件夹分款。</div>';
   const scanNotices = renderScanDiagnostics();
   const guardBanner = `<div id="naming-guard-banner-step2">${namingGuard.renderBanner('step2')}</div>`;
-  if(!artworkFiles.length) return `${scanNotices}${guardBanner}<div class="artwork-empty">${artworkSearch.trim()?'没有匹配的印花，试试其他关键词。':`没有可用图片${artworkExcluded.length||artworkExcludedDirs?.dir_count?'，请检查排除关键词或杂项目录设置':'，请选择其他印花文件夹'}。`}</div>${artworkPagination()}`;
+  const excludedTotal = Math.max(artworkExcludedTotal || 0, artworkExcluded.length);
+  if(!artworkFiles.length) return `${scanNotices}${guardBanner}<div class="artwork-empty">${artworkSearch.trim()?'没有匹配的印花，试试其他关键词。':`没有可用图片${excludedTotal||artworkExcludedDirs?.dir_count?'，请检查排除关键词或杂项目录设置':'，请选择其他印花文件夹'}。`}</div>${artworkPagination()}`;
   const skipped=skippedKeys();
-  return `<div class="artwork-summary"><span>${artworkSearch.trim()?`找到 <strong>${artworkMatched}</strong> / ${artworkTotal} 项印花`:`共 <strong>${artworkTotal}</strong> 项印花`}${artworkSkipped?` · 已跳过 ${artworkSkipped} 张`:''}</span><small>点图预览 · 左上角勾选 · 右上角设总览或跳过</small></div>${scanNotices}${artworkExcluded.length?`<details class="excluded-artworks"><summary>已按关键词排除 ${artworkExcluded.length}${artworkExcluded.length===100?'+':''} 张图片</summary><p>${artworkExcluded.map(escapeHTML).join('<br>')}</p><small>若有需要处理的图片，请修改上方排除关键词。</small></details>`:''}${guardBanner}<div class="artwork-select-tools">${pickToolbar()}${exportScope()}</div><div class="artwork-grid">${artworkFiles.map(file=>{const picked=isPicked(file.path), inOverview=overviewSelected.has(file.path), isSkipped=skipped.has(artworkKey(file.path)), active=file.path===source;return `<div class="artwork-choice${isSkipped?' artwork-skipped':''}${picked?' is-picked':''}${inOverview?' is-overview':''}"><label class="artwork-flag artwork-flag-pick" title="${picked?'取消选中印花':'选中印花'}"><input type="checkbox" data-pick-artwork="${attr(file.path)}" ${picked?'checked':''} aria-label="选中印花 ${attr(file.name)}" data-edit></label><div class="artwork-corner-actions"><label class="overview-check artwork-flag-pill${inOverview?' is-active':''}" title="${inOverview?'移出总览':'加入总览'}"><input type="checkbox" data-overview-artwork="${attr(file.path)}" ${inOverview?'checked':''} aria-label="加入总览 ${attr(file.name)}" data-edit><span>总览</span></label><label class="artwork-skip artwork-flag-pill${isSkipped?' is-active':''}" title="${isSkipped?'取消跳过':'跳过套图'}"><input type="checkbox" data-skip-artwork="${attr(file.path)}" ${isSkipped?'checked':''} aria-label="跳过套图 ${attr(file.name)}" data-edit><span>跳过</span></label></div><button class="artwork-tile ${active?'selected':''}" data-artwork="${attr(file.path)}" data-edit aria-pressed="${active}" title="${attr(file.name)}"><span class="artwork-image"><img src="${attr(file.url)}" alt="${attr(file.name)}" loading="lazy">${active?'<span class="artwork-check" aria-hidden="true">✓</span>':''}</span><span class="artwork-name">${escapeHTML(file.name)}${file.kind==='triptych'?'<small>左 · 中 · 右（一套）</small>':''}</span></button></div>`;}).join('')}</div>${artworkPagination()}`;
+  return `<div class="artwork-summary"><span>${artworkSearch.trim()?`找到 <strong>${artworkMatched}</strong> / ${artworkTotal} 项印花`:`共 <strong>${artworkTotal}</strong> 项印花`}${artworkSkipped?` · 已跳过 ${artworkSkipped} 张`:''}</span><small>点图预览 · 左上角勾选 · 右上角设总览或跳过</small></div>${scanNotices}${excludedTotal?`<details class="excluded-artworks"><summary>已按关键词排除 ${excludedTotal} 张图片</summary><p>${artworkExcluded.map(escapeHTML).join('<br>')}</p><small>${excludedTotal>artworkExcluded.length?`仅列出前 ${artworkExcluded.length} 条，共 ${excludedTotal} 张。`:''}若有需要处理的图片，请修改上方排除关键词。</small></details>`:''}${guardBanner}<div class="artwork-select-tools">${pickToolbar()}${exportScope()}</div><div class="artwork-grid">${artworkFiles.map(file=>{const picked=isPicked(file.path), inOverview=overviewSelected.has(file.path), isSkipped=skipped.has(artworkKey(file.path)), active=file.path===source;return `<div class="artwork-choice${isSkipped?' artwork-skipped':''}${picked?' is-picked':''}${inOverview?' is-overview':''}"><label class="artwork-flag artwork-flag-pick" title="${picked?'取消选中印花':'选中印花'}"><input type="checkbox" data-pick-artwork="${attr(file.path)}" ${picked?'checked':''} aria-label="选中印花 ${attr(file.name)}" data-edit></label><div class="artwork-corner-actions"><label class="overview-check artwork-flag-pill${inOverview?' is-active':''}" title="${inOverview?'移出总览':'加入总览'}"><input type="checkbox" data-overview-artwork="${attr(file.path)}" ${inOverview?'checked':''} aria-label="加入总览 ${attr(file.name)}" data-edit><span>总览</span></label><label class="artwork-skip artwork-flag-pill${isSkipped?' is-active':''}" title="${isSkipped?'取消跳过':'跳过套图'}"><input type="checkbox" data-skip-artwork="${attr(file.path)}" ${isSkipped?'checked':''} aria-label="跳过套图 ${attr(file.name)}" data-edit><span>跳过</span></label></div><button class="artwork-tile ${active?'selected':''}" data-artwork="${attr(file.path)}" data-edit aria-pressed="${active}" title="${attr(file.name)}"><span class="artwork-image"><img src="${attr(file.url)}" alt="${attr(file.name)}" loading="lazy">${active?'<span class="artwork-check" aria-hidden="true">✓</span>':''}</span><span class="artwork-name">${escapeHTML(file.name)}${file.kind==='triptych'?'<small>左 · 中 · 右（一套）</small>':''}</span></button></div>`;}).join('')}</div>${artworkPagination()}`;
 }
 function artworkPagination(){
   const size=artworkPageSize(), end=Math.min(artworkOffset+size,artworkMatched);
@@ -843,7 +850,10 @@ function paintBatchInspection(){
 function batchBody(){
   const templates=chosenTemplates();
   const scene_selection=Object.fromEntries(templates.filter(t=>batchSceneSelection.has(t.id)).map(t=>[t.id,batchScenes(t).map(scene=>scene.id)]));
-  return {ids:[...selectedIds],input:input.trim(),output:output.trim(),settings,limit:Number(limit),scene_selection,...nasExport.selection('workbench',templates)};
+  const body = {ids:[...selectedIds],input:input.trim(),output:output.trim(),settings,limit:Number(limit),scene_selection,...nasExport.selection('workbench',templates)};
+  if (tempConflictExcluded.length) body.excluded_paths = [...tempConflictExcluded];
+  if (Object.keys(tempNameOverrides).length) body.name_overrides = {...tempNameOverrides};
+  return body;
 }
 function updateWorkflow() {
   if(page!=='workbench')return;
@@ -1219,7 +1229,9 @@ async function choose(kind) {
 }
 function persistPreferences(snapshot=settings){
   clearTimeout(preferenceTimer);
-  const body={...nasExport.preferences(),input:input.trim(),remember_output:rememberOutput,placement_scope:placementScope,settings:structuredClone(snapshot),limit:Number(limit)};
+  const cleanSettings = structuredClone(snapshot);
+  delete cleanSettings.name_overrides;
+  const body={...nasExport.preferences(),input:input.trim(),remember_output:rememberOutput,placement_scope:placementScope,settings:cleanSettings,limit:Number(limit)};
   if(output.trim()||outputPathEdited)body.output=output.trim();
   preferenceRequest=preferenceRequest.catch(()=>{}).then(async()=>{
     const result=await request('/api/preferences',body);
@@ -1247,8 +1259,8 @@ async function loadArtworks(offset=0, resetSource=false, preservePages=false) {
   const token=++artworkRequest, folder=input.trim(), query=artworkSearch.trim(), size=artworkPageSize();
   if(folder!==artworkFolder){artworkTotal=0;artworkSkipped=0;artworkMatched=0;}
   artworkOffset=offset; artworkFolder=folder; artworkError=''; artworkLoading=!!folder;
-  artworkFiles=[]; artworkExcluded=[];
-  artworkExcludedDirs={dir_count:0,image_count:0,dirs:[]}; artworkFilteredDuplicates=[];
+  artworkFiles=[]; artworkExcluded=[]; artworkExcludedTotal=0;
+  artworkExcludedDirs={dir_count:0,image_count:0,dirs:[]}; artworkFilteredDuplicates=[]; artworkFilteredDuplicatesTotal=0;
   if(!preservePages||resetSource){artworkPages.clear();artworkIndices.clear();sampleIndex=-1;sampleTargetIndex=-1;sampleRequest++;sampleLoading=false;}
   if(resetSource){source='';overviewSelected.clear();overviewAdded.clear();showPreviewView('scenes');}
   const paint=()=>{if($('#artwork-browser')) { $('#artwork-browser').innerHTML=renderArtworks(); $('#artwork-browser').setAttribute('aria-busy',String(artworkLoading)); } updateLocks();};
@@ -1264,10 +1276,12 @@ async function loadArtworks(offset=0, resetSource=false, preservePages=false) {
       restored_duplicates:settings.restored_duplicate_artworks||[],
     });
     if(token!==artworkRequest || input.trim()!==folder || query!==artworkSearch.trim())return;
-    artworkFiles=data.files||[]; artworkExcluded=data.excluded||[]; artworkMatched=data.total||0;
+    artworkFiles=data.files||[]; artworkExcluded=data.excluded||[]; artworkExcludedTotal=data.excluded_total??data.excluded_count??artworkExcluded.length;
+    artworkMatched=data.total||0;
     artworkTotal=data.total_all??artworkMatched; artworkSkipped=data.skipped_count||0; artworkOffset=data.offset??offset;
     artworkExcludedDirs=data.excluded_dirs_summary||{dir_count:0,image_count:0,dirs:[]};
     artworkFilteredDuplicates=data.auto_filtered_duplicates||[];
+    artworkFilteredDuplicatesTotal=data.filtered_duplicates_total??data.auto_filtered_duplicates_count??artworkFilteredDuplicates.length;
     artworkPages.set(artworkOffset,artworkFiles);artworkFiles.forEach((file,i)=>artworkIndices.set(file.path,artworkOffset+i));
     if(!source && artworkFiles.length)source=artworkFiles[0].path;
     sampleIndex=artworkIndices.get(source)??-1;sampleTargetIndex=sampleIndex;
@@ -1354,7 +1368,12 @@ async function handleAction(name) {
     if(name==='overview-invert'){
       busyRequest=true;updateLocks();
       const result=await request('/api/overview-invert',{
-        folder:input.trim(),exclude:settings.input_exclude,added:[...overviewAdded],selected:[...overviewSelected]
+        folder:input.trim(),exclude:settings.input_exclude,added:[...overviewAdded],selected:[...overviewSelected],
+        recursive:settings.input_recursive!==false,
+        exclude_junk_dirs:settings.exclude_junk_dirs!==false,
+        junk_dir_keywords:settings.junk_dir_keywords,
+        prefer_png_over_jpg:settings.prefer_png_over_jpg!==false,
+        restored_duplicates:settings.restored_duplicate_artworks||[],
       });
       overviewSelected=new Set(result.selected);renderPage();
     }
@@ -1397,7 +1416,7 @@ async function handleAction(name) {
       notify('已重新忽略同名 JPG 预览副本');
       return;
     }
-    if (name==='choose-input'||name==='choose-output') { const paths=await choose('folder'); if(paths.length) { if(name==='choose-input') { if(input!==paths[0]){settings.selected_artworks=[];settings.skipped_artworks=[];settings.restored_duplicate_artworks=[];settings.name_overrides={};settings.export_scope='all';artworkSearch='';clearTimeout(artworkSearchTimer);namingGuard.reset();}input=paths[0]; renderPage(); await loadArtworks(0,true); } else { output=paths[0]; outputPathEdited=true; renderPage(); } savePreferences(); } }
+    if (name==='choose-input'||name==='choose-output') { const paths=await choose('folder'); if(paths.length) { if(name==='choose-input') { if(input!==paths[0]){settings.selected_artworks=[];settings.skipped_artworks=[];settings.restored_duplicate_artworks=[];tempConflictExcluded=[];tempNameOverrides={};settings.export_scope='all';artworkSearch='';clearTimeout(artworkSearchTimer);namingGuard.reset();}input=paths[0]; renderPage(); await loadArtworks(0,true); } else { output=paths[0]; outputPathEdited=true; renderPage(); } savePreferences(); } }
     if (name==='choose-image') { const paths=await choose('image'); if(paths.length)selectSample(paths[0]); }
     if (name==='reload-artworks') await loadArtworks(artworkOffset);
     if (name==='artworks-prev') await loadArtworks(Math.max(0,artworkOffset-artworkPageSize()),false,true);
@@ -1417,6 +1436,7 @@ async function handleAction(name) {
         }
         return;
       }
+      if(submitInFlight || busyRequest) return;
       validateSettings(); if(!selectedIds.size) throw new Error('请至少勾选一个套图模板。');
       if(!input.trim())throw new Error('请选择印花文件夹。');
       if(!output.trim())throw new Error('请选择本地导出文件夹。');
@@ -1424,51 +1444,59 @@ async function handleAction(name) {
       if(settings.export_scope==='selected'&&!pickedForExport().length)throw new Error('请勾选至少一张未跳过的印花');
       const templates=chosenTemplates();
       if(templates.some(t=>!batchScenes(t).length))throw new Error('请为每个已选模板至少选择一个套图场景。');
+      submitInFlight=true; busyRequest=true; updateLocks();
       const body=batchBody();
-      const namingCheck=await namingGuard.runPreflightNow(true);
-      if(namingCheck?.conflicts?.length){
-        await namingGuard.openModal({mode:name, onContinue:()=>handleAction(name)});
-        return;
-      }
-      if(name==='enqueue'){
-        busyRequest=true;updateLocks();
-        try{
+      const submitSnap=JSON.stringify(body);
+      try{
+        const namingCheck=await namingGuard.runPreflightNow(true);
+        if(namingCheck?.stale || JSON.stringify(batchBody())!==submitSnap){
+          notify('印花目录或导出设置已变化，已中止旧提交并重新检查。',true);
+          namingGuard.schedulePreflight(50);
+          return;
+        }
+        if(namingCheck?.conflicts?.length){
+          submitInFlight=false; busyRequest=false; updateLocks();
+          await namingGuard.openModal({mode:name, onContinue:()=>handleAction(name)});
+          return;
+        }
+        if(name==='enqueue'){
           await persistPreferences();
+          if(JSON.stringify(batchBody())!==submitSnap){
+            notify('印花目录或导出设置已变化，已中止旧提交。',true);
+            return;
+          }
           const job=await taskQueue.enqueue(body);
+          tempConflictExcluded=[]; tempNameOverrides={};
           await refresh();
           notify(splitNotice(job.partCount)||'当前模板、场景和印花已加入队列');
-        }catch(err){
-          if(err?.code==='naming_conflict'){
-            busyRequest=false;updateLocks();
-            await namingGuard.openModal({mode:'enqueue', onContinue:()=>handleAction('enqueue')});
+        } else {
+          await persistPreferences();
+          if(JSON.stringify(batchBody())!==submitSnap){
+            notify('印花目录或导出设置已变化，已中止旧提交。',true);
             return;
           }
-          throw err;
-        }
-      } else {
-        busyRequest=true;updateLocks();
-        let result=null;
-        try{
-          await persistPreferences();
-          result=await request('/api/batch',body);
+          const result=await request('/api/batch',body);
+          tempConflictExcluded=[]; tempNameOverrides={};
           notify('批量套图已开始');
           await refresh();
-        }catch(err){
-          if(err?.code==='naming_conflict'){
-            busyRequest=false;updateLocks();
-            await namingGuard.openModal({mode:'batch', onContinue:()=>handleAction('batch')});
-            return;
+          if(result){
+            if(result.exportId){
+              nasExport.submittedBatch(body,result.exportId);
+              if(result.partCount>1)notify(splitNotice(result.partCount));
+            }
+            else {batchSceneSelection.clear();batchSceneOpen=false;}
+            showProgress(result.cloudId||result.task_id);
           }
-          throw err;
         }
-        if(result){
-          if(result.exportId){
-            nasExport.submittedBatch(body,result.exportId);
-            if(result.partCount>1)notify(splitNotice(result.partCount));
-          }
-          else {batchSceneSelection.clear();batchSceneOpen=false;}
-          showProgress(result.cloudId||result.task_id);
+      }catch(err){
+        if(err?.code==='naming_conflict'){
+          submitInFlight=false; busyRequest=false; updateLocks();
+          await namingGuard.openModal({mode:name, onContinue:()=>handleAction(name)});
+          return;
         }
+        throw err;
+      }finally{
+        submitInFlight=false;
       }
     }
     if(name==='cache-clean') await action('/api/cache',{action:'clean'},'已清理未使用缓存');
@@ -1525,7 +1553,7 @@ app.addEventListener('click', async (event)=> {
   if(event.target.closest('[data-nas-mode],[data-nas-tab],[data-nas-action],[data-example-url],[data-nas-page]')){
     const switchMode=event.target.closest('[data-nas-mode]');
     await nasExport.click(event);
-    if(switchMode&&!blocked())savePreferences();
+    if(switchMode&&!blocked()){savePreferences();namingGuard.schedulePreflight(100);}
     return;
   }
   const button=event.target.closest('button'); if(!button||button.disabled) return;
@@ -1534,15 +1562,17 @@ app.addEventListener('click', async (event)=> {
     if(act==='open-modal')await namingGuard.openModal({mode:'inspect'});
     else if(act==='switch-grouped'){
       settings.input_layout='folders';
-      settings.name_overrides={};
+      tempConflictExcluded=[];
+      tempNameOverrides={};
       savePreferences();renderPage();
       await namingGuard.runPreflightNow(true);
       notify('已切换为「按子文件夹分款」');
     }else if(act==='clear-overrides'){
-      settings.name_overrides={};
-      savePreferences();renderPage();
+      tempConflictExcluded=[];
+      tempNameOverrides={};
+      renderPage();
       await namingGuard.runPreflightNow(true);
-      notify('已清除本次临时改名');
+      notify('已清除本次临时调整');
     }
     return;
   }
@@ -1674,7 +1704,7 @@ app.addEventListener('input',(event)=> {
   if(field.id==='template-search'){templateSearch=field.value;filterTemplates();return;}
   if(field.hasAttribute('data-flat-name')){settings.flat_naming=field.value;updateWorkflow();savePreferences();namingGuard.schedulePreflight(260);return;}
   if(field.dataset.naming) { settings.naming[field.dataset.naming]=field.type==='number'?Number(field.value):field.value; if($('#naming-example'))$('#naming-example').textContent=namingExample(); updateNamingRuleWarning(); savePreferences(); namingGuard.schedulePreflight(260); }
-  if(field.dataset.model) { const value=field.type==='number'?Number(field.value):field.value; if(field.dataset.model==='input'){if(input!==value){settings.selected_artworks=[];settings.skipped_artworks=[];settings.restored_duplicate_artworks=[];settings.name_overrides={};settings.export_scope='all';artworkSearch='';clearTimeout(artworkSearchTimer);namingGuard.reset();}input=value;} if(field.dataset.model==='output'){output=value;outputPathEdited=true;} if(field.dataset.model==='source')source=value; if(field.dataset.model==='limit'){limit=value;namingGuard.schedulePreflight(240);} }
+  if(field.dataset.model) { const value=field.type==='number'?Number(field.value):field.value; if(field.dataset.model==='input'){if(input!==value){settings.selected_artworks=[];settings.skipped_artworks=[];settings.restored_duplicate_artworks=[];tempConflictExcluded=[];tempNameOverrides={};settings.export_scope='all';artworkSearch='';clearTimeout(artworkSearchTimer);namingGuard.reset();}input=value;} if(field.dataset.model==='output'){output=value;outputPathEdited=true;} if(field.dataset.model==='source')source=value; if(field.dataset.model==='limit'){limit=value;namingGuard.schedulePreflight(240);} }
   if(field.dataset.model)paintPreviewStatus();
   if(field.dataset.setting) { settings[field.dataset.setting]=field.type==='checkbox'?field.checked:(field.type==='number'||field.type==='range')?Number(field.value):field.value; if(field.dataset.setting==='brightness')$('#artwork-brightness-value').textContent=field.value; if(['engine_mode','performance_mode'].includes(field.dataset.setting))paintServiceStatus(); if(!['input_layout','input_exclude','input_recursive','exclude_junk_dirs','prefer_png_over_jpg','export_scope','engine_mode','performance_mode'].includes(field.dataset.setting))queueEditorPreview(true);paintPreviewStatus(); }
   if(field.dataset.setting || field.dataset.model==='limit')savePreferences();
@@ -1728,7 +1758,8 @@ app.addEventListener('change',async (event)=> {
   }
   if(field.dataset.setting==='input_layout'){
     settings.input_layout=field.value;
-    settings.name_overrides={};
+    tempConflictExcluded=[];
+    tempNameOverrides={};
     renderPage();
     savePreferences();
     namingGuard.schedulePreflight(80);
@@ -1961,12 +1992,14 @@ async function refresh(signal) {
       rememberOutput=pref.remember_output!==false;
       output=rememberOutput?(pref.output||''):'';
       settings={...settings,...pref.settings,fit_policy:2};
+      delete settings.name_overrides;
+      tempConflictExcluded=[];
+      tempNameOverrides={};
       settings.input_recursive = settings.input_recursive !== false;
       settings.exclude_junk_dirs = settings.exclude_junk_dirs !== false;
       if(!Array.isArray(settings.junk_dir_keywords)) settings.junk_dir_keywords=[...DEFAULT_JUNK_DIR_KEYWORDS];
       settings.prefer_png_over_jpg = settings.prefer_png_over_jpg !== false;
       if(!Array.isArray(settings.restored_duplicate_artworks)) settings.restored_duplicate_artworks=[];
-      if(!settings.name_overrides || typeof settings.name_overrides !== 'object') settings.name_overrides={};
       settings.naming = {folder:'{name}',image:'{scene:02}',start:1,auto_dedupe:true,...(settings.naming||{})};
       if(typeof pref.settings?.naming?.auto_dedupe === 'boolean') settings.naming.auto_dedupe = pref.settings.naming.auto_dedupe;
       if(!['auto','python'].includes(settings.engine_mode))settings.engine_mode='auto';

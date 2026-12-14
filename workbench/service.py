@@ -448,11 +448,13 @@ class Service:
         )
         return dict(folder=str(source),total=len(filtered),total_all=len(images),skipped_count=skipped_count,
                     offset=offset,files=files,excluded_count=len(excluded_paths),
+                    excluded_total=len(excluded_paths),
                     excluded=[source_key(path,source) for path in excluded_paths[:100]],
                     excluded_dirs=excluded_dirs[:100],
                     excluded_dirs_summary=excluded_dirs_summary,
                     auto_filtered_duplicates=filtered_duplicates[:200],
-                    auto_filtered_duplicates_count=len(filtered_duplicates))
+                    auto_filtered_duplicates_count=len(filtered_duplicates),
+                    filtered_duplicates_total=len(filtered_duplicates))
 
     @staticmethod
     def output_directory(value, input_folder=''):
@@ -471,6 +473,7 @@ class Service:
             if self.task.get('kind') not in ('editor', 'preview'):
                 self.idle_required()
             settings=engine.settings_checked(payload.get('settings',self.preferences['settings']))
+            settings.pop('name_overrides', None)
             input_folder=str(payload.get('input',self.preferences.get('input',''))).strip()
             output_folder=str(payload.get('output',self.preferences.get('output',''))).strip()
             scope = payload.get('placement_scope', self.preferences.get('placement_scope', 'all'))
@@ -745,13 +748,19 @@ class Service:
         finally:
             self.next_preview_lock.release()
 
-    def invert_overview_selection(self, folder, exclude, added, selected):
+    def invert_overview_selection(self, folder, exclude, added, selected, *,
+                                  recursive=True, exclude_junk_dirs=False, junk_dir_keywords=None,
+                                  prefer_png_over_jpg=False, restored_duplicates=None):
         if not isinstance(folder, str):
             raise ValueError('印花文件夹无效')
         for paths in (added, selected):
             if not isinstance(paths, list) or any(not isinstance(path, str) or not path.strip() for path in paths):
                 raise ValueError('总览印花选择无效')
-        candidates = self.input_images(folder, exclude) if folder.strip() else []
+        candidates = (self.input_images(
+            folder, exclude, recursive=recursive, exclude_junk_dirs=exclude_junk_dirs,
+            junk_dir_keywords=junk_dir_keywords, prefer_png_over_jpg=prefer_png_over_jpg,
+            restored_duplicates=restored_duplicates,
+        ) if folder.strip() else [])
         candidates.extend(Path(path) for path in added
                           if Path(path).is_file() and Path(path).suffix.lower() in engine.EXTENSIONS)
         selected_paths = {Path(path).resolve() for path in selected}
@@ -958,7 +967,8 @@ class Service:
                 plan_outputs(files, len(scenes), settings, engine.safe_name, source, template_name)
         plan = dict(templates=templates, input=str(source), output=str(output), settings=settings, limit=limit,
                     files=[[path.relative_to(source).as_posix(), size, stamp] for path, size, stamp in files],
-                    scene_selection=copy.deepcopy(scene_selection), scene_numbers=scene_numbers, flat_plans=flat_plans)
+                    scene_selection=copy.deepcopy(scene_selection), scene_numbers=scene_numbers, flat_plans=flat_plans,
+                    has_transient_exclusions=bool(excluded_paths))
         if nas is not None:
             if isinstance(nas, dict) and 'groupByProduct' not in nas:
                 grouped = self.nas.preferences.get('groupedOperators', [])
@@ -1068,7 +1078,15 @@ class Service:
         if self.control.stop.is_set():return
         if not queue_id and not failed_only:
             with self.lock:
-                self.preferences.update(input=str(input_folder), output=str(output), settings=settings, limit=limit,
+                persisted_settings = copy.deepcopy(settings)
+                persisted_settings.pop('name_overrides', None)
+                if plan.get('has_transient_exclusions'):
+                    prev_skipped = self.preferences.get('settings', {}).get('skipped_artworks')
+                    if prev_skipped is None:
+                        persisted_settings.pop('skipped_artworks', None)
+                    else:
+                        persisted_settings['skipped_artworks'] = copy.deepcopy(prev_skipped)
+                self.preferences.update(input=str(input_folder), output=str(output), settings=persisted_settings, limit=limit,
                                         preferences_version=PREFERENCES_VERSION)
                 self.save('preferences.json', self.preferences)
         # Export independently verifies sources and does not retain an interactive renderer.
@@ -1143,9 +1161,10 @@ class Service:
                 explicit_arguments = ({'explicit_output': render_options(self, plan, index, lambda: batch_folder,
                                                                          retry_states=retry_states)}
                                       if explicit else {})
+                sku_mode = 'dash' if (cloud_id and 'localOutput' in plan.get('cloud', {})) else None
                 dest, state = engine.batch(manifest, input_folder, template_output, batch_settings,
                     limit=limit, resume=saved, control=self.control,
-                    progress=progress, input_files=selected_files, **explicit_arguments,
+                    progress=progress, input_files=selected_files, sku_mode=sku_mode, **explicit_arguments,
                     **({'failed_only': True} if failed_only else {}),
                     **({'on_product': lambda key, record, **flags:
                         on_product(index, batch_folder, key, record, **flags)} if on_product else {}))

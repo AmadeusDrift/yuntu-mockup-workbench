@@ -1562,8 +1562,9 @@ class Control:
         return not self.stop.is_set()
 
 
-def batch(manifest,input_folder,output_folder,settings,limit=0,resume=None,control=None,progress=lambda *args:None,workers=None,flat_output=None,input_files=None,on_product=None,explicit_output=None,failed_only=False):
+def batch(manifest,input_folder,output_folder,settings,limit=0,resume=None,control=None,progress=lambda *args:None,workers=None,flat_output=None,input_files=None,on_product=None,explicit_output=None,failed_only=False,sku_mode=None):
     from parallel_batch import run_batch
     return run_batch(sys.modules[__name__],manifest,input_folder,output_folder,settings,
                      limit=limit,resume=resume,control=control,progress=progress,workers=workers,flat_output=flat_output,input_files=input_files,on_product=on_product,explicit_output=explicit_output,
-                     **({'failed_only':True} if failed_only else {}))
+                     **({'failed_only':True} if failed_only else {}),
+                     **({'sku_mode':sku_mode} if sku_mode else {}))

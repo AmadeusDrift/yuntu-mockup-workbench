@@ -1,5 +1,6 @@
 """Read-only checks for the selected scenes, source files and export destination."""
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,7 @@ import catalog
 import compatibility
 import engine
 import nas_export
-from artwork_sources import cached_thumbnail, group_members, source_key
+from artwork_sources import cached_thumbnail, group_members, signature, source_key
 from artwork_selection import for_source, for_scene, select_paths
 from cache import cache_key
 from export_naming import plan_flat_outputs, plan_outputs
@@ -243,6 +244,7 @@ def run(service, data, default_layout):
     except (OSError, ValueError) as exc:
         issue('error', '输出目录', exc, '选择与印花目录分开的可写文件夹。')
     naming_report = {}
+    sku_mode = 'dash' if persistent else None
     if settings and files and templates:
         try:
             flat = settings.get('output_layout') == 'flat'
@@ -262,11 +264,12 @@ def run(service, data, default_layout):
                     nas_export.product_rows(plan, files, cloud=True)
                 if not flat:
                     for name, scenes in numbers[:1]:
-                        plan_outputs(files, len(scenes), settings, engine.safe_name, source, name, report=naming_report)
+                        plan_outputs(files, len(scenes), settings, engine.safe_name, source, name,
+                                     report=naming_report, sku_mode=sku_mode)
                 else:
                     sku_settings = dict(settings, naming=dict(settings.get('naming', {}), image='{scene:02}'))
                     plan_outputs(files, len(numbers[0][1]), sku_settings, engine.safe_name, source,
-                                 numbers[0][0], report=naming_report, context='cloud_flat')
+                                 numbers[0][0], report=naming_report, context='cloud_flat', sku_mode=sku_mode)
             elif not flat:
                 for idx_t, (name, scenes) in enumerate(numbers):
                     plan_outputs(files, len(scenes), settings, engine.safe_name, source, name,
@@ -284,20 +287,26 @@ def run(service, data, default_layout):
         issues=(blockers + notices)[:100],
         errorCount=errors,
         warningCount=warnings,
-        conflicts=naming_report.get('conflicts', []),
-        auto_renamed=naming_report.get('auto_renamed', []),
-        auto_renamed_groups=naming_report.get('auto_renamed_groups', []),
+        conflicts=naming_report.get('conflicts', naming_report.get('flat_conflict_groups', [])),
+        auto_renamed=naming_report.get('auto_renamed', naming_report.get('flat_auto_renamed', [])),
+        auto_renamed_groups=naming_report.get('auto_renamed_groups', naming_report.get('flat_auto_renamed_groups', [])),
+        flat_auto_renamed=naming_report.get('flat_auto_renamed', []),
         filtered_duplicates=filtered_duplicates[:200],
+        filtered_duplicates_total=len(filtered_duplicates),
         excluded_dirs_summary=excluded_dirs_summary,
         suggest_grouped_layout=bool(naming_report.get('suggest_grouped_layout', False)),
         rule_warning=naming_report.get('rule_warning', ''),
     )
 
 
-def _attach_thumbnails(service, items):
+MAX_PREFLIGHT_THUMBS = 40
+
+
+def _attach_thumbnails(service, items, *, max_generate=MAX_PREFLIGHT_THUMBS):
     cache = service.root / 'artworks'
     cache.mkdir(exist_ok=True)
     url_cache = {}
+    generated = 0
     for item in items:
         raw_path = item.get('path')
         if not raw_path:
@@ -306,11 +315,18 @@ def _attach_thumbnails(service, items):
         if raw_path in url_cache:
             item['thumb_url'] = url_cache[raw_path]
             continue
+        url = ''
         try:
             path = Path(raw_path)
             resolved = path.resolve()
-            thumb, _, _, _ = cached_thumbnail(path, cache, resolved)
-            url = '/media/artworks/' + thumb.name
+            key = hashlib.sha256(('artwork-thumbnail-v2:' + str(resolved) + repr(signature(path))).encode('utf-8')).hexdigest()
+            cached_file = cache / (key + '.png')
+            if cached_file.is_file():
+                url = '/media/artworks/' + cached_file.name
+            elif generated < max_generate:
+                thumb, _, _, _ = cached_thumbnail(path, cache, resolved)
+                url = '/media/artworks/' + thumb.name
+                generated += 1
         except (OSError, ValueError):
             url = ''
         url_cache[raw_path] = url
@@ -318,7 +334,7 @@ def _attach_thumbnails(service, items):
 
 
 def run_naming(service, data, default_layout):
-    """Fast read-only naming & collision preflight for real-time UI indicators and conflict resolution."""
+    """Fast read-only naming & collision preflight unified with actual local/cloud output rules."""
     if not isinstance(data, dict):
         raise ValueError('命名预检参数无效')
     folder = str(data.get('input', '')).strip()
@@ -330,20 +346,29 @@ def run_naming(service, data, default_layout):
         auto_dedupe=False,
         input_layout='flat',
         output_layout='folders',
+        sku_mode=None,
         conflicts=[],
         auto_renamed=[],
         auto_renamed_groups=[],
+        flat_auto_renamed=[],
         filtered_duplicates=[],
+        filtered_duplicates_total=0,
+        excluded_total=0,
         excluded_dirs_summary=dict(dir_count=0, image_count=0, dirs=[]),
         suggest_grouped_layout=False,
         rule_warning='',
         occupied_names=[],
+        occupied_skus=[],
     )
     if not folder or not Path(folder).is_dir():
         return dict(empty_result, ok=False, error='请选择存在的印花文件夹')
     source = Path(folder).resolve()
     cloud = data.get('cloud')
     nas = data.get('nas')
+    is_cloud_or_nas = cloud is not None or nas is not None
+    persistent_cloud = isinstance(cloud, dict) and 'operatorId' not in cloud
+    sku_mode = 'dash' if persistent_cloud else None
+
     merged_settings = service._merge_naming_overrides(
         data.get('settings', {}), data.get('excluded_paths'), data.get('name_overrides')
     )
@@ -351,7 +376,7 @@ def run_naming(service, data, default_layout):
         settings = engine.settings_checked(merged_settings)
     except (KeyError, TypeError, ValueError) as exc:
         return dict(empty_result, ok=False, error=str(exc))
-    if cloud is not None or nas is not None:
+    if is_cloud_or_nas:
         settings['format'] = 'jpg'
     for key in ('input_layout', 'input_exclude'):
         settings.setdefault(key, default_layout[key])
@@ -375,7 +400,10 @@ def run_naming(service, data, default_layout):
         auto_dedupe=bool(settings.get('naming', {}).get('auto_dedupe', False)),
         input_layout=settings.get('input_layout', 'flat'),
         output_layout=settings.get('output_layout', 'folders'),
+        sku_mode=sku_mode,
         filtered_duplicates=filtered_duplicates[:200],
+        filtered_duplicates_total=len(filtered_duplicates),
+        excluded_total=len(excluded_paths),
         excluded_dirs_summary=excluded_dirs_summary,
     )
     try:
@@ -399,7 +427,6 @@ def run_naming(service, data, default_layout):
     if not files:
         return dict(empty_result, **base_meta, ok=True, total_artworks=0)
 
-    # Determine scene count and template list (optional for Step 2 preflight).
     ids = data.get('ids') or []
     scene_selection = data.get('scene_selection') or {}
     scene_numbers = []
@@ -416,49 +443,50 @@ def run_naming(service, data, default_layout):
 
     flat = settings.get('output_layout') == 'flat'
     naming_report = {'_no_raise': True}
+    flat_report = {'_no_raise': True}
     error = ''
     try:
-        if flat:
+        if flat and not is_cloud_or_nas:
+            # Local + flat: only flat output filenames matter; sequential numbering (1.jpg..N.jpg) never collides.
+            plan_flat_outputs(files, scene_numbers, settings, engine.safe_name, source, report=flat_report)
+            naming_report.update(dict(
+                conflicts=flat_report.get('flat_conflict_groups', []),
+                auto_renamed=flat_report.get('flat_auto_renamed', []),
+                auto_renamed_groups=flat_report.get('flat_auto_renamed_groups', []),
+                suggest_grouped_layout=False,
+                rule_warning='',
+                occupied_names=flat_report.get('flat_occupied_artworks', []),
+                occupied_skus=[],
+            ))
+        elif flat and is_cloud_or_nas:
+            # Cloud/NAS + flat: check both SKU rules AND flat image filename rules.
             sku_settings = dict(settings, naming=dict(settings.get('naming', {}), image='{scene:02}'))
             plan_outputs(
                 files, len(scene_numbers[0][1]), sku_settings, engine.safe_name, source,
-                scene_numbers[0][0], report=naming_report,
-                context='cloud_flat' if (cloud is not None or nas is not None) else None,
+                scene_numbers[0][0], report=naming_report, context='cloud_flat', sku_mode=sku_mode,
             )
-            flat_report = {'_no_raise': True}
             plan_flat_outputs(files, scene_numbers, settings, engine.safe_name, source, report=flat_report)
-            if flat_report.get('flat_conflicts') and not naming_report.get('conflicts'):
-                # Surface flat-image-level conflicts when SKU names didn't already conflict.
-                path_by_rel = {source_key(p, source): (p, sz) for p, sz, _ in files}
-                flat_groups = []
-                for folded, rels in flat_report['flat_conflicts'].items():
-                    items = []
-                    for rel in rels:
-                        p, sz = path_by_rel.get(rel, (source / rel, 0))
-                        items.append(dict(
-                            path=str(p.resolve()),
-                            rel_path=rel,
-                            name=p.name,
-                            stem=p.stem,
-                            ext=p.suffix.lower(),
-                            size=sz,
-                            base_output_name=folded,
-                            current_output_name=folded,
-                            editable_name=p.stem,
-                            override_name='',
-                            excluded=False,
-                        ))
-                    flat_groups.append(dict(
-                        target_name=folded,
-                        reason_code='same_name',
-                        reason_label='导出图片重名',
-                        items=items,
-                    ))
-                naming_report['conflicts'] = flat_groups
+            sku_conflicts = list(naming_report.get('conflicts', []))
+            flat_conflicts = list(flat_report.get('flat_conflict_groups', []))
+            # Include any rule-level flat conflicts always, plus artwork flat conflicts not already covered by SKU conflicts.
+            covered_keys = {
+                tuple(sorted(item['path'] for item in grp.get('items', [])))
+                for grp in sku_conflicts
+            }
+            for fgrp in flat_conflicts:
+                fkey = tuple(sorted(item['path'] for item in fgrp.get('items', [])))
+                if fgrp.get('rule_level') or fkey not in covered_keys:
+                    sku_conflicts.append(fgrp)
+                    covered_keys.add(fkey)
+            naming_report['conflicts'] = sku_conflicts
+            if not naming_report.get('auto_renamed') and flat_report.get('flat_auto_renamed'):
+                naming_report['auto_renamed'] = flat_report['flat_auto_renamed']
+            if not naming_report.get('auto_renamed_groups') and flat_report.get('flat_auto_renamed_groups'):
+                naming_report['auto_renamed_groups'] = flat_report['flat_auto_renamed_groups']
         else:
             plan_outputs(
                 files, len(scene_numbers[0][1]), settings, engine.safe_name, source,
-                scene_numbers[0][0], report=naming_report,
+                scene_numbers[0][0], report=naming_report, sku_mode=sku_mode,
             )
     except ValueError as exc:
         error = str(exc)
@@ -466,13 +494,14 @@ def run_naming(service, data, default_layout):
     conflicts = naming_report.get('conflicts', [])
     auto_renamed = naming_report.get('auto_renamed', [])
     auto_renamed_groups = naming_report.get('auto_renamed_groups', [])
+    flat_auto_renamed = flat_report.get('flat_auto_renamed', [])
 
-    # Attach cached thumbnails only for items that need visual inspection (conflicts, auto-renamed, duplicates).
+    # Attach cached thumbnails lazily (capped uncached generation for large batches).
     thumb_targets = []
     for grp in (*conflicts, *auto_renamed_groups):
         thumb_targets.extend(grp.get('items', []))
-    thumb_targets.extend(auto_renamed)
-    thumb_targets.extend(filtered_duplicates[:200])
+    thumb_targets.extend(auto_renamed[:MAX_PREFLIGHT_THUMBS])
+    thumb_targets.extend(filtered_duplicates[:MAX_PREFLIGHT_THUMBS])
     _attach_thumbnails(service, thumb_targets)
 
     return dict(
@@ -483,7 +512,9 @@ def run_naming(service, data, default_layout):
         conflicts=conflicts,
         auto_renamed=auto_renamed,
         auto_renamed_groups=auto_renamed_groups,
+        flat_auto_renamed=flat_auto_renamed,
         suggest_grouped_layout=bool(naming_report.get('suggest_grouped_layout', False)),
         rule_warning=naming_report.get('rule_warning', ''),
         occupied_names=naming_report.get('occupied_names', []),
+        occupied_skus=naming_report.get('occupied_skus', []),
     )

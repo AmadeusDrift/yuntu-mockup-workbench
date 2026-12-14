@@ -38,15 +38,23 @@ function validateOverrideSegment(value) {
   return '';
 }
 
-function makeDedupedName(baseSegment, usedFolded, prefix = '') {
+function normalizeSku(fullFolder, skuMode) {
+  if (skuMode === 'dash') return fullFolder.replaceAll('/', '-').slice(0, 100);
+  if (skuMode === 'top') return fullFolder.split('/')[0].slice(0, 100);
+  return '';
+}
+
+function makeDedupedName(baseSegment, usedFolded, usedSkus, prefix = '', skuMode = null) {
   let n = 2;
   while (n < 100000) {
     const suffix = `_${n}`;
     const maxPrefix = Math.max(1, 100 - suffix.length);
     const trimmed = baseSegment.slice(0, maxPrefix).replace(/[ .]+$/, '') || baseSegment.slice(0, maxPrefix);
     const candidate = `${trimmed}${suffix}`;
-    const fullFolded = (prefix ? `${prefix}/${candidate}` : candidate).toLowerCase();
-    if (!usedFolded.has(fullFolded)) return candidate;
+    const full = prefix ? `${prefix}/${candidate}` : candidate;
+    const fullFolded = full.toLowerCase();
+    const skuFolded = normalizeSku(full, skuMode).toLowerCase();
+    if (!usedFolded.has(fullFolded) && (!skuFolded || !usedSkus.has(skuFolded))) return candidate;
     n += 1;
   }
   return `${baseSegment.slice(0, 90)}_dup`;
@@ -58,6 +66,7 @@ export function createNamingGuard({
   escapeHTML: esc,
   getInput,
   getSettings,
+  getTempResolution,
   getBatchBody,
   applyResolution,
   switchToGroupedLayout,
@@ -72,11 +81,11 @@ export function createNamingGuard({
 
   const attr = esc;
 
-  function buildPreflightPayload() {
+  function buildPreflightPayload(overrideTransient = null) {
     const folder = getInput().trim();
     if (!folder) return null;
     const body = getBatchBody();
-    return {
+    const payload = {
       input: folder,
       ids: body.ids || [],
       scene_selection: body.scene_selection || {},
@@ -85,6 +94,18 @@ export function createNamingGuard({
       ...(body.cloud ? {cloud: body.cloud} : {}),
       ...(body.nas ? {nas: body.nas} : {}),
     };
+    if (overrideTransient) {
+      if (overrideTransient.excluded_paths?.length) payload.excluded_paths = overrideTransient.excluded_paths;
+      if (overrideTransient.name_overrides && Object.keys(overrideTransient.name_overrides).length) {
+        payload.name_overrides = overrideTransient.name_overrides;
+      }
+    } else {
+      if (body.excluded_paths?.length) payload.excluded_paths = body.excluded_paths;
+      if (body.name_overrides && Object.keys(body.name_overrides).length) {
+        payload.name_overrides = body.name_overrides;
+      }
+    }
+    return payload;
   }
 
   function reset() {
@@ -94,6 +115,12 @@ export function createNamingGuard({
     lastKey = '';
     loading = false;
     onReportChange?.(report);
+  }
+
+  async function verifyCandidate(candidateTransient) {
+    const payload = buildPreflightPayload(candidateTransient);
+    if (!payload) return null;
+    return request('/api/naming/preflight', payload);
   }
 
   async function runPreflightNow(force = false) {
@@ -111,22 +138,25 @@ export function createNamingGuard({
     onReportChange?.(report);
     try {
       const next = await request('/api/naming/preflight', payload);
-      if (seq !== preflightSeq) return report;
+      if (seq !== preflightSeq) return {stale: true};
       report = next;
       return report;
     } catch (error) {
-      if (seq !== preflightSeq) return report;
+      if (seq !== preflightSeq) return {stale: true};
       report = {
         ok: false,
         error: error.message,
         conflicts: [],
         auto_renamed: [],
         auto_renamed_groups: [],
+        flat_auto_renamed: [],
         filtered_duplicates: [],
+        filtered_duplicates_total: 0,
         excluded_dirs_summary: {dir_count: 0, image_count: 0, dirs: []},
         suggest_grouped_layout: false,
         rule_warning: '',
         occupied_names: [],
+        occupied_skus: [],
       };
       return report;
     } finally {
@@ -151,34 +181,39 @@ export function createNamingGuard({
     if (!getInput().trim() || !report) return '';
     const conflicts = report.conflicts || [];
     const autoGroups = report.auto_renamed_groups || [];
-    const autoCount = (report.auto_renamed || []).length;
-    const overrides = getSettings()?.name_overrides || {};
-    const overrideCount = Object.keys(overrides).length;
+    const autoCount = (report.auto_renamed || []).length || (report.flat_auto_renamed || []).length;
+    const temp = getTempResolution?.() || {excluded_paths: [], name_overrides: {}};
+    const overrideCount = Object.keys(temp.name_overrides || {}).length;
+    const tempExcludedCount = (temp.excluded_paths || []).length;
+    const tempCount = overrideCount + tempExcludedCount;
     const suggestGrouped = Boolean(report.suggest_grouped_layout);
 
     if (conflicts.length > 0) {
+      const hasOnlyRuleConflicts = conflicts.every(g => g.rule_level);
       const groupBtn = suggestGrouped
         ? '<button type="button" data-naming-guard="switch-grouped" data-edit>切换按子文件夹分款</button>'
         : '';
       return `<div class="naming-guard-banner is-danger" role="alert" data-placement="${attr(placement)}">
         <div class="naming-guard-banner-copy">
           <strong>发现 ${conflicts.length} 组重名冲突</strong>
-          <span>请点此处理（跳过重复图、自动补后缀或临时改名）后再开始套图，绝不修改硬盘原文件。</span>
+          <span>${hasOnlyRuleConflicts
+            ? esc(conflicts[0].resolution_hint || '当前平铺文件命名规则缺少区分场景或模板的变量，请在规则中加入 {scene:02} / {template} 或开启自动补后缀。')
+            : '请点此处理（跳过重复图、自动补后缀或临时改名）后再开始套图，绝不修改硬盘原文件。'}</span>
         </div>
         <div class="naming-guard-banner-actions">
           ${groupBtn}
-          <button type="button" class="primary" data-naming-guard="open-modal" data-edit>处理重名冲突</button>
+          <button type="button" class="primary" data-naming-guard="open-modal" data-edit>${hasOnlyRuleConflicts ? '查看冲突详情' : '处理重名冲突'}</button>
         </div>
       </div>`;
     }
 
-    if (autoGroups.length > 0) {
+    if (autoGroups.length > 0 || autoCount > 0) {
       const groupBtn = suggestGrouped
         ? '<button type="button" data-naming-guard="switch-grouped" data-edit>切换按子文件夹分款</button>'
         : '';
       return `<div class="naming-guard-banner is-warning" role="status" data-placement="${attr(placement)}">
         <div class="naming-guard-banner-copy">
-          <strong>发现 ${autoGroups.length} 组重名，已自动补 _2 放行（涉及 ${autoCount} 张）</strong>
+          <strong>发现 ${autoGroups.length || 1} 组重名，已自动补 _2 放行（涉及 ${autoCount} 项）</strong>
           <span>未撞名的正常图保持原名不变。可点此查看缩略图、跳过重复图或手动改名。</span>
         </div>
         <div class="naming-guard-banner-actions">
@@ -188,14 +223,17 @@ export function createNamingGuard({
       </div>`;
     }
 
-    if (overrideCount > 0) {
+    if (tempCount > 0) {
+      const parts = [];
+      if (overrideCount) parts.push(`${overrideCount} 项临时改名`);
+      if (tempExcludedCount) parts.push(`${tempExcludedCount} 项临时跳过`);
       return `<div class="naming-guard-banner is-resolved" role="status" data-placement="${attr(placement)}">
         <div class="naming-guard-banner-copy">
-          <strong>已应用 ${overrideCount} 项本次临时改名（无重名冲突）</strong>
-          <span>仅影响本次输出命名，硬盘原文件保持不变。</span>
+          <strong>已应用本次 ${parts.join('、')}（无重名冲突）</strong>
+          <span>仅作用于当前批次内存，不写入偏好设置，硬盘原文件保持不变。</span>
         </div>
         <div class="naming-guard-banner-actions">
-          <button type="button" data-naming-guard="clear-overrides" data-edit>清除临时改名</button>
+          <button type="button" data-naming-guard="clear-overrides" data-edit>清除本次临时调整</button>
         </div>
       </div>`;
     }
@@ -205,11 +243,10 @@ export function createNamingGuard({
 
   async function openModal({mode = 'inspect', onContinue = null} = {}) {
     if (document.getElementById('naming-conflict-dialog')) return;
+    const inputSnapshot = getInput().trim();
     const latest = await runPreflightNow(true);
-    if (!latest) {
-      notify('请先选择印花文件夹。', true);
-      return;
-    }
+    if (!latest || latest.stale) return;
+    if (!inputSnapshot || getInput().trim() !== inputSnapshot) return;
 
     const baseGroups = (latest.conflicts?.length ? latest.conflicts : latest.auto_renamed_groups) || [];
     if (!baseGroups.length) {
@@ -222,27 +259,37 @@ export function createNamingGuard({
     }
 
     const curSettings = getSettings();
+    const curTemp = getTempResolution?.() || {excluded_paths: [], name_overrides: {}};
     const autoDedupeOn = Boolean(latest.auto_dedupe);
     const isGroupedInput = latest.input_layout === 'folders';
+    const isFlatOutput = latest.output_layout === 'flat';
+    const skuMode = latest.sku_mode || null;
 
-    // Snapshot initial groups & compute names owned by normal (non-displayed) images.
     const groups = structuredClone(baseGroups);
     const displayedItems = groups.flatMap(g => g.items || []);
-    const displayedKeys = new Set(displayedItems.map(item => normPathKey(item.path)));
     const displayedInitialFolded = new Set(displayedItems.map(item => String(item.current_output_name || '').toLowerCase()));
+    const displayedInitialSkus = new Set(
+      displayedItems
+        .map(item => normalizeSku(String(item.current_output_name || ''), skuMode).toLowerCase())
+        .filter(Boolean)
+    );
     const occupiedOutside = new Set(
       (latest.occupied_names || []).filter(name => !displayedInitialFolded.has(String(name).toLowerCase()))
     );
+    const occupiedSkusOutside = new Set(
+      (latest.occupied_skus || []).filter(sku => !displayedInitialSkus.has(String(sku).toLowerCase()))
+    );
 
     const skippedMap = new Map();
-    for (const p of curSettings.skipped_artworks || []) {
+    for (const p of curTemp.excluded_paths || []) {
       skippedMap.set(normPathKey(p), p);
     }
+    const baseSkippedKeys = new Set((curSettings.skipped_artworks || []).map(normPathKey));
+
     const overrideMap = new Map();
-    for (const [p, val] of Object.entries(curSettings.name_overrides || {})) {
+    for (const [p, val] of Object.entries(curTemp.name_overrides || {})) {
       overrideMap.set(normPathKey(p), {path: p, value: String(val)});
     }
-    // Seed any pre-existing override values present on items.
     for (const item of displayedItems) {
       const k = normPathKey(item.path);
       if (item.override_name && !overrideMap.has(k)) {
@@ -251,29 +298,37 @@ export function createNamingGuard({
     }
 
     function itemPrefix(item) {
+      if (isFlatOutput && !item.base_output_name.includes('/')) return '';
       if (!isGroupedInput || !item.base_output_name.includes('/')) return '';
       return item.base_output_name.slice(0, item.base_output_name.lastIndexOf('/'));
     }
 
     function itemBaseSegment(item) {
+      if (item.editable_name && isFlatOutput) return item.editable_name;
       if (isGroupedInput && item.base_output_name.includes('/')) {
         return item.base_output_name.slice(item.base_output_name.lastIndexOf('/') + 1);
       }
-      return item.base_output_name;
+      return item.editable_name || item.base_output_name;
     }
 
     function computeState() {
       const perItem = new Map();
-      const activeUsage = new Map(); // foldedFull -> [itemKey, ...]
+      const activeUsage = new Map();
+      const activeSkuUsage = new Map();
       let invalidCount = 0;
 
-      // Pass 1: determine each active item's candidate name (respecting manual override or auto_dedupe preview).
+      // Track natural names owned by non-overridden active items inside the modal so manual overrides never hijack them.
+      const normalLocalFolders = new Set(occupiedOutside);
+      const normalLocalSkus = new Set(occupiedSkusOutside);
       const reservedLocal = new Set(occupiedOutside);
+      const reservedSkusLocal = new Set(occupiedSkusOutside);
+
       const itemBaseCandidates = [];
       for (const grp of groups) {
+        const isRuleGrp = Boolean(grp.rule_level);
         for (const item of grp.items) {
           const k = normPathKey(item.path);
-          const excluded = skippedMap.has(k);
+          const excluded = skippedMap.has(k) || baseSkippedKeys.has(k);
           const overrideEntry = overrideMap.get(k);
           const rawOverride = overrideEntry ? overrideEntry.value : '';
           const trimmedOverride = rawOverride.trim();
@@ -281,62 +336,110 @@ export function createNamingGuard({
           const baseSeg = itemBaseSegment(item);
           const segment = trimmedOverride || baseSeg;
           const full = prefix ? `${prefix}/${segment}` : segment;
-          if (!excluded) reservedLocal.add(full.toLowerCase());
-          itemBaseCandidates.push({item, k, excluded, rawOverride, trimmedOverride, prefix, baseSeg, segment, full});
+          const sku = normalizeSku(full, skuMode);
+          if (!excluded) {
+            reservedLocal.add(full.toLowerCase());
+            if (sku) reservedSkusLocal.add(sku.toLowerCase());
+            if (!trimmedOverride) {
+              normalLocalFolders.add(full.toLowerCase());
+              if (sku) normalLocalSkus.add(sku.toLowerCase());
+            }
+          }
+          itemBaseCandidates.push({
+            grp, isRuleGrp, item, k, excluded, rawOverride, trimmedOverride, prefix, baseSeg, segment, full, sku,
+          });
         }
       }
 
-      const assignedLocal = new Set(occupiedOutside);
+      const assignedNormal = new Set(occupiedOutside);
+      const assignedNormalSkus = new Set(occupiedSkusOutside);
+      const assignedAll = new Set(occupiedOutside);
+      const assignedAllSkus = new Set(occupiedSkusOutside);
+
       for (const entry of itemBaseCandidates) {
-        const {item, k, excluded, rawOverride, trimmedOverride, prefix, baseSeg} = entry;
+        const {isRuleGrp, k, excluded, rawOverride, trimmedOverride, prefix, baseSeg} = entry;
         let segment = entry.segment;
         let full = entry.full;
+        let sku = entry.sku;
         let error = '';
         let autoSuffixApplied = false;
 
         if (!excluded) {
-          if (trimmedOverride) {
+          if (isRuleGrp && !autoDedupeOn) {
+            error = entry.grp.resolution_hint || '当前平铺文件命名规则缺少 {scene:02} 或 {template}，修改单图名无法解决';
+          } else if (trimmedOverride) {
             error = validateOverrideSegment(trimmedOverride);
+            if (!error) {
+              const folded = full.toLowerCase();
+              const skuFolded = sku.toLowerCase();
+              if (occupiedOutside.has(folded) || normalLocalFolders.has(folded)) {
+                error = `与批次中其他正常图片「${full}」重名，请更换名称`;
+              } else if (skuFolded && (occupiedSkusOutside.has(skuFolded) || normalLocalSkus.has(skuFolded))) {
+                error = `与批次中其他正常图片的云端 SKU「${sku}」重名，请更换名称`;
+              }
+            }
+          } else {
+            const folded = full.toLowerCase();
+            const skuFolded = sku.toLowerCase();
+            const hitsNormal = assignedNormal.has(folded) || (skuFolded && assignedNormalSkus.has(skuFolded));
+            if (autoDedupeOn && hitsNormal) {
+              const used = new Set([...reservedLocal, ...assignedAll]);
+              const usedSkus = new Set([...reservedSkusLocal, ...assignedAllSkus]);
+              segment = makeDedupedName(baseSeg, used, usedSkus, prefix, skuMode);
+              full = prefix ? `${prefix}/${segment}` : segment;
+              sku = normalizeSku(full, skuMode);
+              autoSuffixApplied = true;
+            }
+            assignedNormal.add(full.toLowerCase());
+            if (sku) assignedNormalSkus.add(sku.toLowerCase());
           }
-          const folded = full.toLowerCase();
-          if (!error && !trimmedOverride && autoDedupeOn && assignedLocal.has(folded)) {
-            const used = new Set([...reservedLocal, ...assignedLocal]);
-            segment = makeDedupedName(baseSeg, used, prefix);
-            full = prefix ? `${prefix}/${segment}` : segment;
-            autoSuffixApplied = true;
-          }
+
           if (!error) {
             const finalFolded = full.toLowerCase();
+            const finalSkuFolded = sku.toLowerCase();
             if (occupiedOutside.has(finalFolded)) {
               error = `与批次中其他正常图片「${full}」重名，请更换名称`;
+            } else if (finalSkuFolded && occupiedSkusOutside.has(finalSkuFolded)) {
+              error = `与批次中其他正常图片的云端 SKU「${sku}」重名，请更换名称`;
             } else {
               const list = activeUsage.get(finalFolded) || [];
               list.push(k);
               activeUsage.set(finalFolded, list);
+              if (finalSkuFolded) {
+                const slist = activeSkuUsage.get(finalSkuFolded) || [];
+                slist.push(k);
+                activeSkuUsage.set(finalSkuFolded, slist);
+              }
             }
-            assignedLocal.add(finalFolded);
+            assignedAll.add(finalFolded);
+            if (finalSkuFolded) assignedAllSkus.add(finalSkuFolded);
           } else {
             invalidCount += 1;
           }
         }
+
         perItem.set(k, {
           excluded,
           rawOverride,
           trimmedOverride,
           segment,
           full,
+          sku,
           error,
           autoSuffixApplied,
         });
       }
 
-      // Pass 2: mark any remaining duplicate collisions among active items.
       let collisionItems = 0;
       for (const [k, info] of perItem.entries()) {
         if (info.excluded || info.error) continue;
         const hits = activeUsage.get(info.full.toLowerCase()) || [];
+        const skuHits = info.sku ? (activeSkuUsage.get(info.sku.toLowerCase()) || []) : [];
         if (hits.length > 1) {
           info.error = `仍有 ${hits.length} 张图共用输出名「${info.full}」`;
+          collisionItems += 1;
+        } else if (skuHits.length > 1) {
+          info.error = `仍有 ${skuHits.length} 张图共用云端 SKU「${info.sku}」`;
           collisionItems += 1;
         }
       }
@@ -344,9 +447,10 @@ export function createNamingGuard({
       let unresolvedGroups = 0;
       const groupStates = groups.map(grp => {
         const activeCount = grp.items.filter(item => !perItem.get(normPathKey(item.path)).excluded).length;
-        const hasError = grp.items.some(item => Boolean(perItem.get(normPathKey(item.path)).error));
+        const isUnresolvedRule = Boolean(grp.rule_level && !autoDedupeOn && activeCount > 0);
+        const hasError = isUnresolvedRule || grp.items.some(item => Boolean(perItem.get(normPathKey(item.path)).error));
         if (hasError) unresolvedGroups += 1;
-        return {activeCount, hasError};
+        return {activeCount, hasError, isUnresolvedRule};
       });
 
       return {perItem, groupStates, unresolvedGroups, invalidCount, collisionItems};
@@ -356,11 +460,12 @@ export function createNamingGuard({
     dialog.id = 'naming-conflict-dialog';
     dialog.className = 'naming-conflict-dialog';
     dialog.setAttribute('aria-labelledby', 'naming-conflict-title');
+    const hasEditableGroup = groups.some(g => !g.rule_level);
     dialog.innerHTML = `
       <header class="conflict-dialog-header">
         <div>
           <h2 id="naming-conflict-title">${latest.conflicts?.length ? '处理重名冲突' : '重名自动补后缀明细'}</h2>
-          <p class="conflict-dialog-subtitle">以下操作仅影响本次导出命名，绝不修改或删除硬盘原文件。</p>
+          <p class="conflict-dialog-subtitle">以下操作仅影响本次导出内存参数，不写入偏好设置，绝不修改或删除硬盘原文件。</p>
         </div>
         <button type="button" class="icon" data-conflict-close aria-label="关闭">✕</button>
       </header>
@@ -368,7 +473,7 @@ export function createNamingGuard({
         <div class="conflict-toolbar-status" data-conflict-status aria-live="polite"></div>
         <div class="conflict-toolbar-actions">
           ${latest.suggest_grouped_layout ? '<button type="button" data-conflict-switch-grouped>切换按子文件夹分款</button>' : ''}
-          <button type="button" data-conflict-all-suffix>一键给全部重名补后缀</button>
+          ${hasEditableGroup ? '<button type="button" data-conflict-all-suffix>一键给全部重名补后缀</button>' : ''}
         </div>
       </div>
       <div class="conflict-dialog-body" data-conflict-body></div>
@@ -386,6 +491,7 @@ export function createNamingGuard({
     const statusHost = dialog.querySelector('[data-conflict-status]');
     const bodyHost = dialog.querySelector('[data-conflict-body]');
     const applyBtn = dialog.querySelector('[data-conflict-apply]');
+    let applying = false;
 
     function renderModal(preserveFocusPath = null) {
       const evalState = computeState();
@@ -397,7 +503,7 @@ export function createNamingGuard({
       } else {
         statusHost.innerHTML = `<span class="conflict-pill is-ok">✓ 所有重名已解决，可以安全导出</span>`;
       }
-      applyBtn.disabled = unresolvedGroups > 0 || invalidCount > 0;
+      applyBtn.disabled = applying || unresolvedGroups > 0 || invalidCount > 0;
 
       bodyHost.innerHTML = groups.map((grp, gIdx) => {
         const gs = groupStates[gIdx];
@@ -406,6 +512,9 @@ export function createNamingGuard({
           : gs.activeCount <= 1
             ? '<span class="conflict-group-badge is-ok">已去重</span>'
             : '<span class="conflict-group-badge is-ok">已区分</span>';
+        const ruleBanner = grp.rule_level
+          ? `<div class="conflict-rule-banner" role="alert">${esc(grp.resolution_hint || '当前平铺文件命名规则缺少 {scene:02} 或 {template}，修改单图名无法解决，请关闭弹窗调整文件规则或开启自动补后缀。')}</div>`
+          : '';
         return `<section class="conflict-group ${gs.hasError ? 'has-error' : 'is-resolved'}" data-conflict-group="${gIdx}">
           <header class="conflict-group-head">
             <div class="conflict-group-title">
@@ -413,8 +522,9 @@ export function createNamingGuard({
               <span class="conflict-reason-tag">${esc(grp.reason_label || '输出重名')}</span>
               ${statusBadge}
             </div>
-            <button type="button" class="conflict-mini-btn" data-conflict-group-suffix="${gIdx}">本组补后缀</button>
+            ${grp.rule_level ? '' : `<button type="button" class="conflict-mini-btn" data-conflict-group-suffix="${gIdx}">本组补后缀</button>`}
           </header>
+          ${ruleBanner}
           <div class="conflict-item-list">
             ${grp.items.map(item => {
               const k = normPathKey(item.path);
@@ -440,8 +550,8 @@ export function createNamingGuard({
                 </div>
                 <div class="conflict-rename-box">
                   <label>
-                    <span>本次输出名</span>
-                    <input type="text" maxlength="100" data-conflict-rename="${attr(item.path)}" value="${attr(inputValue)}" ${info.excluded ? 'disabled' : ''} placeholder="${attr(itemBaseSegment(item))}">
+                    <span>${isFlatOutput ? '本次基础名（不含后缀）' : '本次输出名'}</span>
+                    <input type="text" maxlength="100" data-conflict-rename="${attr(item.path)}" value="${attr(inputValue)}" ${info.excluded || grp.rule_level ? 'disabled' : ''} placeholder="${attr(itemBaseSegment(item))}">
                   </label>
                   <div class="conflict-rename-feedback" data-feedback-for="${attr(k)}">${
                     info.excluded
@@ -450,7 +560,7 @@ export function createNamingGuard({
                         ? `<small class="is-error">${esc(info.error)}</small>`
                         : info.autoSuffixApplied
                           ? `<small class="is-auto">已自动补后缀 → ${esc(info.full)}</small>`
-                          : `<small class="is-ok">输出 → ${esc(info.full)}</small>`
+                          : `<small class="is-ok">输出 → ${esc(info.full)}${info.sku && info.sku !== info.full ? `（SKU: ${esc(info.sku)}）` : ''}</small>`
                   }</div>
                 </div>
               </div>`;
@@ -477,7 +587,7 @@ export function createNamingGuard({
       } else {
         statusHost.innerHTML = `<span class="conflict-pill is-ok">✓ 所有重名已解决，可以安全导出</span>`;
       }
-      applyBtn.disabled = unresolvedGroups > 0 || invalidCount > 0;
+      applyBtn.disabled = applying || unresolvedGroups > 0 || invalidCount > 0;
       groups.forEach((grp, gIdx) => {
         const section = bodyHost.querySelector(`[data-conflict-group="${gIdx}"]`);
         const gs = groupStates[gIdx];
@@ -503,7 +613,7 @@ export function createNamingGuard({
                 ? `<small class="is-error">${esc(info.error)}</small>`
                 : info.autoSuffixApplied
                   ? `<small class="is-auto">已自动补后缀 → ${esc(info.full)}</small>`
-                  : `<small class="is-ok">输出 → ${esc(info.full)}</small>`;
+                  : `<small class="is-ok">输出 → ${esc(info.full)}${info.sku && info.sku !== info.full ? `（SKU: ${esc(info.sku)}）` : ''}</small>`;
           }
         }
       });
@@ -512,43 +622,65 @@ export function createNamingGuard({
     function autoSuffixGroups(targetIndices) {
       const evalState = computeState();
       const used = new Set(occupiedOutside);
+      const usedSkus = new Set(occupiedSkusOutside);
       for (const info of evalState.perItem.values()) {
-        if (!info.excluded && info.full) used.add(info.full.toLowerCase());
+        if (!info.excluded && info.full) {
+          used.add(info.full.toLowerCase());
+          if (info.sku) usedSkus.add(info.sku.toLowerCase());
+        }
       }
       for (const gIdx of targetIndices) {
         const grp = groups[gIdx];
-        if (!grp) continue;
-        const activeItems = grp.items.filter(item => !skippedMap.has(normPathKey(item.path)));
+        if (!grp || grp.rule_level) continue;
+        const activeItems = grp.items.filter(item => {
+          const k = normPathKey(item.path);
+          return !skippedMap.has(k) && !baseSkippedKeys.has(k);
+        });
         const seenInGroup = new Set();
+        const seenSkusInGroup = new Set();
         for (let i = 0; i < activeItems.length; i += 1) {
           const item = activeItems[i];
           const k = normPathKey(item.path);
           const prefix = itemPrefix(item);
           const baseSeg = itemBaseSegment(item);
           const curSeg = (overrideMap.get(k)?.value || '').trim() || baseSeg;
-          const curFullFolded = (prefix ? `${prefix}/${curSeg}` : curSeg).toLowerCase();
-          if (i === 0 && !occupiedOutside.has(curFullFolded)) {
+          const curFull = prefix ? `${prefix}/${curSeg}` : curSeg;
+          const curFullFolded = curFull.toLowerCase();
+          const curSkuFolded = normalizeSku(curFull, skuMode).toLowerCase();
+          const curFree = !seenInGroup.has(curFullFolded)
+            && !occupiedOutside.has(curFullFolded)
+            && (!curSkuFolded || (!seenSkusInGroup.has(curSkuFolded) && !occupiedSkusOutside.has(curSkuFolded)));
+          if ((i === 0 && !occupiedOutside.has(curFullFolded) && (!curSkuFolded || !occupiedSkusOutside.has(curSkuFolded))) || curFree) {
             seenInGroup.add(curFullFolded);
             used.add(curFullFolded);
+            if (curSkuFolded) {
+              seenSkusInGroup.add(curSkuFolded);
+              usedSkus.add(curSkuFolded);
+            }
             continue;
           }
-          if (!seenInGroup.has(curFullFolded) && !occupiedOutside.has(curFullFolded)) {
-            seenInGroup.add(curFullFolded);
-            used.add(curFullFolded);
-            continue;
-          }
-          const nextSeg = makeDedupedName(baseSeg, used, prefix);
-          const nextFullFolded = (prefix ? `${prefix}/${nextSeg}` : nextSeg).toLowerCase();
+          const nextSeg = makeDedupedName(baseSeg, used, usedSkus, prefix, skuMode);
+          const nextFull = prefix ? `${prefix}/${nextSeg}` : nextSeg;
+          const nextFullFolded = nextFull.toLowerCase();
+          const nextSkuFolded = normalizeSku(nextFull, skuMode).toLowerCase();
           overrideMap.set(k, {path: item.path, value: nextSeg});
           seenInGroup.add(nextFullFolded);
           used.add(nextFullFolded);
+          if (nextSkuFolded) {
+            seenSkusInGroup.add(nextSkuFolded);
+            usedSkus.add(nextSkuFolded);
+          }
         }
       }
       renderModal();
     }
 
+    dialog.addEventListener('cancel', (event) => {
+      if (applying) event.preventDefault();
+    });
     dialog.addEventListener('close', () => dialog.remove(), {once: true});
     dialog.addEventListener('input', (event) => {
+      if (applying) return;
       const inputEl = event.target.closest('[data-conflict-rename]');
       if (!inputEl) return;
       const path = inputEl.dataset.conflictRename;
@@ -565,6 +697,7 @@ export function createNamingGuard({
     });
 
     dialog.addEventListener('change', (event) => {
+      if (applying) return;
       const toggle = event.target.closest('[data-conflict-toggle]');
       if (!toggle) return;
       const path = toggle.dataset.conflictToggle;
@@ -575,6 +708,7 @@ export function createNamingGuard({
     });
 
     dialog.addEventListener('click', async (event) => {
+      if (applying) return;
       if (event.target === dialog || event.target.closest('[data-conflict-close]')) {
         dialog.close();
         return;
@@ -610,32 +744,50 @@ export function createNamingGuard({
       if (event.target.closest('[data-conflict-apply]')) {
         const evalState = computeState();
         if (evalState.unresolvedGroups > 0 || evalState.invalidCount > 0) return;
+        if (getInput().trim() !== inputSnapshot) {
+          notify('印花目录已切换，请重新检查重名。', true);
+          dialog.close();
+          return;
+        }
+        applying = true;
         applyBtn.disabled = true;
+        dialog.querySelectorAll('[data-conflict-close]').forEach(btn => { btn.disabled = true; });
         try {
-          const nextSkipped = [...skippedMap.values()];
+          const nextExcluded = [...skippedMap.values()];
           const nextOverrides = {};
           for (const [k, entry] of overrideMap.entries()) {
             const trimmed = String(entry.value || '').trim();
-            if (trimmed && !skippedMap.has(k)) {
+            if (trimmed && !skippedMap.has(k) && !baseSkippedKeys.has(k)) {
               nextOverrides[entry.path] = trimmed;
             }
           }
-          await applyResolution({skipped_artworks: nextSkipped, name_overrides: nextOverrides});
-          const verified = await runPreflightNow(true);
-          if (verified?.conflicts?.length) {
-            notify(`仍有 ${verified.conflicts.length} 组重名冲突，请继续处理。`, true);
+          // Dry-run verify candidate resolution on server BEFORE touching any app state or preferences.
+          const verified = await verifyCandidate({excluded_paths: nextExcluded, name_overrides: nextOverrides});
+          if (!verified || verified.conflicts?.length || verified.error) {
+            notify(verified?.error || `仍有 ${verified?.conflicts?.length || 1} 组重名冲突，请继续处理。`, true);
+            applying = false;
             applyBtn.disabled = false;
+            dialog.querySelectorAll('[data-conflict-close]').forEach(btn => { btn.disabled = false; });
             return;
           }
+          if (getInput().trim() !== inputSnapshot) {
+            notify('印花目录已切换，已取消应用旧调整。', true);
+            dialog.close();
+            return;
+          }
+          await applyResolution({excluded_paths: nextExcluded, name_overrides: nextOverrides});
+          await runPreflightNow(true);
           dialog.close();
           if (onContinue) {
             await onContinue();
           } else {
-            notify('已应用本次临时命名与跳过设置（原文件未修改）');
+            notify('已应用本次临时命名与跳过设置（不写入偏好，原文件未修改）');
           }
         } catch (error) {
           notify(error.message, true);
+          applying = false;
           applyBtn.disabled = false;
+          dialog.querySelectorAll('[data-conflict-close]').forEach(btn => { btn.disabled = false; });
         }
       }
     });

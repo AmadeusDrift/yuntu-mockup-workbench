@@ -2764,20 +2764,22 @@ dialog.naming-conflict-dialog::backdrop {
 }
 
 .conflict-dialog-body {
-  flex: 1;
+  flex: 1 1 auto;
   min-height: 0;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
   padding: 16px 20px;
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 14px;
-  align-content: start;
 }
 
 .conflict-group {
+  flex: 0 0 auto;
   border: 1px solid var(--v15-border);
   border-radius: var(--v15-r-md);
   background: var(--v15-surface);
-  overflow: hidden;
+  overflow: visible;
 }
 
 .conflict-group.has-error {
@@ -2792,6 +2794,24 @@ dialog.naming-conflict-dialog::backdrop {
   padding: 9px 14px;
   background: var(--v15-surface-soft);
   border-bottom: 1px solid var(--v15-border-soft);
+  border-radius: calc(var(--v15-r-md) - 1px) calc(var(--v15-r-md) - 1px) 0 0;
+}
+
+.conflict-rule-banner {
+  padding: 9px 14px;
+  background: var(--v15-danger-bg);
+  border-bottom: 1px solid var(--v15-danger-border);
+  color: var(--v15-danger-ink);
+  font-size: 12px;
+  line-height: 1.55;
+  font-weight: 500;
+}
+
+.guard-cap-hint {
+  display: block;
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--v15-muted);
 }
 
 .conflict-group-title {

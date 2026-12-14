@@ -213,7 +213,14 @@ def create_server(service, port=0, identity=None):
                         restored_duplicates=data.get('restored_duplicates'),
                     )
                 elif route == '/api/overview-invert':
-                    result = service.invert_overview_selection(data['folder'], data.get('exclude'), data['added'], data['selected'])
+                    result = service.invert_overview_selection(
+                        data['folder'], data.get('exclude'), data['added'], data['selected'],
+                        recursive=data.get('recursive', True),
+                        exclude_junk_dirs=data.get('exclude_junk_dirs', False),
+                        junk_dir_keywords=data.get('junk_dir_keywords'),
+                        prefer_png_over_jpg=data.get('prefer_png_over_jpg', False),
+                        restored_duplicates=data.get('restored_duplicates'),
+                    )
                 elif route == '/api/preferences':
                     result = service.save_preferences(data)
                 elif route == '/api/open-output':
