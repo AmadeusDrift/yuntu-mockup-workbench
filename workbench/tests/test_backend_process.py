@@ -78,6 +78,7 @@ class BackendProcessTests(unittest.TestCase):
                 exited.wait(timeout=10)
                 dead_pid = exited.pid
 
+                module.release_update(profile, install_root=program, owner_pid=os.getpid())
                 module.hold_update(profile, install_root=program, ttl=600, pid=dead_pid, phase='installer')
                 self.assertFalse(module.updating(profile))
                 self.assertFalse((profile / 'backend-update.json').exists(), 'stale profile lock must be deleted')
@@ -171,6 +172,73 @@ class BackendProcessTests(unittest.TestCase):
             self.assertTrue(module.release_update(profile, install_root=program, owner_pid=other_pid, allow_unowned=True))
             self.assertFalse((profile / 'backend-update.json').exists())
 
+    def test_process_b_cli_cannot_overwrite_or_clear_process_a_live_lock(self):
+        module = self.backend()
+        script = Path(module.__file__).resolve()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            program = root / 'installation'
+            program.mkdir()
+            profile = root / 'profile'
+            profile.mkdir()
+
+            # Process A (current live PID) acquires the update lock.
+            pid_a = os.getpid()
+            pid_b = pid_a + 999999
+            module.hold_update(profile, install_root=program, ttl=600, pid=pid_a, phase='stopping')
+
+            # Direct hold_update from Process B must be rejected and leave Process A's lock untouched.
+            with self.assertRaisesRegex(RuntimeError, '套图工作台正在更新'):
+                module.hold_update(profile, install_root=program, ttl=600, pid=pid_b, phase='stopping')
+            self.assertEqual(json.loads((profile / 'backend-update.json').read_text(encoding='utf-8'))['pid'], pid_a)
+            self.assertEqual(json.loads((program / module.INSTALL_UPDATE_MARKER).read_text(encoding='utf-8'))['pid'], pid_a)
+
+            # CLI --stop --for-update --update-pid B must fail and leave Process A's lock untouched.
+            proc_stop = subprocess.run(
+                [sys.executable, '-I', '-X', 'utf8', '-B', str(script),
+                 '--data-root', str(profile), '--stop', '--for-update', '--update-pid', str(pid_b)],
+                capture_output=True, text=True, encoding='utf-8',
+            )
+            self.assertNotEqual(proc_stop.returncode, 0)
+            self.assertIn('套图工作台正在更新', proc_stop.stderr)
+            self.assertEqual(json.loads((profile / 'backend-update.json').read_text(encoding='utf-8'))['pid'], pid_a)
+
+            # CLI --hold-update --update-pid B must fail and leave Process A's lock untouched.
+            proc_hold = subprocess.run(
+                [sys.executable, '-I', '-X', 'utf8', '-B', str(script),
+                 '--data-root', str(profile), '--hold-update', '--update-pid', str(pid_b)],
+                capture_output=True, text=True, encoding='utf-8',
+            )
+            self.assertNotEqual(proc_hold.returncode, 0)
+            self.assertEqual(json.loads((profile / 'backend-update.json').read_text(encoding='utf-8'))['pid'], pid_a)
+
+            # CLI --clear-update --update-pid B (and --clear-update without pid) must NOT delete Process A's live lock.
+            for extra in (['--clear-update', '--update-pid', str(pid_b)], ['--clear-update']):
+                proc_clear = subprocess.run(
+                    [sys.executable, '-I', '-X', 'utf8', '-B', str(script), '--data-root', str(profile), *extra],
+                    capture_output=True, text=True, encoding='utf-8', check=True,
+                )
+                self.assertEqual(json.loads(proc_clear.stdout)['ok'], True)
+                self.assertTrue((profile / 'backend-update.json').exists(), f'{extra} must not delete live lock of PID A')
+                self.assertEqual(json.loads((profile / 'backend-update.json').read_text(encoding='utf-8'))['pid'], pid_a)
+
+            # While update_mutex is held by installer A, hold_update must reject even if markers aren't written yet.
+            module.release_update(profile, install_root=program, owner_pid=pid_a)
+            with module.update_mutex(program):
+                with self.assertRaisesRegex(RuntimeError, '套图工作台正在更新'):
+                    module.hold_update(profile, install_root=program, ttl=600, pid=pid_b, phase='stopping')
+                self.assertFalse((profile / 'backend-update.json').exists())
+
+            # Process A itself CAN clear its own lock via CLI --clear-update --update-pid A.
+            module.hold_update(profile, ttl=600, pid=pid_a, phase='stopping')
+            proc_clear_a = subprocess.run(
+                [sys.executable, '-I', '-X', 'utf8', '-B', str(script),
+                 '--data-root', str(profile), '--clear-update', '--update-pid', str(pid_a)],
+                capture_output=True, text=True, encoding='utf-8', check=True,
+            )
+            self.assertEqual(json.loads(proc_clear_a.stdout)['ok'], True)
+            self.assertFalse((profile / 'backend-update.json').exists())
+
     def test_process_alive_treats_access_denied_as_alive_on_windows(self):
         module = self.backend()
         if os.name != 'nt':
@@ -244,16 +312,18 @@ class BackendProcessTests(unittest.TestCase):
             self.assertNotIn('OLD_STALE_LOG_LINE_MUST_NOT_LEAK', str(ctx_empty.exception))
             self.assertNotIn('最近日志：', str(ctx_empty.exception))
 
-            # Case 2: start() appends new error lines containing JSON secrets, Basic/Bearer auth, and multi-value Cookie.
+            # Case 2: start() appends new error lines containing JSON secrets (incl. single-quoted password & numeric token),
+            # OAuth/Signature/Basic/Bearer Authorization, Proxy-Authorization, and multi-value Cookie.
             def fake_start_append(data_root, version):
                 with (Path(data_root) / 'backend.log').open('a', encoding='utf-8') as stream:
                     stream.write(
                         'Traceback (most recent call last):\n'
                         '  File "server.py", line 18, in <module>\n'
                         '    boot()\n'
-                        'RuntimeError: 端口绑定失败 {"token": "tok_json_1", "api_key": "ak_json_2", "secret": "sec_3", "password": "pw 4"}\n'
-                        'Authorization: Basic dXNlcjpwYXNzMTIz\n'
-                        'Authorization: Bearer super-secret-token-123\n'
+                        'RuntimeError: 端口绑定失败 {"token": 123456, "api_key": "ak_json_2", "secret": "sec_3", "password": "can\'t break \\"me\\"", "access_key": "AKIA999"}\n'
+                        'Authorization: OAuth oauth_consumer_key="ck_secret", oauth_signature="oauth_sig_secret"\n'
+                        'Authorization: Signature keyId="kid_secret", signature="sig_val_secret"\n'
+                        'Proxy-Authorization: Basic cHJveHk6c2VjcmV0MTIz\n'
                         'Cookie: sid=cookie_secret_a; csrftoken=cookie_secret_b; session=cookie_secret_c\n'
                     )
                 return FakeChild()
@@ -268,18 +338,37 @@ class BackendProcessTests(unittest.TestCase):
             self.assertIn('端口绑定失败', message)
             self.assertNotIn('OLD_STALE_LOG_LINE_MUST_NOT_LEAK', message)
             for leaked in (
-                'tok_json_1',
+                '123456',
                 'ak_json_2',
                 'sec_3',
-                'pw 4',
-                'dXNlcjpwYXNzMTIz',
-                'super-secret-token-123',
+                "can't",
+                'AKIA999',
+                'ck_secret',
+                'oauth_sig_secret',
+                'kid_secret',
+                'sig_val_secret',
+                'cHJveHk6c2VjcmV0MTIz',
                 'cookie_secret_a',
                 'cookie_secret_b',
                 'cookie_secret_c',
             ):
                 self.assertNotIn(leaked, message, f'secret leaked: {leaked}')
             self.assertIn('[REDACTED]', message)
+
+            # Case 3: >8192-byte Cookie line crossing the truncation window discards the partial first line so no cookie leaks.
+            big_log = root / 'big-backend.log'
+            giant_cookie = 'Cookie: ' + '; '.join(f'k{i}=HUGE_COOKIE_SECRET_{i:04d}' for i in range(450))
+            self.assertGreater(len(giant_cookie.encode('utf-8')), 9000)
+            big_log.write_text(giant_cookie + '\nRuntimeError: 实际启动失败原因\n', encoding='utf-8')
+            summary_multi = module.read_log_tail_summary(big_log, start_offset=0)
+            self.assertIn('实际启动失败原因', summary_multi)
+            self.assertNotIn('HUGE_COOKIE_SECRET_', summary_multi)
+
+            # Case 4: >8192-byte single line with NO newline after truncation returns empty instead of leaking headless tail.
+            single_line_log = root / 'single-cookie.log'
+            single_line_log.write_text(giant_cookie, encoding='utf-8')
+            summary_single = module.read_log_tail_summary(single_line_log, start_offset=0)
+            self.assertEqual(summary_single, '')
 
 
 if __name__ == '__main__':

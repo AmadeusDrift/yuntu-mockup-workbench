@@ -1073,12 +1073,24 @@ test('8. updater hardening: -I -X utf8 -B flag, friendly updating notice, clean 
     assert.equal(c.errorBoxes[0].content, '正在更新缓存失败');
     assert.doesNotMatch(c.errorBoxes[0].content, /Command failed|Traceback/);
 
-    // 8c. stopBackend(true) passes --for-update with current process PID and 600s TTL; clearUpdateMarkerFiles preserves another live PID.
+    // 8c. stopBackend(true) passes --for-update with current process PID and 600s TTL;
+    // writeUpdateHandoffLock / bindUpdateHoldPid / clearUpdateMarkerFiles must never overwrite or delete another live PID's lock.
     const mainSrc = fs.readFileSync(MAIN_PATH, 'utf8');
     assert.match(mainSrc, /'--for-update','--update-pid',String\(process\.pid\),'--update-ttl','600','--update-phase','stopping'/);
+    const {isActiveMarker, writeUpdateHandoffLock, bindUpdateHoldPid, clearUpdateMarkerFiles} = u.mainExports;
+    const ownerMarker = path.join(dirUpdating, 'backend-update.json');
+    fs.writeFileSync(ownerMarker, JSON.stringify({until: Date.now() / 1000 + 600, pid: process.pid, phase: 'install'}));
+    const otherPid = process.pid + 999999;
+    writeUpdateHandoffLock(45, 'handoff', otherPid);
+    assert.equal(JSON.parse(fs.readFileSync(ownerMarker, 'utf8')).pid, process.pid, 'writeUpdateHandoffLock must not overwrite live other PID');
+    bindUpdateHoldPid(otherPid, 600, 'installer', otherPid);
+    assert.equal(JSON.parse(fs.readFileSync(ownerMarker, 'utf8')).pid, process.pid, 'bindUpdateHoldPid must not overwrite live other PID');
+    clearUpdateMarkerFiles(otherPid);
+    assert.equal(fs.existsSync(ownerMarker), true, 'clearUpdateMarkerFiles must not delete live other PID');
+    clearUpdateMarkerFiles(process.pid);
+    assert.equal(fs.existsSync(ownerMarker), false, 'clearUpdateMarkerFiles must delete own PID lock');
 
     // 8d. isActiveMarker respects live PID & legacy marker, and auto-deletes dead PID marker.
-    const {isActiveMarker} = u.mainExports;
     const markerPath = path.join(dirLock, 'backend-update.json');
     fs.writeFileSync(markerPath, JSON.stringify({until: Date.now() / 1000 + 300, pid: process.pid, phase: 'installer'}));
     assert.equal(isActiveMarker(markerPath), true, 'live PID marker must remain active');

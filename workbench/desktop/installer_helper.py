@@ -376,9 +376,9 @@ def main():
                     raise UpdateError('另一个安装程序正在更新，请等待它完成。',10)
                 can_release=True
                 if args.action in ('install','stop'):
-                    hold_update(args.data_root,install_root=args.target,pid=owner_pid,phase=args.action)
+                    hold_update(args.data_root,install_root=args.target,pid=owner_pid,phase=args.action,acquire_mutex=False)
                 elif args.action=='check' and has_update_marker(args.data_root,install_root=args.target):
-                    hold_update(args.data_root,install_root=args.target,pid=owner_pid,phase='check')
+                    hold_update(args.data_root,install_root=args.target,pid=owner_pid,phase='check',acquire_mutex=False)
                 if args.action=='stop':
                     close_applications(args.target,args.data_root)
                     message='后台已停止，批次进度已保存。'

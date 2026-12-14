@@ -1,5 +1,7 @@
 """Find or start the single local worker for a desktop configuration directory."""
 import argparse
+from contextlib import contextmanager, nullcontext
+import hashlib
 import json
 import os
 import re
@@ -20,22 +22,24 @@ LOCAL = build_opener(ProxyHandler({}))
 INSTALL_UPDATE_MARKER = '.workbench-mcp-update.json'
 HANDOFF_UPDATE_TTL = 45
 INSTALL_UPDATE_TTL = 600
+_SENSITIVE_KEY_PART = (
+    r'[a-z0-9_-]*(?:proxy-authorization|authorization|set-cookie|cookie|'
+    r'password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|'
+    r'private[_-]?key|signature|credential|auth)[a-z0-9_-]*'
+)
 _JSON_SENSITIVE_RE = re.compile(
-    r'((?:\\?["\'])(?:[a-z0-9_-]*(?:authorization|cookie|set-cookie|token|password|passwd|secret|api[_-]?key))[a-z0-9_-]*(?:\\?["\'])\s*:\s*)'
-    r'(\\?["\'])(?:\\.|[^"\'\\])*\2',
+    rf'((?:\\?["\']){_SENSITIVE_KEY_PART}(?:\\?["\'])\s*[:=]\s*)'
+    r'(?:"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|\\"(?:\\\\.|[^"\\])*\\"|[^\s,}\]]+)',
     re.IGNORECASE,
 )
-_COOKIE_HEADER_RE = re.compile(
-    r'\b(set-cookie|cookie)(\s*[:=]\s*)([^\r\n]+)',
-    re.IGNORECASE,
-)
-_AUTH_HEADER_RE = re.compile(
-    r'\b(authorization)(\s*[:=]\s*)(?:(digest|aws4-hmac-sha256)\s+([^\r\n]+)|(?:([a-z][a-z0-9._-]{1,24})\s+)?(\S+))',
+_SENSITIVE_HEADER_RE = re.compile(
+    r'(?<!["\'])\b(proxy-authorization|authorization|set-cookie|cookie)(\s*[:=]\s*)([^\r\n]+)',
     re.IGNORECASE,
 )
 _KV_SENSITIVE_RE = re.compile(
-    r'\b([a-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key))(\s*[:=]\s*)(\S+)'
-    r'|\b(bearer|basic)(\s+)(\S+)',
+    rf'(?<!["\'])\b({_SENSITIVE_KEY_PART})(\s*[:=]\s*)'
+    r'(?:"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s,;&}\]]+)'
+    r'|\b(bearer|basic|oauth|signature)(\s+)([^\r\n]+)',
     re.IGNORECASE,
 )
 
@@ -173,6 +177,44 @@ def updating(data_root):
     return profile_active or install_active
 
 
+@contextmanager
+def update_mutex(target):
+    if target is None or os.name != 'nt':
+        yield
+        return
+    import msvcrt
+    target_path = Path(os.path.abspath(target))
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    name = '.yuntu-update-lock-' + hashlib.sha256(str(target_path).casefold().encode()).hexdigest()[:16] + '.lock'
+    with (target_path.parent / name).open('a+b') as stream:
+        stream.seek(0)
+        stream.write(b'0')
+        stream.flush()
+        stream.seek(0)
+        try:
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise RuntimeError('套图工作台正在更新，请稍后重试。') from exc
+        try:
+            yield
+        finally:
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def probe_update_mutex_free(target):
+    if target is None or os.name != 'nt':
+        return True
+    target_path = Path(os.path.abspath(target))
+    if not target_path.parent.is_dir():
+        return True
+    try:
+        with update_mutex(target_path):
+            return True
+    except RuntimeError:
+        return False
+
+
 def write_marker(path, *, ttl=INSTALL_UPDATE_TTL, pid=None, phase=None):
     payload = {'until': time.time() + ttl}
     if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
@@ -187,12 +229,30 @@ def write_marker(path, *, ttl=INSTALL_UPDATE_TTL, pid=None, phase=None):
         temporary.unlink(missing_ok=True)
 
 
-def hold_update(data_root, *, install_root=None, ttl=INSTALL_UPDATE_TTL, pid=None, phase=None):
+def hold_update(
+    data_root,
+    *,
+    install_root=None,
+    ttl=INSTALL_UPDATE_TTL,
+    pid=None,
+    phase=None,
+    enforce_owner=True,
+    allowed_owner_pid=None,
+    acquire_mutex=True,
+):
     root = Path(data_root)
-    root.mkdir(parents=True, exist_ok=True)
-    write_marker(root / 'backend-update.json', ttl=ttl, pid=pid, phase=phase)
-    if install_root and Path(install_root).is_dir():
-        write_marker(Path(install_root) / INSTALL_UPDATE_MARKER, ttl=ttl, pid=pid, phase=phase)
+    mutex_target = Path(install_root) if (install_root and Path(install_root).is_dir()) else None
+    lock_ctx = update_mutex(mutex_target) if (acquire_mutex and mutex_target is not None) else nullcontext()
+    with lock_ctx:
+        if enforce_owner:
+            allowed = {p for p in (pid, allowed_owner_pid) if isinstance(p, int) and not isinstance(p, bool) and p > 0}
+            live_owner = find_live_update_owner(root, install_root=install_root)
+            if live_owner is not None and live_owner not in allowed:
+                raise RuntimeError('套图工作台正在更新，请稍后重试。')
+        root.mkdir(parents=True, exist_ok=True)
+        write_marker(root / 'backend-update.json', ttl=ttl, pid=pid, phase=phase)
+        if install_root and Path(install_root).is_dir():
+            write_marker(Path(install_root) / INSTALL_UPDATE_MARKER, ttl=ttl, pid=pid, phase=phase)
 
 
 def release_marker(path, *, owner_pid=None, allow_unowned=True):
@@ -231,19 +291,12 @@ def release_update(data_root, *, install_root=None, owner_pid=None, allow_unowne
 
 
 def _sanitize_log_line(line):
-    text = _JSON_SENSITIVE_RE.sub(lambda m: f'{m.group(1)}{m.group(2)}[REDACTED]{m.group(2)}', line)
-    text = _COOKIE_HEADER_RE.sub(lambda m: f'{m.group(1)}{m.group(2)}[REDACTED]', text)
-    def replace_auth(match):
-        if match.group(3) is not None:
-            return f'{match.group(1)}{match.group(2)}{match.group(3)} [REDACTED]'
-        if match.group(5) is not None:
-            return f'{match.group(1)}{match.group(2)}{match.group(5)} [REDACTED]'
-        return f'{match.group(1)}{match.group(2)}[REDACTED]'
-    text = _AUTH_HEADER_RE.sub(replace_auth, text)
+    text = _JSON_SENSITIVE_RE.sub(lambda m: f'{m.group(1)}"[REDACTED]"', line)
+    text = _SENSITIVE_HEADER_RE.sub(lambda m: f'{m.group(1)}{m.group(2)}[REDACTED]', text)
     def replace_kv(match):
         if match.group(1) is not None:
             return f'{match.group(1)}{match.group(2)}[REDACTED]'
-        return f'{match.group(4)}{match.group(5)}[REDACTED]'
+        return f'{match.group(3)}{match.group(4)}[REDACTED]'
     text = _KV_SENSITIVE_RE.sub(replace_kv, text)
     return text.strip()
 
@@ -257,19 +310,33 @@ def read_log_tail_summary(log_path, *, start_offset=None, max_lines=5, max_chars
         if size <= 0:
             return ''
         window = 8192
+        truncated = False
         if start_offset is not None:
             if size <= start_offset:
                 return ''
-            offset = max(start_offset, size - window)
+            if size - start_offset > window:
+                offset = size - window
+                truncated = True
+            else:
+                offset = start_offset
         else:
-            offset = max(0, size - window)
+            if size > window:
+                offset = size - window
+                truncated = True
+            else:
+                offset = 0
         with path.open('rb') as stream:
             stream.seek(offset)
             raw = stream.read(size - offset)
     except OSError:
         return ''
-    text = raw.decode('utf-8', errors='replace')
-    raw_lines = text.replace('\r\n', '\n').split('\n')
+    text = raw.decode('utf-8', errors='replace').replace('\r\n', '\n')
+    if truncated:
+        if '\n' in text:
+            text = text.split('\n', 1)[1]
+        else:
+            return ''
+    raw_lines = text.split('\n')
     last_tb = -1
     for index, line in enumerate(raw_lines):
         if line.strip().startswith('Traceback (most recent call last):'):
@@ -407,45 +474,52 @@ def main():
     parser.add_argument('--resolve-data-root', action='store_true')
     args = parser.parse_args()
     root = args.data_root.resolve() if args.data_root else default_data_root()
+    install_root = EXECUTABLE.parent if EXECUTABLE.is_file() else None
     if args.resolve_data_root:
         result = {'dataRoot': str(root)}
     elif args.clear_update:
+        allow_unowned = probe_update_mutex_free(install_root)
+        owner_pid = args.update_pid if args.update_pid is not None else os.getpid()
         release_update(
             root,
-            install_root=EXECUTABLE.parent,
-            owner_pid=args.update_pid,
-            allow_unowned=True,
+            install_root=install_root,
+            owner_pid=owner_pid,
+            allow_unowned=allow_unowned,
         )
         result = {'ok': True}
     elif args.hold_update:
         ttl = args.update_ttl if args.update_ttl is not None else INSTALL_UPDATE_TTL
         hold_update(
             root,
-            install_root=EXECUTABLE.parent if EXECUTABLE.is_file() else None,
+            install_root=install_root,
             ttl=ttl,
             pid=args.update_pid,
             phase=args.update_phase or 'installer',
+            enforce_owner=True,
         )
         result = {'ok': True}
     elif args.stop:
+        acquired = False
         if args.for_update:
             default_ttl = INSTALL_UPDATE_TTL if args.update_pid else HANDOFF_UPDATE_TTL
             default_phase = 'stopping' if args.update_pid else 'handoff'
             ttl = args.update_ttl if args.update_ttl is not None else default_ttl
             hold_update(
                 root,
-                install_root=EXECUTABLE.parent if EXECUTABLE.is_file() else None,
+                install_root=install_root,
                 ttl=ttl,
                 pid=args.update_pid,
                 phase=args.update_phase or default_phase,
+                enforce_owner=True,
             )
+            acquired = True
         try:
             result = stop_backend(root)
         except Exception:
-            if args.for_update:
+            if acquired:
                 release_update(
                     root,
-                    install_root=EXECUTABLE.parent,
+                    install_root=install_root,
                     owner_pid=args.update_pid,
                     allow_unowned=args.update_pid is None,
                 )

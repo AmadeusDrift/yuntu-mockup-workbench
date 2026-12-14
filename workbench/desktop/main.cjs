@@ -219,33 +219,52 @@ function writeUpdateMarkerFile(filePath, payload) {
   }
 }
 
-function writeUpdateHandoffLock(ttlSeconds = 45, phase = 'handoff') {
+function hasOtherLiveOwner(filePath, allowedPids) {
+  try {
+    const marker = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (typeof marker.until !== 'number' || marker.until * 1000 <= Date.now()) return false;
+    if (!Number.isInteger(marker.pid) || marker.pid <= 0) return false;
+    if (allowedPids.has(marker.pid)) return false;
+    return isProcessAlive(marker.pid);
+  } catch {
+    return false;
+  }
+}
+
+function writeUpdateHandoffLock(ttlSeconds = 45, phase = 'handoff', ownerPid = process.pid) {
   const payload = {until: Date.now() / 1000 + ttlSeconds, phase};
+  const allowed = new Set(Number.isInteger(ownerPid) && ownerPid > 0 ? [ownerPid] : []);
   try {
     fs.mkdirSync(dataRoot, {recursive: true});
-    writeUpdateMarkerFile(path.join(dataRoot, 'backend-update.json'), payload);
+    const profileMarker = path.join(dataRoot, 'backend-update.json');
+    if (!hasOtherLiveOwner(profileMarker, allowed)) writeUpdateMarkerFile(profileMarker, payload);
   } catch {}
   try {
     const exePath = app.getPath('exe');
     const exeDir = path.dirname(exePath);
     if (fs.existsSync(exePath) && fs.existsSync(exeDir)) {
-      writeUpdateMarkerFile(path.join(exeDir, '.workbench-mcp-update.json'), payload);
+      const installMarker = path.join(exeDir, '.workbench-mcp-update.json');
+      if (!hasOtherLiveOwner(installMarker, allowed)) writeUpdateMarkerFile(installMarker, payload);
     }
   } catch {}
 }
 
-function bindUpdateHoldPid(pid, ttlSeconds = 600, phase = 'installer') {
+function bindUpdateHoldPid(pid, ttlSeconds = 600, phase = 'installer', expectedOwnerPid = process.pid) {
   if (!Number.isInteger(pid) || pid <= 0) return;
   const payload = {until: Date.now() / 1000 + ttlSeconds, pid, phase};
+  const allowed = new Set([pid]);
+  if (Number.isInteger(expectedOwnerPid) && expectedOwnerPid > 0) allowed.add(expectedOwnerPid);
   try {
     fs.mkdirSync(dataRoot, {recursive: true});
-    writeUpdateMarkerFile(path.join(dataRoot, 'backend-update.json'), payload);
+    const profileMarker = path.join(dataRoot, 'backend-update.json');
+    if (!hasOtherLiveOwner(profileMarker, allowed)) writeUpdateMarkerFile(profileMarker, payload);
   } catch {}
   try {
     const exePath = app.getPath('exe');
     const exeDir = path.dirname(exePath);
     if (fs.existsSync(exePath) && fs.existsSync(exeDir)) {
-      writeUpdateMarkerFile(path.join(exeDir, '.workbench-mcp-update.json'), payload);
+      const installMarker = path.join(exeDir, '.workbench-mcp-update.json');
+      if (!hasOtherLiveOwner(installMarker, allowed)) writeUpdateMarkerFile(installMarker, payload);
     }
   } catch {}
 }
