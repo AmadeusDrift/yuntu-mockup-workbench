@@ -237,7 +237,7 @@ def create_server(service, port=0, identity=None):
     return ThreadingHTTPServer(('127.0.0.1', port), Handler)
 
 
-def finish_shutdown(service, server, timeout=30.0):
+def finish_shutdown(service, server, timeout=180.0):
     now = time.monotonic()
     deadline = now + timeout
     proc_timeout = min(timeout, float(getattr(service.cloud, 'process_exit_timeout', 10.0)))

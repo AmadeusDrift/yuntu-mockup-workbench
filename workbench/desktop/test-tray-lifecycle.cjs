@@ -571,15 +571,17 @@ test('4. before-quit does not skip stopBackend and --quit-on-close compatibility
   }
 });
 
-test('5. installUpdate enforces strict 45s timeout with /api/progress budget, wakes hidden window, and isolates stoppingForUpdate', async () => {
+test('5. installUpdate offers 60s wait extension after 45s with /api/progress budget, wakes hidden window, and defers cleanly without error', async () => {
   const source = fs.readFileSync(MAIN_PATH, 'utf8').split('async function installUpdate() {')[1].split('\nfunction api(')[0];
   let fakeNow = 1_700_000_000_000;
   let progressPolls = 0;
   const budgets = [];
+  const dialogs = [];
   let shownCalls = 0;
   let stopped = 0;
   let spawned = 0;
   let clearUpdateCalls = 0;
+  let reconnectCalls = 0;
 
   const updater = {
     busy: false,
@@ -588,6 +590,7 @@ test('5. installUpdate enforces strict 45s timeout with /api/progress budget, wa
     set(next) { this.state = next; }
   };
 
+  const dialogQueue = [0, 0, 1]; // confirm update -> wait 60s -> defer (暂不更新)
   const context = {
     updater,
     installInFlight: false,
@@ -598,7 +601,14 @@ test('5. installUpdate enforces strict 45s timeout with /api/progress budget, wa
     path,
     window: {destroy() {}, isDestroyed: () => false},
     showMainWindow: () => { shownCalls++; },
-    dialog: {showMessageBox: async () => ({response: 0}), showErrorBox() {}},
+    reconnectBackend: async () => { reconnectCalls++; return {ok: true}; },
+    dialog: {
+      showMessageBox: async (_parent, opts) => {
+        dialogs.push(opts);
+        return {response: dialogQueue.length ? dialogQueue.shift() : 1};
+      },
+      showErrorBox() {}
+    },
     backendCommand: async args => { if (args.includes('--clear-update')) clearUpdateCalls++; return {ok: true}; },
     api: async (route, _body, timeoutMs) => {
       if (route === '/api/control') return {ok: true};
@@ -619,16 +629,18 @@ test('5. installUpdate enforces strict 45s timeout with /api/progress budget, wa
   vm.runInContext('async function installUpdate() {' + source, context);
 
   await context.installUpdate();
-  assert.equal(shownCalls, 1, 'hidden window must be woken before showing update confirmation dialog');
-  assert.equal(context.installInFlight, false, 'installInFlight must roll back after timeout');
-  assert.equal(context.closing, false, 'closing must remain false on timeout');
-  assert.equal(stopped, 0, 'stopBackend must not be called after timeout');
-  assert.equal(spawned, 0, 'installer must not be spawned after timeout');
-  assert.equal(clearUpdateCalls, 0, 'timeout before stoppingForUpdate must not run --clear-update');
-  assert.equal(updater.state.status, 'error');
-  assert.match(updater.state.message, /45\s*秒/);
-  assert.match(updater.state.message, /超时/);
-  assert(progressPolls >= 180, `expected /api/progress polling over 45s (~180 polls), got ${progressPolls}`);
+  assert.equal(shownCalls, 3, 'hidden window must be woken for initial confirmation and each wait-extension dialog');
+  assert.equal(dialogs.length, 3);
+  assert.deepEqual([...dialogs[1].buttons], ['继续等待 60 秒', '暂不更新']);
+  assert.deepEqual([...dialogs[2].buttons], ['继续等待 60 秒', '暂不更新']);
+  assert.equal(context.installInFlight, false, 'installInFlight must roll back after deferring');
+  assert.equal(context.closing, false, 'closing must remain false after deferring');
+  assert.equal(stopped, 0, 'stopBackend must not be called after deferring');
+  assert.equal(spawned, 0, 'installer must not be spawned after deferring');
+  assert.equal(clearUpdateCalls, 0, 'deferring before stoppingForUpdate must not run --clear-update');
+  assert.equal(updater.state.status, 'ready', 'choosing 暂不更新 must restore ready status instead of error');
+  assert.equal(reconnectCalls, 1, 'deferring must trigger fallback reconnect check');
+  assert(progressPolls >= 420, `expected /api/progress polling over 45s + 60s (~420 polls), got ${progressPolls}`);
   assert(budgets.every(b => typeof b === 'number' && b >= 500 && b <= 3000), `unexpected timeout budgets: ${JSON.stringify(budgets.slice(0, 5))}`);
 });
 

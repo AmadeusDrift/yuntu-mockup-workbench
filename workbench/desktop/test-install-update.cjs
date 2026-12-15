@@ -67,3 +67,103 @@ test('extractBackendError strips Command failed and Python Traceback and matches
  const truncatedTb=Object.assign(new Error('Command failed: python.exe'),{stderr:'Traceback (most recent call last):\n  File "a.py", line 1\n    broken()\n'});
  assert.doesNotMatch(extractBackendError(truncatedTb),/File "a\.py"|broken\(\)/);
 });
+
+test('installUpdate proceeds directly when backend is already offline (ECONNREFUSED) without deadlocking',async()=>{
+ const routes=[];
+ const h=harness(()=>({status:'idle'}),async()=>'/installer.exe',{
+  api:async(route)=>{
+   routes.push(route);
+   const err=new Error('connect ECONNREFUSED 127.0.0.1:54321');
+   err.code='ECONNREFUSED';
+   throw err;
+  }
+ });
+ await h.run();
+ assert.deepEqual(routes,['/api/state']);
+ assert.equal(h.counts().stopped,1,'must still call stopBackend(true) to confirm stop and hold update lock');
+ assert.equal(h.counts().spawned,1,'must launch installer when backend is already offline');
+ assert.notEqual(h.updater.state.status,'error');
+});
+
+test('installUpdate prompts gently when queue has pending jobs even if current task is idle',async()=>{
+ const dialogs=[];
+ const pendingState={task:{status:'idle'},queue:{running:false,jobs:[{id:'q1',status:'pending'}]}};
+ const canceled=harness(()=>pendingState.task,async()=>'/installer.exe',{
+  api:async(route)=>route==='/api/control'?{ok:true}:pendingState,
+  dialog:{showMessageBox:async(_p,opts)=>{dialogs.push(opts);return{response:1}},showErrorBox(){}}
+ });
+ await canceled.run();
+ assert.equal(dialogs.length,1);
+ assert.match(dialogs[0].detail,/待运行任务/);
+ assert.match(dialogs[0].detail,/开始队列/);
+ assert.equal(canceled.counts().spawned,0,'canceling pending-queue prompt aborts update');
+ assert.equal(canceled.updater.state.status,'ready');
+
+ dialogs.length=0;
+ const confirmed=harness(()=>pendingState.task,async()=>'/installer.exe',{
+  api:async(route)=>route==='/api/control'?{ok:true}:pendingState,
+  dialog:{showMessageBox:async(_p,opts)=>{dialogs.push(opts);return{response:0}},showErrorBox(){}}
+ });
+ await confirmed.run();
+ assert.equal(dialogs.length,1);
+ assert.equal(confirmed.counts().stopped,1);
+ assert.equal(confirmed.counts().spawned,1);
+});
+
+test('installUpdate extends wait by 60s after 45s and succeeds once task settles, or defers to ready without error',async()=>{
+ let fakeNow=1_700_000_000_000;
+ const startNow=fakeNow;
+ const dialogs=[];
+ const extendHarness=harness(()=>({status:'running'}),async()=>'/installer.exe',{
+  Date:{now:()=>fakeNow},
+  setTimeout:(fn,ms)=>{fakeNow+=ms;queueMicrotask(fn);},
+  dialog:{showMessageBox:async(_p,opts)=>{dialogs.push(opts);return{response:0}},showErrorBox(){}},
+  api:async(route)=>{
+   if(route==='/api/control')return{ok:true};
+   if(route==='/api/progress'){
+    const settled=(fakeNow-startNow)>=55000;
+    return{task:{status:settled?'stopped':'stopping'},nasTransfers:false,cloudTransfers:false,nasCleanups:0};
+   }
+   const settled=(fakeNow-startNow)>=55000;
+   return{task:{status:settled?'stopped':'running'},nasTransfers:false,cloudTransfers:false,nasCleanups:0};
+  }
+ });
+ await extendHarness.run();
+ assert.equal(dialogs.length,2,'expected active-task confirm + 45s continue-wait dialog');
+ assert.deepEqual([...dialogs[1].buttons],['继续等待 60 秒','暂不更新']);
+ assert.equal(extendHarness.counts().stopped,1);
+ assert.equal(extendHarness.counts().spawned,1);
+
+ fakeNow=1_700_000_000_000;
+ let reconnectCalls=0;
+ const deferDialogs=[];
+ const responses=[0,1]; // confirm update -> choose 暂不更新 at 45s
+ const deferHarness=harness(()=>({status:'running'}),async()=>'/installer.exe',{
+  Date:{now:()=>fakeNow},
+  setTimeout:(fn,ms)=>{fakeNow+=ms;queueMicrotask(fn);},
+  reconnectBackend:async()=>{reconnectCalls++;return{ok:true}},
+  dialog:{showMessageBox:async(_p,opts)=>{deferDialogs.push(opts);return{response:responses.shift()??1}},showErrorBox(){}},
+  api:async(route)=>route==='/api/control'?{ok:true}:{task:{status:'stopping'},nasTransfers:false,cloudTransfers:false,nasCleanups:0}
+ });
+ await deferHarness.run();
+ assert.equal(deferDialogs.length,2);
+ assert.equal(deferHarness.updater.state.status,'ready','deferring must not set error status');
+ assert.equal(deferHarness.counts().stopped,0);
+ assert.equal(deferHarness.counts().spawned,0);
+ assert.equal(reconnectCalls,1,'deferring triggers fallback reconnect check');
+});
+
+test('installUpdate error before stoppingForUpdate triggers fallback reconnect',async()=>{
+ let reconnectCalls=0;
+ const h=harness(()=>({status:'running'}),async()=>'/installer.exe',{
+  reconnectBackend:async()=>{reconnectCalls++;return{ok:true}},
+  api:async(route)=>{
+   if(route==='/api/state')return{task:{status:'idle'}};
+   throw new Error('control failed');
+  }
+ });
+ await h.run();
+ assert.equal(h.updater.state.status,'error');
+ assert.equal(h.context.installInFlight,false);
+ assert.equal(reconnectCalls,1);
+});

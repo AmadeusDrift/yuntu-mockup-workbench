@@ -205,12 +205,33 @@ function notify(message, error = false) {
   $('#toast').textContent = message;
   toastTimer = setTimeout(() => { $('#toast').className = ''; $('#toast').textContent = ''; }, error ? 7000 : 3500);
 }
+const DESKTOP_RECONNECT_COOLDOWN_MS = 4000;
+let lastDesktopReconnectAt = 0, desktopReconnectInFlight = false;
+function isNetworkDisconnectError(error) {
+  if (!error || typeof error.status === 'number' || error.name === 'AbortError') return false;
+  const message = String(error.message || '');
+  return error instanceof TypeError
+    || error.name === 'TimeoutError'
+    || /failed to fetch|networkerror|load failed|fetch failed|econnrefused|err_connection|connection refused/i.test(message);
+}
+function requestDesktopReconnect(error) {
+  const reconnect = window.desktop?.reconnectBackend || window.workbenchDesktop?.reconnectBackend;
+  if (typeof reconnect !== 'function') return false;
+  if (window.workbenchUpdateInstalling || !isNetworkDisconnectError(error)) return false;
+  const now = Date.now();
+  if (desktopReconnectInFlight || (lastDesktopReconnectAt > 0 && now - lastDesktopReconnectAt < DESKTOP_RECONNECT_COOLDOWN_MS)) return false;
+  lastDesktopReconnectAt = now;
+  desktopReconnectInFlight = true;
+  Promise.resolve(reconnect()).catch(() => {}).finally(() => { desktopReconnectInFlight = false; });
+  return true;
+}
 async function request(path, body, signal) {
   const response = await fetch(path, body === undefined ? {cache:'no-store',signal} : {method:'POST',headers:{'Content-Type':'application/json','X-Workbench':'1'},body:JSON.stringify(body)});
   let data;
-  try { data = await response.json(); } catch { throw new Error(`读取数据失败（${response.status}）`); }
+  try { data = await response.json(); } catch { const err = new Error(`读取数据失败（${response.status}）`); err.status = response.status; throw err; }
   if (!response.ok || data.error) {
     const err = new Error(data.error || `请求失败（${response.status}）`);
+    err.status = response.status;
     if (data.code) err.code = data.code;
     if (data.conflicts) err.conflicts = data.conflicts;
     throw err;
@@ -1956,7 +1977,7 @@ function scheduleTaskPoll(delay=150){
       const next=await request('/api/task');
       const accepted=acceptTaskSnapshot(next);if(recoveryVersion===editorRecoveryVersion)editorRecovering=false;
       if(accepted){receiveEditor();renderTask();}updateLocks();paintPreviewStatus();observeEditor();
-    }catch(error){failed=true;if(editorFlight)notify(`预览状态读取失败，正在重试：${error.message}`,true);}
+    }catch(error){failed=true;requestDesktopReconnect(error);if(editorFlight)notify(`预览状态读取失败，正在重试：${error.message}`,true);}
     finally{taskPolling=false;if(editorFlight||editorRecovering||activeStatuses.includes(state.task?.status)&&['editor','preview'].includes(state.task?.kind))scheduleTaskPoll(failed?1000:150);}
   },delay);
 }
@@ -2037,6 +2058,7 @@ async function refresh(signal) {
     $('#connection').innerHTML=`<div class="notice danger connection-error" role="alert">暂时无法读取工作台：${escapeHTML(error.message)}。页面会自动重试。</div>`;
     paintServiceStatus();
     updateLocks();
+    requestDesktopReconnect(error);
   }
 }
 async function poll() {

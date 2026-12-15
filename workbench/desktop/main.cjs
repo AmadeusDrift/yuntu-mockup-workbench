@@ -17,38 +17,94 @@ if (explicitData) app.setPath('userData', path.resolve(explicitData.slice(11)));
 let dataRoot = app.getPath('userData');
 let window, backend, backendStartAttempted = false;
 let tray = null, trayTimer = null, trayNotified = false, trayPolling = false, trayPollFailures = 0, trayStatusLabel = '状态：空闲';
-let origin = '', exiting = false, closing = false;
+let origin = '', previousOrigin = '', exiting = false, closing = false;
 let updater, installInFlight=false;
+let reconnectPromise = null, lastReconnectAttemptAt = 0;
+const TRAY_RECONNECT_COOLDOWN_MS = 8000;
+const RENDERER_RECONNECT_COOLDOWN_MS = 3000;
 
 async function installUpdate() {
   if(installInFlight||closing||!updater||updater.busy||updater.state.status==='installing')return;
   installInFlight=true;
-  let file, stoppingForUpdate=false;
+  let file, stoppingForUpdate=false, shouldRecoverBackend=false;
+  const isActiveSnapshot=snap=>Boolean(snap&&(
+    ['running','paused','stopping'].includes(snap.task&&snap.task.status)
+    ||snap.nasTransfers||snap.cloudTransfers||snap.nasCleanups
+  ));
+  const hasPendingQueue=snap=>Boolean(snap&&snap.queue&&Array.isArray(snap.queue.jobs)
+    &&snap.queue.jobs.some(job=>job&&job.status==='pending'));
+  const isOfflineErr=err=>typeof isBackendOfflineError==='function'
+    ?isBackendOfflineError(err)
+    :Boolean(err&&typeof err.statusCode!=='number'&&(
+      ['ECONNREFUSED','ECONNRESET','EPIPE','EHOSTUNREACH','ENETUNREACH','ERR_SOCKET_CLOSED'].includes(String(err.code||'').toUpperCase())
+      ||/ECONNREFUSED|ECONNRESET|socket hang up|connect ECONN/i.test(String(err.message||''))
+    ));
   try {
     file=await updater.verifiedInstaller();
-    const state=await api('/api/state');
-    if(['running','paused','stopping'].includes(state.task.status)||state.nasTransfers||state.cloudTransfers||state.nasCleanups) {
-      if(typeof showMainWindow==='function')showMainWindow();
-      const parent=window&&(!window.isDestroyed||!window.isDestroyed())?window:undefined;
-      const result=await dialog.showMessageBox(parent,{type:'question',title:'保存进度并更新',message:'当前还有套图任务，是否保存进度后安装更新？',detail:'更新后可在“批次记录”继续处理。',buttons:['保存并更新','稍后安装'],defaultId:1,cancelId:1});
-      if(result.response!==0)return;
+    let state=null, backendOffline=typeof origin==='string'&&!origin;
+    if(!backendOffline){
+      try {
+        state=await api('/api/state');
+      } catch(err) {
+        if(isOfflineErr(err)) backendOffline=true;
+        else throw err;
+      }
     }
-    updater.set({status:'installing',message:'正在保存进度，请稍候…'});
-    // Require a successful task stop before handing over to the installer.
-    const wasActive=['running','paused','stopping'].includes(state.task.status);
-    await api('/api/control',{action:'prepare-update'});
-    const waitDeadline=Date.now()+45000;
-    const budget=()=>Math.max(500,Math.min(3000,waitDeadline-Date.now()));
-    let latest=await api('/api/progress',undefined,budget());
-    while(['running','paused','stopping'].includes(latest.task.status)||latest.nasTransfers||latest.cloudTransfers||latest.nasCleanups){
-      const left=waitDeadline-Date.now();
-      if(left<=0)throw new Error('等待套图任务或上传保存进度超时（已超过 45 秒），请稍后手动停止任务后再重试更新。');
-      await new Promise(r=>setTimeout(r,Math.min(250,left)));
-      if(waitDeadline-Date.now()<=0)throw new Error('等待套图任务或上传保存进度超时（已超过 45 秒），请稍后手动停止任务后再重试更新。');
-      latest=await api('/api/progress',undefined,budget());
+    if(!backendOffline){
+      const activeWork=isActiveSnapshot(state);
+      const pendingQueue=hasPendingQueue(state);
+      if(activeWork) {
+        if(typeof showMainWindow==='function')showMainWindow();
+        const parent=window&&(!window.isDestroyed||!window.isDestroyed())?window:undefined;
+        const detail=pendingQueue
+          ?'更新后可在“批次记录”继续处理；队列里的待运行任务也会保留，重新打开后点击「开始队列」即可继续。'
+          :'更新后可在“批次记录”继续处理。';
+        const result=await dialog.showMessageBox(parent,{type:'question',title:'保存进度并更新',message:'当前还有套图任务，是否保存进度后安装更新？',detail,buttons:['保存并更新','稍后安装'],defaultId:1,cancelId:1});
+        if(result.response!==0){shouldRecoverBackend=true;return;}
+      } else if(pendingQueue) {
+        if(typeof showMainWindow==='function')showMainWindow();
+        const parent=window&&(!window.isDestroyed||!window.isDestroyed())?window:undefined;
+        const result=await dialog.showMessageBox(parent,{type:'question',title:'确认安装更新',message:'队列里还有待运行任务，是否立即安装更新？',detail:'队列里还有待运行任务，更新完成后会保留，重新打开后点击「开始队列」即可继续。',buttons:['继续更新','稍后安装'],defaultId:1,cancelId:1});
+        if(result.response!==0){shouldRecoverBackend=true;return;}
+      }
+      updater.set({status:'installing',message:'正在保存进度，请稍候…'});
+      // Require a successful task stop before handing over to the installer.
+      const wasActive=['running','paused','stopping'].includes(state.task&&state.task.status);
+      await api('/api/control',{action:'prepare-update'});
+      let waitDeadline=Date.now()+45000;
+      const budget=()=>Math.max(500,Math.min(3000,waitDeadline-Date.now()));
+      let latest=await api('/api/progress',undefined,budget());
+      while(isActiveSnapshot(latest)){
+        const left=waitDeadline-Date.now();
+        if(left<=0){
+          if(typeof showMainWindow==='function')showMainWindow();
+          const parent=window&&(!window.isDestroyed||!window.isDestroyed())?window:undefined;
+          const waitChoice=await dialog.showMessageBox(parent,{
+            type:'question',
+            title:'正在保存进度',
+            message:'当前任务仍在保存进度，是否继续等待？',
+            detail:'大文件导出或同步可能较慢。选择“继续等待 60 秒”将继续等待保存完成后自动安装更新；选择“暂不更新”将退出本次更新流程，可稍后再试。',
+            buttons:['继续等待 60 秒','暂不更新'],
+            defaultId:0,
+            cancelId:1
+          });
+          if(waitChoice.response!==0){
+            updater.set({status:'ready',message:'已暂缓更新，可稍后点击“安装并重启”继续。'});
+            shouldRecoverBackend=true;
+            return;
+          }
+          waitDeadline=Date.now()+60000;
+          latest=await api('/api/progress',undefined,budget());
+          continue;
+        }
+        await new Promise(r=>setTimeout(r,Math.min(250,left)));
+        latest=await api('/api/progress',undefined,budget());
+      }
+      latest=await api('/api/state',undefined,Math.max(3000,budget()));
+      if(wasActive&&(latest.task.status==='failed'||latest.task.error))throw new Error('任务未能成功保存，请先处理：'+(latest.task.error||latest.task.message));
+    } else {
+      updater.set({status:'installing',message:'正在准备安装更新，请稍候…'});
     }
-    latest=await api('/api/state',undefined,budget());
-    if(wasActive&&(latest.task.status==='failed'||latest.task.error))throw new Error('任务未能成功保存，请先处理：'+(latest.task.error||latest.task.message));
     stoppingForUpdate=true;closing=true;await stopBackend(true);
     if(typeof writeUpdateHandoffLock==='function')writeUpdateHandoffLock(45,'handoff');
     const installer=spawn(file,['/AUTORESTART','/PROFILE="'+dataRoot+'"','/D='+path.dirname(app.getPath('exe'))],{detached:true,stdio:'ignore',windowsHide:false,windowsVerbatimArguments:true});
@@ -66,10 +122,15 @@ async function installUpdate() {
       if(typeof clearUpdateMarkerFiles==='function')clearUpdateMarkerFiles(ownPid);
       if(typeof destroyTray==='function')destroyTray();
       dialog.showErrorBox('更新未完成','请重新打开软件重试。原程序和数据仍保留。\n'+message);exiting=true;app.quit();
+    } else {
+      shouldRecoverBackend=true;
     }
   } finally {
     if(!exiting&&stoppingForUpdate)closing=false;
     installInFlight=false;
+    if(shouldRecoverBackend&&!exiting&&!closing&&typeof reconnectBackend==='function'){
+      reconnectBackend({force:true,reason:'install-update-recover'}).catch(()=>{});
+    }
   }
 }
 
@@ -97,9 +158,49 @@ function api(route, body, timeoutMs = 15000) {
   });
 }
 
-function trusted(event) {
-  if (!window || event.sender !== window.webContents || !event.senderFrame ||
-      event.senderFrame.url !== origin + '/') throw new Error('操作来源无效');
+function isTrustedOriginUrl(url, targetOrigin = origin) {
+  if (typeof url !== 'string' || !url || typeof targetOrigin !== 'string' || !targetOrigin) return false;
+  try {
+    return new URL(url).origin === new URL(targetOrigin).origin;
+  } catch {
+    return false;
+  }
+}
+
+function resolveWindowTargetUrl(currentUrl, nextOrigin) {
+  const base = new URL(String(nextOrigin || '').replace(/\/+$/, '') + '/');
+  if (typeof currentUrl === 'string' && currentUrl) {
+    try {
+      const parsed = new URL(currentUrl);
+      if (parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')) {
+        const pathname = parsed.pathname && parsed.pathname.startsWith('/') ? parsed.pathname : '/';
+        return `${base.origin}${pathname}${parsed.search || ''}${parsed.hash || ''}`;
+      }
+    } catch {}
+  }
+  return base.href;
+}
+
+function isBackendOfflineError(error) {
+  if (!error || typeof error.statusCode === 'number') return false;
+  const code = String(error.code || '').toUpperCase();
+  if (['ECONNREFUSED', 'ECONNRESET', 'EPIPE', 'EHOSTUNREACH', 'ENETUNREACH', 'ERR_SOCKET_CLOSED'].includes(code)) return true;
+  const msg = String(error.message || '');
+  return /ECONNREFUSED|ECONNRESET|socket hang up|connect ECONN/i.test(msg);
+}
+
+function hasPendingQueueJobs(snapshot) {
+  const jobs = snapshot && snapshot.queue && Array.isArray(snapshot.queue.jobs) ? snapshot.queue.jobs : [];
+  return jobs.some(job => job && job.status === 'pending');
+}
+
+function trusted(event, options = {}) {
+  const frameUrl = event && event.senderFrame ? event.senderFrame.url : '';
+  const allowed = isTrustedOriginUrl(frameUrl, origin)
+    || (options.allowPreviousOrigin && Boolean(previousOrigin) && isTrustedOriginUrl(frameUrl, previousOrigin));
+  if (!window || event.sender !== window.webContents || !event.senderFrame || !allowed) {
+    throw new Error('操作来源无效');
+  }
 }
 
 function hasActiveWork(snapshot) {
@@ -306,15 +407,107 @@ function isActiveMarker(filePath) {
   }
 }
 
-function isUpdateHoldActive() {
+function isUpdateHoldActive(targetDataRoot = dataRoot) {
   try {
     const exeDir = path.dirname(app.getPath('exe'));
-    const profileActive = isActiveMarker(path.join(dataRoot, 'backend-update.json'));
+    const profileActive = isActiveMarker(path.join(targetDataRoot, 'backend-update.json'));
     const installActive = isActiveMarker(path.join(exeDir, '.workbench-mcp-update.json'));
     return profileActive || installActive;
   } catch {
     return false;
   }
+}
+
+function canReconnectBackend() {
+  return !closing && !exiting && !installInFlight && !isUpdateHoldActive(dataRoot);
+}
+
+async function syncWindowToOrigin(targetOrigin) {
+  if (!window || (typeof window.isDestroyed === 'function' && window.isDestroyed())) return false;
+  const currentUrl = window.webContents && typeof window.webContents.getURL === 'function'
+    ? window.webContents.getURL()
+    : '';
+  if (isTrustedOriginUrl(currentUrl, targetOrigin)) return false;
+  const nextUrl = resolveWindowTargetUrl(currentUrl, targetOrigin);
+  await window.loadURL(nextUrl);
+  return true;
+}
+
+function reconnectBackend(options = {}) {
+  const {force = false, cooldownMs = TRAY_RECONNECT_COOLDOWN_MS} = options;
+  if (!canReconnectBackend()) {
+    return Promise.resolve({ok: false, skipped: true, reason: 'guarded'});
+  }
+  if (reconnectPromise) return reconnectPromise;
+  const now = Date.now();
+  if (!force && cooldownMs > 0 && lastReconnectAttemptAt > 0 && (now - lastReconnectAttemptAt) < cooldownMs) {
+    return Promise.resolve({ok: false, skipped: true, throttled: true});
+  }
+  lastReconnectAttemptAt = now;
+  reconnectPromise = (async () => {
+    try {
+      if (origin) {
+        try {
+          const progress = await api('/api/progress', undefined, 2500);
+          trayPollFailures = 0;
+          const nextLabel = formatTrayStatus(progress);
+          if (nextLabel !== trayStatusLabel) {
+            trayStatusLabel = nextLabel;
+            updateTrayMenu();
+          }
+          const switched = await syncWindowToOrigin(origin);
+          return {ok: true, reconnected: false, origin, switched};
+        } catch (probeError) {
+          if (probeError && typeof probeError.statusCode === 'number') {
+            return {ok: false, reachable: true, statusCode: probeError.statusCode};
+          }
+        }
+      }
+      if (!canReconnectBackend()) {
+        return {ok: false, skipped: true, reason: 'guarded'};
+      }
+      backendStartAttempted = true;
+      const nextBackend = await backendCommand(['--data-root', dataRoot, '--version', app.getVersion()]);
+      if (exiting || closing) {
+        await stopBackend(false).catch(() => {});
+        return {ok: false, skipped: true, reason: 'closing'};
+      }
+      if (installInFlight || isUpdateHoldActive(dataRoot)) {
+        return {ok: false, skipped: true, reason: 'updating'};
+      }
+      if (!nextBackend || !nextBackend.url) {
+        return {ok: false, error: '后台地址无效'};
+      }
+      const oldOrigin = origin;
+      if (oldOrigin && oldOrigin !== nextBackend.url) previousOrigin = oldOrigin;
+      backend = nextBackend;
+      origin = nextBackend.url;
+      try {
+        fs.writeFileSync(path.join(dataRoot, 'desktop-status.json'), JSON.stringify({
+          desktop_pid: process.pid,
+          backend_pid: backend.pid,
+          url: origin,
+          instance_id: backend.instanceId
+        }));
+      } catch {}
+      const switched = await syncWindowToOrigin(origin);
+      try {
+        const progress = await api('/api/progress', undefined, 2500);
+        trayPollFailures = 0;
+        const nextLabel = formatTrayStatus(progress);
+        if (nextLabel !== trayStatusLabel) {
+          trayStatusLabel = nextLabel;
+          updateTrayMenu();
+        }
+      } catch {}
+      return {ok: true, reconnected: true, origin, switched};
+    } catch (error) {
+      return {ok: false, error: extractBackendError(error)};
+    } finally {
+      reconnectPromise = null;
+    }
+  })();
+  return reconnectPromise;
 }
 
 function createTrayIcon() {
@@ -366,11 +559,12 @@ function destroyTray() {
 
 async function refreshTrayStatus() {
   if (trayPolling || closing || exiting) return;
-  if (!installInFlight && isUpdateHoldActive()) {
+  if (!installInFlight && isUpdateHoldActive(dataRoot)) {
     quitApplication({skipConfirm: true}).catch(() => {});
     return;
   }
   if (!origin || !tray || tray.isDestroyed()) return;
+  let shouldAutoReconnect = false;
   trayPolling = true;
   try {
     const progress = await api('/api/progress', undefined, 3000);
@@ -380,14 +574,22 @@ async function refreshTrayStatus() {
       trayStatusLabel = nextLabel;
       updateTrayMenu();
     }
-  } catch {
+  } catch (error) {
     trayPollFailures += 1;
-    if (trayPollFailures >= 2 && trayStatusLabel !== '状态：后台未连接') {
-      trayStatusLabel = '状态：后台未连接';
-      updateTrayMenu();
+    if (trayPollFailures >= 2) {
+      if (trayStatusLabel !== '状态：后台未连接') {
+        trayStatusLabel = '状态：后台未连接';
+        updateTrayMenu();
+      }
+      if (!error || typeof error.statusCode !== 'number') {
+        shouldAutoReconnect = true;
+      }
     }
   } finally {
     trayPolling = false;
+  }
+  if (shouldAutoReconnect && canReconnectBackend()) {
+    reconnectBackend({cooldownMs: TRAY_RECONNECT_COOLDOWN_MS, reason: 'tray-poll'}).catch(() => {});
   }
 }
 
@@ -427,7 +629,7 @@ function hideToTray() {
 }
 
 async function stopBackend(forUpdate=false) {
-  if (!backend && !backendStartAttempted) return;
+  if (!forUpdate && !backend && !backendStartAttempted) return;
   if(window&&!window.isDestroyed())window.setTitle('正在保存套图进度，请稍候…');
   const extra=forUpdate?['--for-update','--update-pid',String(process.pid),'--update-ttl','600','--update-phase','stopping']:[];
   await backendCommand(['--data-root',dataRoot,'--stop',...extra],305000);
@@ -484,6 +686,7 @@ async function quitApplication(options = {}) {
     trayPollFailures = 0;
     updateTrayMenu();
     refreshTrayStatus().catch(() => {});
+    reconnectBackend({force: true, reason: 'quit-rollback'}).catch(() => {});
     if (fromBeforeQuit || !skipConfirm) {
       dialog.showErrorBox('工作台后台仍在运行', error.message || String(error));
     }
@@ -540,13 +743,13 @@ else {
       title:'套图工作台 v'+app.getVersion(),frame:false,show:false,backgroundColor:'#f3f8fe',icon:path.join(__dirname,'app.ico'),
       webPreferences:{preload:path.join(__dirname,'preload.cjs'),nodeIntegration:false,contextIsolation:true,sandbox:true}});
     window.webContents.setWindowOpenHandler(({url})=>{
-      if(window.webContents.getURL()===origin+'/' && /^https:\/\/images\.htcerp\.app\/asset\/v2\/[a-f0-9]{32}\.jpg$/.test(url))
+      if(isTrustedOriginUrl(window.webContents.getURL(),origin) && /^https:\/\/images\.htcerp\.app\/asset\/v2\/[a-f0-9]{32}\.jpg$/.test(url))
         shell.openExternal(url).catch(()=>dialog.showErrorBox('打开图片链接失败','请从本批 Excel 中复制图片链接。'));
       return {action:'deny'};
     });
     window.on('page-title-updated',event=>event.preventDefault());
     window.webContents.session.setPermissionRequestHandler((_contents,_permission,callback)=>callback(false));
-    window.webContents.on('will-navigate',(event,url)=>{if(url!==origin+'/')event.preventDefault()});
+    window.webContents.on('will-navigate',(event,url)=>{if(!isTrustedOriginUrl(url,origin))event.preventDefault()});
     window.on('close',event=>{
       if(exiting)return;
       event.preventDefault();
@@ -579,6 +782,7 @@ else {
       return {paths:result.canceled?[]:result.filePaths};
     });
     ipcMain.handle('open-output',async(event,folder)=>{trusted(event);return api('/api/open-output',{path:folder})});
+    ipcMain.handle('backend-reconnect',event=>{trusted(event,{allowPreviousOrigin:true});return reconnectBackend({cooldownMs:RENDERER_RECONNECT_COOLDOWN_MS,reason:'renderer'})});
     ipcMain.handle('update-state',event=>{trusted(event);return updater.state});
     ipcMain.handle('update-check',event=>{trusted(event);return updater.check(true)});
     ipcMain.handle('update-download',async event=>{trusted(event);await updater.download();if(updater.state.status==='ready')await installUpdate();return updater.state});
@@ -621,4 +825,4 @@ else {
   app.on('will-quit',()=>{destroyTray()});
 }
 
-module.exports={extractBackendError,formatStartupError,isUpdatingErrorMessage,isProcessAlive,isActiveMarker,writeUpdateHandoffLock,bindUpdateHoldPid,clearUpdateMarkerFiles};
+module.exports={extractBackendError,formatStartupError,isUpdatingErrorMessage,isProcessAlive,isActiveMarker,isUpdateHoldActive,isTrustedOriginUrl,resolveWindowTargetUrl,isBackendOfflineError,hasPendingQueueJobs,reconnectBackend,writeUpdateHandoffLock,bindUpdateHoldPid,clearUpdateMarkerFiles};
