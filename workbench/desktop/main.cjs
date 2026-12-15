@@ -41,6 +41,7 @@ async function installUpdate() {
     ));
   try {
     file=await updater.verifiedInstaller();
+    if(typeof settleInFlightReconnect==='function')await settleInFlightReconnect();
     let state=null, backendOffline=typeof origin==='string'&&!origin;
     if(!backendOffline){
       try {
@@ -105,7 +106,9 @@ async function installUpdate() {
     } else {
       updater.set({status:'installing',message:'正在准备安装更新，请稍候…'});
     }
-    stoppingForUpdate=true;closing=true;await stopBackend(true);
+    stoppingForUpdate=true;closing=true;
+    if(typeof settleInFlightReconnect==='function')await settleInFlightReconnect();
+    await stopBackend(true);
     if(typeof writeUpdateHandoffLock==='function')writeUpdateHandoffLock(45,'handoff');
     const installer=spawn(file,['/AUTORESTART','/PROFILE="'+dataRoot+'"','/D='+path.dirname(app.getPath('exe'))],{detached:true,stdio:'ignore',windowsHide:false,windowsVerbatimArguments:true});
     await new Promise((resolve,reject)=>{installer.once('spawn',resolve);installer.once('error',reject)});
@@ -422,7 +425,16 @@ function canReconnectBackend() {
   return !closing && !exiting && !installInFlight && !isUpdateHoldActive(dataRoot);
 }
 
+async function settleInFlightReconnect() {
+  const inflight = reconnectPromise;
+  if (!inflight) return;
+  try {
+    await inflight;
+  } catch {}
+}
+
 async function syncWindowToOrigin(targetOrigin) {
+  if (!canReconnectBackend()) return false;
   if (!window || (typeof window.isDestroyed === 'function' && window.isDestroyed())) return false;
   const currentUrl = window.webContents && typeof window.webContents.getURL === 'function'
     ? window.webContents.getURL()
@@ -449,6 +461,9 @@ function reconnectBackend(options = {}) {
       if (origin) {
         try {
           const progress = await api('/api/progress', undefined, 2500);
+          if (!canReconnectBackend()) {
+            return {ok: false, skipped: true, reason: 'guarded'};
+          }
           trayPollFailures = 0;
           const nextLabel = formatTrayStatus(progress);
           if (nextLabel !== trayStatusLabel) {
@@ -468,20 +483,21 @@ function reconnectBackend(options = {}) {
       }
       backendStartAttempted = true;
       const nextBackend = await backendCommand(['--data-root', dataRoot, '--version', app.getVersion()]);
+      if (nextBackend && nextBackend.url) {
+        const oldOrigin = origin;
+        if (oldOrigin && oldOrigin !== nextBackend.url) previousOrigin = oldOrigin;
+        backend = nextBackend;
+        origin = nextBackend.url;
+      }
       if (exiting || closing) {
-        await stopBackend(false).catch(() => {});
-        return {ok: false, skipped: true, reason: 'closing'};
+        return {ok: false, skipped: true, reason: 'closing', origin: nextBackend && nextBackend.url ? nextBackend.url : ''};
       }
       if (installInFlight || isUpdateHoldActive(dataRoot)) {
-        return {ok: false, skipped: true, reason: 'updating'};
+        return {ok: false, skipped: true, reason: 'updating', origin: nextBackend && nextBackend.url ? nextBackend.url : ''};
       }
       if (!nextBackend || !nextBackend.url) {
         return {ok: false, error: '后台地址无效'};
       }
-      const oldOrigin = origin;
-      if (oldOrigin && oldOrigin !== nextBackend.url) previousOrigin = oldOrigin;
-      backend = nextBackend;
-      origin = nextBackend.url;
       try {
         fs.writeFileSync(path.join(dataRoot, 'desktop-status.json'), JSON.stringify({
           desktop_pid: process.pid,
@@ -629,6 +645,7 @@ function hideToTray() {
 }
 
 async function stopBackend(forUpdate=false) {
+  await settleInFlightReconnect();
   if (!forUpdate && !backend && !backendStartAttempted) return;
   if(window&&!window.isDestroyed())window.setTitle('正在保存套图进度，请稍候…');
   const extra=forUpdate?['--for-update','--update-pid',String(process.pid),'--update-ttl','600','--update-phase','stopping']:[];
@@ -642,6 +659,7 @@ async function quitApplication(options = {}) {
   if (exiting || closing || installInFlight) return {ok: false, busy: true};
   closing = true;
   try {
+    await settleInFlightReconnect();
     if (!skipConfirm && origin) {
       let snapshot = null;
       try {
@@ -665,6 +683,7 @@ async function quitApplication(options = {}) {
         });
         if (result.response !== 0) {
           closing = false;
+          reconnectBackend({force: true, reason: 'quit-canceled'}).catch(() => {});
           return {ok: false, canceled: true};
         }
       }

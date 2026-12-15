@@ -47,6 +47,7 @@ async function startStubServer(handler) {
 
 function runMockMain({
   onBackendStart,
+  onSpawn = null,
   stopDelayMs = 10,
   stopError = null,
   updaterOverride = null,
@@ -176,23 +177,36 @@ function runMockMain({
   const startCalls = [];
   const stopCalls = [];
   const fakeChildProcess = {
-    spawn() { throw new Error('unexpected spawn'); },
+    spawn(...args) {
+      if (onSpawn) return onSpawn(...args);
+      throw new Error('unexpected spawn');
+    },
     execFile(_exe, args, _opts, callback) {
       const cb = typeof _opts === 'function' ? _opts : callback;
       if (args.includes('--stop')) {
         stopCalls.push(args);
+        events.push('backend.stop.start');
         setTimeout(() => {
           const err = typeof stopError === 'function' ? stopError() : stopError;
+          events.push(err ? 'backend.stop.error' : 'backend.stop.done');
           if (err) cb(err);
           else cb(null, {stdout: JSON.stringify({ok: true}), stderr: ''});
         }, stopDelayMs);
       } else if (args.includes('--resolve-data-root')) {
         cb(null, {stdout: JSON.stringify({dataRoot: dataDir}), stderr: ''});
       } else {
+        const callIndex = startCalls.length + 1;
         startCalls.push(args);
-        Promise.resolve(onBackendStart(startCalls.length, args)).then(
-          payload => cb(null, {stdout: JSON.stringify(payload), stderr: ''}),
-          err => cb(err)
+        events.push(`backend.start.${callIndex}.begin`);
+        Promise.resolve(onBackendStart(callIndex, args)).then(
+          payload => {
+            events.push(`backend.start.${callIndex}.done`);
+            cb(null, {stdout: JSON.stringify(payload), stderr: ''});
+          },
+          err => {
+            events.push(`backend.start.${callIndex}.error`);
+            cb(err);
+          }
         );
       }
     }
@@ -558,4 +572,180 @@ test('frontend app.js throttles desktop reconnectBackend on Failed to fetch and 
   const web = bootApp({withDesktop: false});
   await assert.doesNotReject(() => web.run('refresh()'));
   assert.equal(web.getReconnectCalls(), 0);
+});
+
+test('quitApplication waits for in-flight reconnectBackend before stopBackend, syncs origin, and never reloads window', async () => {
+  const srv1 = await startStubServer();
+  const srv2Routes = [];
+  const srv2 = await startStubServer((req, res) => {
+    srv2Routes.push(req.url);
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({task: {status: 'idle'}, nasTransfers: false, cloudTransfers: false, nasCleanups: 0}));
+  });
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'taotu-reconnect-quit-race-'));
+  let releaseReconnect;
+  const reconnectGate = new Promise(resolve => { releaseReconnect = resolve; });
+
+  const mock = runMockMain({
+    dataDir,
+    stopDelayMs: 10,
+    onBackendStart: async (callIndex) => {
+      if (callIndex === 1) return {url: srv1.url, pid: 4001, instanceId: '1'.repeat(32)};
+      await reconnectGate;
+      return {url: srv2.url, pid: 4002, instanceId: '2'.repeat(32)};
+    }
+  });
+
+  try {
+    await waitFor(() => mock.windows[0] && mock.windows[0].webContents.getURL() === srv1.url + '/', 5000, 15, 'srv1 loaded');
+    const win = mock.windows[0];
+    await srv1.close();
+
+    // Start in-flight reconnect (blocked at backendCommand before server.json is written).
+    const reconnectPromise = mock.mainExports.reconnectBackend({force: true});
+    await waitFor(() => mock.startCalls.length === 2, 3000, 15, 'reconnect backendCommand started');
+
+    // Trigger quitApplication while reconnect is still in flight.
+    const quitPromise = mock.ipcHandlers.get('window-quit')(mock.trustedEvent(srv1.url + '/'));
+    await sleep(60);
+    assert.equal(mock.stopCalls.length, 0, 'stopBackend must wait until in-flight reconnectBackend settles');
+
+    // Now release the in-flight reconnect.
+    releaseReconnect();
+    const [reconnectRes, quitRes] = await Promise.all([reconnectPromise, quitPromise]);
+    assert.equal(reconnectRes.skipped, true);
+    assert.equal(reconnectRes.reason, 'closing');
+    assert.deepEqual(quitRes, {ok: true});
+    assert.equal(mock.stopCalls.length, 1, 'stopBackend must run once after in-flight reconnect resolves');
+
+    const start2Done = mock.events.indexOf('backend.start.2.done');
+    const stopStart = mock.events.indexOf('backend.stop.start');
+    assert(start2Done >= 0 && stopStart > start2Done,
+      `stopBackend must start strictly after backend.start.2.done, got events: ${JSON.stringify(mock.events)}`);
+    assert.deepEqual(win.loadedUrls, [srv1.url + '/'], 'must never call window.loadURL for new backend while quitting');
+    assert(srv2Routes.includes('/api/progress'), 'quitApplication must sync origin to newly started backend before probing/stopping');
+  } finally {
+    await mock.cleanup();
+    await srv1.close();
+    await srv2.close();
+    fs.rmSync(dataDir, {recursive: true, force: true});
+  }
+});
+
+test('installUpdate waits for in-flight reconnectBackend before stopBackend(true), syncs origin, and never reloads window', async () => {
+  const srv1 = await startStubServer();
+  const srv2Routes = [];
+  const srv2 = await startStubServer((req, res) => {
+    srv2Routes.push(req.url);
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/api/control') {
+      res.end(JSON.stringify({ok: true}));
+      return;
+    }
+    res.end(JSON.stringify({task: {status: 'idle'}, queue: {running: false, jobs: []}, nasTransfers: false, cloudTransfers: false, nasCleanups: 0}));
+  });
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'taotu-reconnect-update-race-'));
+  let releaseReconnect;
+  const reconnectGate = new Promise(resolve => { releaseReconnect = resolve; });
+  let spawnedCount = 0;
+
+  class StubUpdater {
+    constructor() { this.busy = false; this.state = {status: 'ready'}; }
+    check() { return this.state; }
+    set(next) { this.state = next; }
+    async verifiedInstaller() { return path.join(dataDir, 'fake-setup.exe'); }
+  }
+
+  const mock = runMockMain({
+    dataDir,
+    updaterOverride: StubUpdater,
+    stopDelayMs: 10,
+    onSpawn: () => {
+      spawnedCount++;
+      mock.events.push('installer.spawn');
+      return {pid: 54321, once(ev, fn) { if (ev === 'spawn') queueMicrotask(fn); }, unref() {}};
+    },
+    onBackendStart: async (callIndex) => {
+      if (callIndex === 1) return {url: srv1.url, pid: 5001, instanceId: '1'.repeat(32)};
+      await reconnectGate;
+      return {url: srv2.url, pid: 5002, instanceId: '2'.repeat(32)};
+    }
+  });
+
+  try {
+    await waitFor(() => mock.windows[0] && mock.windows[0].webContents.getURL() === srv1.url + '/', 5000, 15, 'srv1 loaded');
+    const win = mock.windows[0];
+    await srv1.close();
+
+    // Start in-flight reconnect.
+    const reconnectPromise = mock.mainExports.reconnectBackend({force: true});
+    await waitFor(() => mock.startCalls.length === 2, 3000, 15, 'reconnect backendCommand started');
+
+    // Trigger installUpdate while reconnect is still in flight.
+    const installPromise = mock.ipcHandlers.get('update-install')(mock.trustedEvent(srv1.url + '/'));
+    await sleep(60);
+    assert.equal(mock.stopCalls.length, 0, 'installUpdate must wait until in-flight reconnectBackend settles before stopBackend');
+    assert.equal(spawnedCount, 0);
+
+    // Release in-flight reconnect.
+    releaseReconnect();
+    const [reconnectRes] = await Promise.all([reconnectPromise, installPromise]);
+    assert.equal(reconnectRes.skipped, true);
+    assert.equal(reconnectRes.reason, 'updating');
+    assert.equal(mock.stopCalls.length, 1);
+    assert(mock.stopCalls[0].includes('--for-update'), 'installUpdate must pass --for-update to stopBackend');
+    assert.equal(spawnedCount, 1);
+
+    const start2Done = mock.events.indexOf('backend.start.2.done');
+    const stopStart = mock.events.indexOf('backend.stop.start');
+    assert(start2Done >= 0 && stopStart > start2Done,
+      `stopBackend(true) must start strictly after backend.start.2.done, got events: ${JSON.stringify(mock.events)}`);
+    assert.deepEqual(win.loadedUrls, [srv1.url + '/'], 'must never call window.loadURL for new backend during update');
+    assert(srv2Routes.includes('/api/state') && srv2Routes.includes('/api/control'),
+      `installUpdate must sync origin to newly started backend before prepare-update, got routes: ${JSON.stringify(srv2Routes)}`);
+  } finally {
+    await mock.cleanup();
+    await srv1.close();
+    await srv2.close();
+    fs.rmSync(dataDir, {recursive: true, force: true});
+  }
+});
+
+test('quitApplication still completes stopBackend cleanly if in-flight reconnectBackend fails', async () => {
+  const srv1 = await startStubServer();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'taotu-reconnect-quit-err-'));
+  let rejectReconnect;
+  const reconnectGate = new Promise((_resolve, reject) => { rejectReconnect = reject; });
+
+  const mock = runMockMain({
+    dataDir,
+    stopDelayMs: 10,
+    onBackendStart: async (callIndex) => {
+      if (callIndex === 1) return {url: srv1.url, pid: 6001, instanceId: '1'.repeat(32)};
+      await reconnectGate;
+      return {url: srv1.url, pid: 6002, instanceId: '2'.repeat(32)};
+    }
+  });
+
+  try {
+    await waitFor(() => mock.windows[0] && mock.windows[0].webContents.getURL() === srv1.url + '/', 5000, 15, 'srv1 loaded');
+    await srv1.close();
+
+    const reconnectPromise = mock.mainExports.reconnectBackend({force: true});
+    await waitFor(() => mock.startCalls.length === 2, 3000, 15, 'reconnect backendCommand started');
+
+    const quitPromise = mock.ipcHandlers.get('window-quit')(mock.trustedEvent(srv1.url + '/'));
+    await sleep(40);
+    assert.equal(mock.stopCalls.length, 0);
+
+    rejectReconnect(new Error('backend start failed'));
+    const [reconnectRes, quitRes] = await Promise.all([reconnectPromise, quitPromise]);
+    assert.equal(reconnectRes.ok, false);
+    assert.deepEqual(quitRes, {ok: true});
+    assert.equal(mock.stopCalls.length, 1);
+  } finally {
+    await mock.cleanup();
+    await srv1.close();
+    fs.rmSync(dataDir, {recursive: true, force: true});
+  }
 });
