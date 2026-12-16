@@ -226,6 +226,111 @@ class AsyncPipelineAndFastValidationTests(unittest.TestCase):
                     ref_img.close()
                     py_img.close()
 
+    def test_resume_skip_loop_honors_stop_and_pause_without_scanning_or_rendering_remaining(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            manifest, src, out, settings = _make_sample_batch(root, count=12)
+
+            # Complete all 12 products first, then remove the last 2 products' outputs
+            # so resume has 10 completed products followed by 2 missing products.
+            dest, initial_state = engine.batch(manifest, src, out, settings)
+            self.assertEqual(initial_state['status'], '已完成')
+            for idx in (10, 11):
+                key = f'sku_{idx:02d}.png'
+                for rel in initial_state['records'][key]['outputs']:
+                    (dest / rel).unlink()
+
+            # 1. Stop triggered after first skipped product in both workers=1 and multi-worker modes.
+            for workers_arg in (1, None):
+                with self.subTest(mode='stop', workers=workers_arg):
+                    control = engine.Control()
+                    reused_keys = []
+                    hashed_paths = []
+                    rendered_keys = []
+                    real_sha256 = parallel_batch.sha256
+                    real_prepare = parallel_batch.prepare_product
+
+                    def on_product(key, record, *, reused=False, **kwargs):
+                        reused_keys.append((key, reused))
+                        if len(reused_keys) == 1:
+                            control.stop.set()
+
+                    def spy_sha256(path):
+                        hashed_paths.append(Path(path).name)
+                        return real_sha256(path)
+
+                    def spy_prepare(renderer, source, *args, **kwargs):
+                        rendered_keys.append(Path(source).name)
+                        return real_prepare(renderer, source, *args, **kwargs)
+
+                    with patch.object(parallel_batch, 'sha256', side_effect=spy_sha256), \
+                            patch.object(parallel_batch, 'prepare_product', side_effect=spy_prepare):
+                        _, state = engine.batch(
+                            manifest, src, out, settings,
+                            resume=dest, workers=workers_arg, control=control,
+                            on_product=on_product,
+                        )
+
+                    self.assertEqual(state['status'], '已停止')
+                    self.assertEqual(reused_keys, [('sku_00.png', True)])
+                    self.assertEqual(len(hashed_paths), 1, f'Remaining completed products were hashed after stop: {hashed_paths}')
+                    self.assertEqual(rendered_keys, [], 'Missing product must not be rendered after stop during skip scan')
+                    for idx in (10, 11):
+                        key = f'sku_{idx:02d}.png'
+                        for rel in initial_state['records'][key]['outputs']:
+                            self.assertFalse((dest / rel).exists(), f'Missing output {rel} should stay unrendered after stop')
+
+            # 2. Pause triggered after first skipped product halts scanning & rendering until unpaused,
+            #    then cleanly completes all remaining 11 products (9 skipped + 2 rendered) without loss.
+            control = engine.Control()
+            paused_at_first = threading.Event()
+            reused_keys = []
+            hashed_count = {'n': 0}
+            rendered_keys = []
+            real_sha256 = parallel_batch.sha256
+            real_prepare = parallel_batch.prepare_product
+
+            def on_product_pause(key, record, *, reused=False, **kwargs):
+                reused_keys.append((key, reused))
+                if reused and len(reused_keys) == 1:
+                    control.paused.set()
+                    paused_at_first.set()
+
+            def spy_sha256_pause(path):
+                hashed_count['n'] += 1
+                return real_sha256(path)
+
+            def spy_prepare_pause(renderer, source, *args, **kwargs):
+                rendered_keys.append(Path(source).name)
+                return real_prepare(renderer, source, *args, **kwargs)
+
+            result_holder = {}
+
+            def run_resumed():
+                with patch.object(parallel_batch, 'sha256', side_effect=spy_sha256_pause), \
+                        patch.object(parallel_batch, 'prepare_product', side_effect=spy_prepare_pause):
+                    _, result_holder['state'] = engine.batch(
+                        manifest, src, out, settings,
+                        resume=dest, control=control, on_product=on_product_pause,
+                    )
+
+            worker = threading.Thread(target=run_resumed, daemon=True)
+            worker.start()
+            self.assertTrue(paused_at_first.wait(5.0), 'Batch did not pause after first skipped product')
+            time.sleep(0.2)
+            # While paused, no additional completed products are hashed/reported and no missing products render.
+            self.assertEqual(reused_keys, [('sku_00.png', True)])
+            self.assertEqual(hashed_count['n'], 1)
+            self.assertEqual(rendered_keys, [])
+
+            control.paused.clear()
+            worker.join(timeout=15.0)
+            self.assertFalse(worker.is_alive(), 'Resumed batch did not finish after unpausing')
+            self.assertEqual(result_holder['state']['status'], '已完成')
+            self.assertEqual(len(reused_keys), 12)
+            self.assertEqual(sum(1 for _, reused in reused_keys if reused), 10)
+            self.assertEqual(sorted(rendered_keys), ['sku_10.png', 'sku_11.png'])
+
 
 if __name__ == '__main__':
     unittest.main()

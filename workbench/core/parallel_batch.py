@@ -1098,7 +1098,7 @@ def run_batch(api, manifest, input_folder, output_folder, settings, limit=0, res
             def next_work_item():
                 """Advance through work_files, skipping already-completed products."""
                 nonlocal next_index, completed
-                while next_index < len(work_files):
+                while next_index < len(work_files) and not control.stop.is_set() and not control.paused.is_set():
                     path, size, mtime = work_files[next_index]
                     next_index += 1
                     key = input_key(path)
@@ -1124,6 +1124,9 @@ def run_batch(api, manifest, input_folder, output_folder, settings, limit=0, res
                         completed += 1
                         progress(completed, len(work_files), key, '已完成，跳过', str(dest))
                         continue
+                    if control.stop.is_set() or control.paused.is_set():
+                        next_index -= 1
+                        return None
                     digest = {'expected_digest': explicit_output['digests'][key]} if explicit_output else {}
                     expected_signature = None if failed_only else old.get('input_signature', (size, mtime))
                     signer = getattr(control, 'sign_local_product', None)
@@ -1138,6 +1141,9 @@ def run_batch(api, manifest, input_folder, output_folder, settings, limit=0, res
                                           dest, key, old, expected, plans[key],
                                           require_local_id=bool(signer), signer=signer,
                                       ))
+                    if control.stop.is_set() or control.paused.is_set():
+                        next_index -= 1
+                        return None
                     scene_kwargs = {'scene_indices': missing_scenes} if missing_scenes is not None else {}
                     return {
                         'path': path,
@@ -1167,6 +1173,9 @@ def run_batch(api, manifest, input_folder, output_folder, settings, limit=0, res
                             while next_index < len(work_files) and len(pending) < effective_workers and not control.stop.is_set() and not control.paused.is_set():
                                 item = next_work_item()
                                 if item is None:
+                                    break
+                                if control.stop.is_set() or control.paused.is_set():
+                                    next_index -= 1
                                     break
                                 job = render_pool.submit(
                                     prepare_product, renderer, item['path'], local_root, settings,
@@ -1240,6 +1249,9 @@ def run_batch(api, manifest, input_folder, output_folder, settings, limit=0, res
                                         item = next_work_item()
                                         if item is None:
                                             break
+                                        if control.stop.is_set() or control.paused.is_set():
+                                            next_index -= 1
+                                            break
                                         pf = prefetch_pool.submit(
                                             _prefetch_input_to_local,
                                             item['path'], local_root, item['expected_signature'],
@@ -1260,6 +1272,9 @@ def run_batch(api, manifest, input_folder, output_folder, settings, limit=0, res
                                             break
                                         item = next_work_item()
                                         if item is None:
+                                            break
+                                        if control.stop.is_set() or control.paused.is_set():
+                                            next_index -= 1
                                             break
                                     rf = render_pool.submit(
                                         prepare_product, renderer, item['path'], local_root, settings,
