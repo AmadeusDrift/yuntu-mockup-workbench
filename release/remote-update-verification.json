@@ -1,8 +1,8 @@
 {
-  "version": "1.5.5",
-  "url": "https://taotu.htcerp.app/updates/stable/Taotu-Workbench-Setup-1.5.5-x64.exe",
-  "sha256": "65832dd14b7ac93bb69056166e13f0d56e83f503e94129ebbe19d79304966d0e",
-  "size": 210891668,
+  "version": "1.5.6",
+  "url": "https://taotu.htcerp.app/updates/stable/Taotu-Workbench-Setup-1.5.6-x64.exe",
+  "sha256": "551ad7ac42fc5326bfa0e72768f751bba368714a52261bee0ec99919117d8470",
+  "size": 210949256,
   "signature_verified": true,
   "remote_file_verified": true,
   "published": true
