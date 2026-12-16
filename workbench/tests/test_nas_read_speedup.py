@@ -3,6 +3,7 @@ import hashlib
 import http.client
 import json
 import os
+import random
 import tempfile
 import threading
 import time
@@ -730,6 +731,321 @@ class Reform5HeaderOnlyPreflightAndAsyncTemplateProbeTests(unittest.TestCase):
                     time.sleep(0.02)
                 self.assertTrue(final_stale, 'Remote template probe should eventually mark unreachable PSD stale')
                 self.assertEqual(len(stat_calls), 1, 'Cached probe result within TTL must not re-stat')
+
+
+class ReviewP1RegressionTests(unittest.TestCase):
+    def _http(self, port, method, path, body=None):
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=15)
+        try:
+            if body is not None:
+                raw = json.dumps(body).encode('utf-8')
+                conn.request(method, path, body=raw, headers={
+                    'Content-Type': 'application/json',
+                    'X-Workbench': '1',
+                })
+            else:
+                conn.request(method, path)
+            resp = conn.getresponse()
+            data = resp.read()
+            return resp.status, dict(resp.getheaders()), data
+        finally:
+            conn.close()
+
+    def test_p1_1_stale_scan_finishing_late_never_overwrites_refresh_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / 'artworks'
+            done_dir = source / 'exported_sub'
+            out = root / 'output'
+            out.mkdir()
+            _save_image(source / 'old.png')
+            _save_image(done_dir / 'sub.png')
+
+            app, _, _ = _make_service_with_template(root)
+            try:
+                settings = dict(
+                    width=0, height=0, ppi=72, quality=95, fit='auto', format='jpg',
+                    input_layout='flat', input_exclude=[], input_recursive=True,
+                    exclude_junk_dirs=True, prefer_png_over_jpg=True,
+                    naming=dict(folder='{name}', image='{scene:02}', start=1, auto_dedupe=True),
+                )
+
+                stale_scanned = threading.Event()
+                release_stale = threading.Event()
+                real_discover = artwork_sources.discover
+                call_num = 0
+                lock = threading.Lock()
+
+                def interleaved_discover(*args, **kwargs):
+                    nonlocal call_num
+                    with lock:
+                        call_num += 1
+                        my_call = call_num
+                    res = real_discover(*args, **kwargs)
+                    if my_call == 1:
+                        # First (slow) scan captured old state BEFORE refresh=true; hold it before write-back!
+                        stale_scanned.set()
+                        release_stale.wait(5.0)
+                    return res
+
+                stale_result = {}
+                with patch.object(artwork_sources, 'discover', side_effect=interleaved_discover):
+                    # Treat source as remote so mtime_ns check does not mask cache-write corruption.
+                    with patch.object(artwork_sources, '_is_remote_folder', return_value=True):
+                        def run_stale():
+                            stale_result['files'], stale_result['hit'] = app.scan_cache.get_or_scan(
+                                source, engine.EXTENSIONS, recursive=True, exclude_junk_dirs=True,
+                            )
+
+                        t_stale = threading.Thread(target=run_stale)
+                        t_stale.start()
+                        self.assertTrue(stale_scanned.wait(3.0))
+
+                        # Disk mutates while slow scan is in flight: new artwork appears AND exported_sub finishes export.
+                        _save_image(source / 'new.png')
+                        (done_dir / '运行状态.json').write_text('{"status": "已完成"}', encoding='utf-8')
+
+                        # Concurrent refresh=true scan completes FIRST with fresh state.
+                        fresh_files, fresh_hit = app.scan_cache.get_or_scan(
+                            source, engine.EXTENSIONS, recursive=True, exclude_junk_dirs=True, refresh=True,
+                        )
+                        self.assertFalse(fresh_hit)
+                        fresh_names = sorted(p.name for p in fresh_files)
+                        self.assertEqual(fresh_names, ['new.png', 'old.png'])
+
+                        # Now let the slow older scan finish late and attempt write-back.
+                        release_stale.set()
+                        t_stale.join(timeout=5.0)
+                        self.assertFalse(t_stale.is_alive())
+                        self.assertEqual(sorted(p.name for p in stale_result['files']), ['old.png', 'sub.png'])
+
+                        # Subsequent cached lookup & prepare_batch MUST still see new.png and exclude exported_sub!
+                        cached_files, was_hit = app.scan_cache.get_or_scan(
+                            source, engine.EXTENSIONS, recursive=True, exclude_junk_dirs=True,
+                        )
+                        self.assertTrue(was_hit)
+                        self.assertEqual(sorted(p.name for p in cached_files), ['new.png', 'old.png'])
+
+                        plan = app.prepare_batch(['tpl1'], str(source), str(out), settings)
+                        planned_rel = sorted(row[0] for row in plan['files'])
+                        self.assertEqual(planned_rel, ['new.png', 'old.png'])
+                        self.assertNotIn('exported_sub/sub.png', planned_rel)
+
+                        # Also verify invalidate(source) while a slow scan is in flight prevents stale repopulation.
+                        stale_scanned.clear()
+                        release_stale.clear()
+                        with lock:
+                            call_num = 0
+                        app.scan_cache.invalidate(source)
+                        t_inv = threading.Thread(target=run_stale)
+                        t_inv.start()
+                        self.assertTrue(stale_scanned.wait(3.0))
+                        app.scan_cache.invalidate(source)
+                        release_stale.set()
+                        t_inv.join(timeout=5.0)
+                        self.assertFalse(t_inv.is_alive())
+                        _, hit_after_inv = app.scan_cache.get_or_scan(
+                            source, engine.EXTENSIONS, recursive=True, exclude_junk_dirs=True,
+                        )
+                        self.assertFalse(hit_after_inv, 'Stale scan finishing after invalidate() must not repopulate cache')
+            finally:
+                app.shutdown_pools(wait=True)
+                app.nas.shutdown()
+                app.close()
+
+    def test_p1_2_slow_dir_a_finishing_late_never_cancels_fast_dir_b_thumbnails(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dir_a = root / 'slow_dir_a'
+            dir_b = root / 'fast_dir_b'
+            for i in range(6):
+                _save_image(dir_a / f'a_{i:02d}.png', size=(64, 64), color=(180, 40, 40, 255))
+            for i in range(12):
+                _save_image(dir_b / f'b_{i:02d}.png', size=(64, 64), color=(40, 140, 220, 255))
+
+            app = Service(root / 'data')
+            httpd = workbench_server.create_server(app, port=0)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                dir_a_scanning = threading.Event()
+                release_dir_a = threading.Event()
+                real_discover = artwork_sources.discover
+                norm_a = os.path.normcase(str(dir_a.resolve()))
+
+                def slow_discover_a(folder, *args, **kwargs):
+                    res = real_discover(folder, *args, **kwargs)
+                    if os.path.normcase(str(Path(folder).resolve())) == norm_a:
+                        dir_a_scanning.set()
+                        release_dir_a.wait(5.0)
+                    return res
+
+                resp_a = {}
+                with patch.object(artwork_sources, 'discover', side_effect=slow_discover_a):
+                    def fetch_dir_a():
+                        st, _, raw = self._http(httpd.server_port, 'POST', '/api/artworks', {
+                            'folder': str(dir_a), 'offset': 0, 'limit': 40, 'exclude': [],
+                        })
+                        resp_a['status'] = st
+                        resp_a['data'] = json.loads(raw.decode('utf-8'))
+
+                    t_a = threading.Thread(target=fetch_dir_a)
+                    t_a.start()
+                    self.assertTrue(dir_a_scanning.wait(3.0))
+
+                    # User switches immediately to fast Folder B while Folder A is still scanning!
+                    st_b, _, raw_b = self._http(httpd.server_port, 'POST', '/api/artworks', {
+                        'folder': str(dir_b), 'offset': 0, 'limit': 40, 'exclude': [],
+                    })
+                    self.assertEqual(st_b, 200)
+                    data_b = json.loads(raw_b.decode('utf-8'))
+                    self.assertEqual(len(data_b['files']), 12)
+
+                    # Now slow Folder A finishes scanning LATE while Folder B is active!
+                    release_dir_a.set()
+                    t_a.join(timeout=5.0)
+                    self.assertFalse(t_a.is_alive())
+                    self.assertEqual(resp_a['status'], 200)
+
+                    # Folder A must carry its earlier epoch and must NOT have bumped current_epoch past B!
+                    self.assertLess(resp_a['data']['thumb_epoch'], data_b['thumb_epoch'])
+                    self.assertEqual(app.thumbs.current_epoch, data_b['thumb_epoch'])
+
+                    # Every single Folder B thumbnail MUST return HTTP 200 (zero 409 broken images)!
+                    with ThreadPoolExecutor(max_workers=8) as client_pool:
+                        results_b = list(client_pool.map(
+                            lambda item: self._http(httpd.server_port, 'GET', item['url']),
+                            data_b['files'],
+                        ))
+                    statuses_b = [st for st, _, _ in results_b]
+                    self.assertEqual(statuses_b, [200] * 12, f'Folder B thumbnails got cancelled: {statuses_b}')
+                    for _, _, body_png in results_b:
+                        self.assertTrue(body_png.startswith(b'\x89PNG\r\n\x1a\n'))
+
+                    # Meanwhile an uncached stale Folder A thumbnail request with its old epoch returns 409.
+                    st_old_a, _, _ = self._http(httpd.server_port, 'GET', resp_a['data']['files'][0]['url'])
+                    self.assertEqual(st_old_a, 409)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                app.shutdown_pools(wait=True)
+                app.nas.shutdown()
+                app.close()
+
+    def test_p1_2_decompression_bomb_returns_controlled_4xx_without_disconnect(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / 'artworks'
+            _save_image(source / 'huge.png', size=(300, 300), color=(20, 120, 220, 255))
+            _save_image(source / 'ok.png', size=(8, 8), color=(40, 200, 60, 255))
+
+            app = Service(root / 'data')
+            httpd = workbench_server.create_server(app, port=0)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                # Lower Pillow's decompression bomb limit so real Image.open triggers DecompressionBombError on 300x300.
+                with patch.object(Image, 'MAX_IMAGE_PIXELS', 100):
+                    st_list, _, raw_list = self._http(httpd.server_port, 'POST', '/api/artworks', {
+                        'folder': str(source), 'offset': 0, 'limit': 10, 'exclude': [],
+                    })
+                    self.assertEqual(st_list, 200)
+                    listing = json.loads(raw_list.decode('utf-8'))
+                    huge_item = next(f for f in listing['files'] if f['name'] == 'huge.png')
+                    ok_item = next(f for f in listing['files'] if f['name'] == 'ok.png')
+
+                    # Wait briefly for any prefetch task, then request the bomb thumbnail directly over HTTP.
+                    st_bomb, _, raw_bomb = self._http(httpd.server_port, 'GET', huge_item['url'])
+                    self.assertIn(st_bomb, (400, 413, 422), f'Expected controlled 4xx, got {st_bomb}')
+                    err_payload = json.loads(raw_bomb.decode('utf-8'))
+                    self.assertIn('error', err_payload)
+
+                    # Server must remain healthy and serve normal images cleanly.
+                    st_ok, _, png_ok = self._http(httpd.server_port, 'GET', ok_item['url'])
+                    self.assertEqual(st_ok, 200)
+                    self.assertTrue(png_ok.startswith(b'\x89PNG\r\n\x1a\n'))
+
+                    # Sync defer_thumbs=False listing also catches DecompressionBombError per-item without crashing.
+                    sync_listing = app.artworks(source, defer_thumbs=False)
+                    sync_huge = next(f for f in sync_listing['files'] if f['name'] == 'huge.png')
+                    self.assertTrue(sync_huge.get('error'))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                app.shutdown_pools(wait=True)
+                app.nas.shutdown()
+                app.close()
+
+    def test_p1_3_large_blank_transparent_png_rejected_in_batch_render_without_publishing_background(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / 'input'
+            source.mkdir()
+            output = root / 'output'
+            output.mkdir()
+
+            # Build a real >64 KB 100% transparent PNG (non-zero RGB bytes under alpha=0, incompressible >180 KB),
+            # mirroring real Photoshop blank-alpha PNGs that bypass the <=64 KB tiny-PNG header check.
+            w, h = 256, 256
+            raw_rgba = bytearray(w * h * 4)
+            rng = random.Random(2026)
+            rgb_noise = rng.randbytes(w * h * 3)
+            raw_rgba[0::4] = rgb_noise[0::3]
+            raw_rgba[1::4] = rgb_noise[1::3]
+            raw_rgba[2::4] = rgb_noise[2::3]
+            # raw_rgba[3::4] stays 0 -> 100% transparent!
+            blank_path = source / 'blank_large.png'
+            Image.frombytes('RGBA', (w, h), bytes(raw_rgba)).save(blank_path)
+            self.assertGreater(blank_path.stat().st_size, batch_preflight.HEADER_ALPHA_SCAN_MAX_BYTES)
+
+            valid_path = source / 'valid_art.png'
+            _save_image(valid_path, size=(120, 120), color=(220, 40, 40, 255))
+
+            app, manifest, _ = _make_service_with_template(root)
+            try:
+                base_settings = dict(
+                    width=0, height=0, ppi=72, quality=95, fit='contain', format='jpg',
+                    input_layout='flat', input_exclude=[],
+                    naming=dict(folder='{name}', image='{scene:02}', start=1, auto_dedupe=True),
+                )
+
+                # 1. Default preflight keeps fast Header-Only mode (must NOT decode full pixels!).
+                with patch.object(engine, 'load_image', side_effect=AssertionError('Default preflight must stay header-only')):
+                    fast_report = app.preflight(dict(
+                        ids=['tpl1'], input=str(source), output=str(output), settings=base_settings,
+                    ))
+                self.assertTrue(fast_report['ok'])
+
+                # 2. full_decode=True preflight catches the large blank PNG immediately.
+                full_report = app.preflight(dict(
+                    ids=['tpl1'], input=str(source), output=str(output), settings=base_settings, full_decode=True,
+                ))
+                self.assertFalse(full_report['ok'])
+                self.assertEqual([i['subject'] for i in full_report['issues']], ['blank_large.png'])
+
+                # 3. Actual batch rendering with fit='contain' MUST reject blank_large.png in BOTH Rust (auto) and Python,
+                #    must NEVER publish a pure-background mockup or record status='成功', while valid_art.png succeeds!
+                for eng_mode in ('auto', 'python'):
+                    with self.subTest(engine_mode=eng_mode):
+                        out_dir = root / f'batch_{eng_mode}'
+                        out_dir.mkdir()
+                        run_settings = engine.settings_checked(dict(base_settings, engine_mode=eng_mode))
+                        dest, state = engine.batch(manifest, source, out_dir, run_settings)
+                        blank_rec = state['records'].get('blank_large.png')
+                        valid_rec = state['records'].get('valid_art.png')
+                        self.assertIsNotNone(blank_rec)
+                        self.assertEqual(blank_rec['status'], '失败', f'Blank PNG must fail, got {blank_rec}')
+                        self.assertIn('完全透明', blank_rec.get('error', ''))
+                        self.assertEqual(blank_rec.get('outputs', []), [])
+                        self.assertFalse((dest / 'blank_large').exists(), 'Must never publish blank background mockup')
+
+                        self.assertIsNotNone(valid_rec)
+                        self.assertEqual(valid_rec['status'], '成功')
+                        self.assertTrue((dest / 'valid_art' / '01.jpg').is_file())
+            finally:
+                app.shutdown_pools(wait=True)
+                app.nas.shutdown()
+                app.close()
 
 
 if __name__ == '__main__':

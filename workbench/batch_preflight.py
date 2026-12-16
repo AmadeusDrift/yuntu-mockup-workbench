@@ -481,7 +481,7 @@ def _attach_thumbnails(service, items, *, max_generate=MAX_PREFLIGHT_THUMBS, met
             try:
                 thumb, _, _, _ = cached_thumbnail(path, cache, resolved, sig=sig)
                 return raw_path, '/media/artworks/' + thumb.name
-            except (OSError, ValueError):
+            except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError):
                 return raw_path, ''
 
         if len(pending_generate) > 1:

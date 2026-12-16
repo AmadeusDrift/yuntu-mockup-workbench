@@ -328,15 +328,36 @@ class DirectoryScanCache:
         self.max_entries = max(1, int(max_entries))
         self._lock = threading.Lock()
         self._entries = OrderedDict()
+        self._seq = 0
+        self._global_invalidate_gen = 0
+        self._generations = OrderedDict()
+        self._folder_invalidate_gen = OrderedDict()
+
+    def _trim_tracking(self):
+        cap = max(64, self.max_entries * 8)
+        while len(self._generations) > cap:
+            self._generations.popitem(last=False)
+        while len(self._folder_invalidate_gen) > cap:
+            self._folder_invalidate_gen.popitem(last=False)
 
     def invalidate(self, folder=None):
         with self._lock:
+            self._seq += 1
             if folder is None:
+                self._global_invalidate_gen = self._seq
                 self._entries.clear()
+                self._generations.clear()
+                self._folder_invalidate_gen.clear()
                 return
             prefix = os.path.normcase(fast_resolved_str(folder))
+            self._folder_invalidate_gen[prefix] = self._seq
+            self._folder_invalidate_gen.move_to_end(prefix)
             for key in [k for k in self._entries if k[0] == prefix]:
                 self._entries.pop(key, None)
+            for key in [k for k in self._generations if k[0] == prefix]:
+                self._generations[key] = self._seq
+                self._generations.move_to_end(key)
+            self._trim_tracking()
 
     def get_or_scan(self, folder, extensions=EXTENSIONS, exclude=None, *, recursive=True,
                     excluded_paths=None, exclude_junk_dirs=False, junk_dir_keywords=None,
@@ -378,6 +399,22 @@ class DirectoryScanCache:
             raw_excluded_dirs = cached['excluded_dirs']
             from_cache = True
         else:
+            # Allocate a monotonic scan generation before scanning so a slow stale scan
+            # can never overwrite a newer refresh=true scan or invalidate() call.
+            with self._lock:
+                self._seq += 1
+                my_gen = self._seq
+                self._generations[cache_key] = my_gen
+                self._generations.move_to_end(cache_key)
+                if refresh:
+                    self._entries.pop(cache_key, None)
+                self._trim_tracking()
+            root_mtime_ns = None
+            if not is_remote:
+                try:
+                    root_mtime_ns = os.stat(root).st_mtime_ns
+                except OSError:
+                    root_mtime_ns = None
             raw_excluded = []
             raw_excluded_dirs = []
             raw_files = discover(
@@ -388,24 +425,25 @@ class DirectoryScanCache:
                 excluded_dirs=raw_excluded_dirs,
                 prefer_png_over_jpg=False,
             )
-            root_mtime_ns = None
-            if not is_remote:
-                try:
-                    root_mtime_ns = os.stat(root).st_mtime_ns
-                except OSError:
-                    root_mtime_ns = None
             if self.ttl_seconds > 0:
                 with self._lock:
-                    self._entries[cache_key] = {
-                        'scanned_at': time.monotonic(),
-                        'root_mtime_ns': root_mtime_ns,
-                        'files': tuple(raw_files),
-                        'excluded_paths': tuple(raw_excluded),
-                        'excluded_dirs': tuple(copy.deepcopy(raw_excluded_dirs)),
-                    }
-                    self._entries.move_to_end(cache_key)
-                    while len(self._entries) > self.max_entries:
-                        self._entries.popitem(last=False)
+                    latest_gen = max(
+                        self._global_invalidate_gen,
+                        self._folder_invalidate_gen.get(norm_root, 0),
+                        self._generations.get(cache_key, 0),
+                    )
+                    if my_gen >= latest_gen:
+                        self._entries[cache_key] = {
+                            'scanned_at': time.monotonic(),
+                            'root_mtime_ns': root_mtime_ns,
+                            'generation': my_gen,
+                            'files': tuple(raw_files),
+                            'excluded_paths': tuple(raw_excluded),
+                            'excluded_dirs': tuple(copy.deepcopy(raw_excluded_dirs)),
+                        }
+                        self._entries.move_to_end(cache_key)
+                        while len(self._entries) > self.max_entries:
+                            self._entries.popitem(last=False)
             from_cache = False
 
         if excluded_paths is not None:

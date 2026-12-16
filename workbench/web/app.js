@@ -505,16 +505,17 @@ async function stepSample(delta){
   try{
     let files=artworkPages.get(offset);
     if(!files){
+      const query=artworkSearch.trim();
       const data=await request('/api/artworks',{
-        folder,offset,limit:size,exclude:settings.input_exclude,query:artworkSearch.trim(),
+        folder,offset,limit:size,exclude:settings.input_exclude,query,
         recursive:settings.input_recursive!==false,
         exclude_junk_dirs:settings.exclude_junk_dirs!==false,
         junk_dir_keywords:settings.junk_dir_keywords,
         prefer_png_over_jpg:settings.prefer_png_over_jpg!==false,
         restored_duplicates:settings.restored_duplicate_artworks||[],
       });
-      if(token!==sampleRequest||folder!==input.trim())return;
-      if(Number.isFinite(data.thumb_epoch))artworkThumbEpoch=data.thumb_epoch;
+      if(token!==sampleRequest||folder!==input.trim()||query!==artworkSearch.trim())return;
+      if(Number.isFinite(data.thumb_epoch)&&data.thumb_epoch>artworkThumbEpoch)artworkThumbEpoch=data.thumb_epoch;
       files=data.files||[];artworkPages.set(offset,files);files.forEach((file,i)=>artworkIndices.set(file.path,offset+i));artworkMatched=data.total||0;
     }
     if(token!==sampleRequest)return;
@@ -1345,7 +1346,7 @@ async function loadArtworks(offset=0, resetSource=false, preservePages=false, re
       refresh:Boolean(refresh),
     });
     if(token!==artworkRequest || input.trim()!==folder || query!==artworkSearch.trim())return;
-    if(Number.isFinite(data.thumb_epoch))artworkThumbEpoch=data.thumb_epoch;
+    if(Number.isFinite(data.thumb_epoch) && data.thumb_epoch>artworkThumbEpoch)artworkThumbEpoch=data.thumb_epoch;
     artworkFiles=data.files||[]; artworkExcluded=data.excluded||[]; artworkExcludedTotal=data.excluded_total??data.excluded_count??artworkExcluded.length;
     artworkMatched=data.total||0;
     artworkTotal=data.total_all??artworkMatched; artworkSkipped=data.skipped_count||0; artworkOffset=data.offset??offset;
@@ -2141,10 +2142,25 @@ app.addEventListener('error', (event) => {
   const img = event.target;
   if (!(img instanceof HTMLImageElement)) return;
   const frame = img.closest('.artwork-image, .sample-thumb');
-  if (frame && img.dataset.thumbKey) {
-    frame.classList.remove('is-loading');
-    frame.classList.add('is-error');
+  const key = img.dataset.thumbKey;
+  if (!frame || !key) return;
+  const currentSrc = img.getAttribute('src') || '';
+  if (img.isConnected && img.dataset.thumbRetried !== '1' && currentSrc.startsWith('/api/artwork-thumb?')) {
+    const match = /[?&]epoch=(\d+)/.exec(currentSrc);
+    const srcEpoch = match ? Number(match[1]) : 0;
+    const retryUrl = (srcEpoch > 0 && artworkThumbEpoch > srcEpoch)
+      ? `/api/artwork-thumb?key=${encodeURIComponent(key)}&epoch=${artworkThumbEpoch}`
+      : (srcEpoch > 0 ? `/api/artwork-thumb?key=${encodeURIComponent(key)}` : '');
+    if (retryUrl && retryUrl !== currentSrc) {
+      img.dataset.thumbRetried = '1';
+      frame.classList.remove('is-error');
+      frame.classList.add('is-loading');
+      img.src = retryUrl;
+      return;
+    }
   }
+  frame.classList.remove('is-loading');
+  frame.classList.add('is-error');
 }, true);
 
 window.addEventListener('workbench-update-lock',updateLocks);

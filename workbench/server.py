@@ -82,7 +82,14 @@ def create_server(service, port=0, identity=None):
                         return self.reply({'error': '缩略图参数无效'}, 400)
                 content, status = service.get_artwork_thumbnail(key, epoch=epoch)
                 if status != 200 or content is None:
-                    msg = '缩略图请求已过期' if status == 409 else ('缩略图不存在' if status == 404 else '图片无法读取')
+                    if status == 409:
+                        msg = '缩略图请求已过期'
+                    elif status == 404:
+                        msg = '缩略图不存在'
+                    elif status == 413:
+                        msg = '图片像素超过安全上限'
+                    else:
+                        msg = '图片无法读取'
                     return self.reply({'error': msg}, status)
                 self.send_response(200)
                 self.send_header('Content-Type', 'image/png')

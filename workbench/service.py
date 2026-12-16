@@ -13,6 +13,7 @@ import uuid
 from contextlib import suppress
 from pathlib import Path
 from string import Formatter
+from PIL import Image
 
 import engine
 import rust_engine
@@ -139,6 +140,9 @@ class ArtworkThumbnailManager:
 
     def register_pending(self, key, path, resolved, sig, epoch):
         with self._lock:
+            existing = self._registry.get(key)
+            if existing is not None and existing.get('epoch', 0) > epoch:
+                return
             self._registry[key] = {
                 'path': path,
                 'resolved': resolved,
@@ -242,11 +246,15 @@ class ArtworkThumbnailManager:
                     target, _, _, _ = fut.result()
                 except _StaleThumbnailError:
                     return None, 409
-                except (OSError, ValueError, SyntaxError):
+                except Image.DecompressionBombError:
+                    return None, 413
+                except (OSError, ValueError, SyntaxError, EOFError):
                     return None, 422
             else:
                 return None, 409
-        except (OSError, ValueError, SyntaxError):
+        except Image.DecompressionBombError:
+            return None, 413
+        except (OSError, ValueError, SyntaxError, EOFError):
             return None, 422
         try:
             return target.read_bytes(), 200
@@ -264,7 +272,7 @@ class ArtworkThumbnailManager:
                 results[key] = self._generate_one(
                     key, {'path': path, 'resolved': resolved, 'sig': sig}, None, abort_on_stale=False,
                 )
-            except (OSError, ValueError, SyntaxError) as exc:
+            except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError) as exc:
                 results[key] = exc
             return results
         pool = self._get_pool()
@@ -275,7 +283,7 @@ class ArtworkThumbnailManager:
         for key, fut in futures.items():
             try:
                 results[key] = fut.result()
-            except (OSError, ValueError, SyntaxError) as exc:
+            except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError) as exc:
                 results[key] = exc
         return results
 
@@ -810,6 +818,9 @@ class Service:
         if restored_duplicates is not None:
             checked_paths(restored_duplicates, '恢复副本印花')
         source = Path(fast_resolved_str(folder))
+        # Allocate thumb epoch BEFORE scanning so a slow older directory finishing late
+        # never supersedes a newer view's active epoch and cancels its thumbnails with 409.
+        thumb_epoch = self.thumbs.next_epoch() if defer_thumbs else None
         excluded_paths=[]
         excluded_dirs=[]
         filtered_duplicates=[]
@@ -827,10 +838,8 @@ class Service:
         page_paths = filtered[offset:offset+limit]
         is_remote_source = _is_remote_path(source)
         files = []
-        thumb_epoch = None
 
         if defer_thumbs:
-            thumb_epoch = self.thumbs.next_epoch()
             prefetch_keys = []
             for path in page_paths:
                 resolved = fast_resolved_str(path)
@@ -858,13 +867,13 @@ class Service:
                             thumb_key=key, thumb_ready=False,
                             width=0, height=0, has_alpha=False,
                         ))
-                except (OSError, ValueError) as exc:
+                except (OSError, ValueError, Image.DecompressionBombError) as exc:
                     files.append(dict(
                         path=resolved, name=label, kind=kind, url='',
                         thumb_key='', thumb_ready=False, width=0, height=0,
                         has_alpha=False, error='图片无法读取：' + str(exc),
                     ))
-            if prefetch_keys:
+            if prefetch_keys and thumb_epoch >= self.thumbs.current_epoch:
                 self.thumbs.schedule_prefetch(prefetch_keys, thumb_epoch)
         else:
             pending_tasks = []

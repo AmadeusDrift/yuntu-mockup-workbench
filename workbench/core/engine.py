@@ -689,6 +689,46 @@ def compile_psds(paths, cache_root, product_name='PRODUCT', progress=lambda text
         raise
 
 
+def _ensure_visible_artwork(artwork):
+    """Reject 100% transparent blank artworks in memory (zero disk I/O) before compositing."""
+    alpha = artwork.getchannel('A') if artwork.mode == 'RGBA' else artwork.convert('RGBA').getchannel('A')
+    if alpha.getbbox() is None:
+        raise ValueError('图片完全透明，印花不会出现在成品中')
+
+
+def _file_may_have_transparency(path):
+    """Fast header check for whether an artwork file can contain an alpha channel."""
+    suffix = Path(path).suffix.lower()
+    if suffix in ('.jpg', '.jpeg', '.bmp'):
+        return False
+    if suffix == '.png':
+        try:
+            with open(path, 'rb', buffering=0) as fp:
+                head = fp.read(4096)
+        except OSError:
+            return True
+        if len(head) >= 26 and head[:8] == b'\x89PNG\r\n\x1a\n' and head[12:16] == b'IHDR':
+            color_type = head[25]
+            if color_type in (4, 6):
+                return True
+            if color_type in (0, 2, 3):
+                pos = 8
+                n = len(head)
+                while pos + 12 <= n:
+                    chunk_len = int.from_bytes(head[pos:pos + 4], 'big')
+                    chunk_type = head[pos + 4:pos + 8]
+                    if chunk_type == b'tRNS':
+                        return True
+                    if chunk_type == b'IDAT':
+                        return False
+                    next_pos = pos + 12 + chunk_len
+                    if next_pos <= pos or next_pos > n:
+                        return True
+                    pos = next_pos
+                return True
+    return True
+
+
 def normalize_edge_alpha(image, *, preserve_alpha=False):
     """Strip 1px near-opaque anti-alias border on non-alpha-preserving modes without reloading from disk."""
     if preserve_alpha or min(image.size) <= 2:
@@ -1473,6 +1513,12 @@ class Renderer:
                 artwork = normalize_edge_alpha(preloaded_image, preserve_alpha=settings['fit'] in ('auto', 'cover_bleed'))
             else:
                 artwork = load_image(path, preserve_alpha=settings['fit'] in ('auto', 'cover_bleed'))
+            try:
+                _ensure_visible_artwork(artwork)
+            except BaseException:
+                if id(artwork) != borrowed_id:
+                    artwork.close()
+                raise
             if settings.get('trim') and settings['fit'] != 'auto':
                 bounds = artwork.getchannel('A').getbbox()
                 if bounds:
@@ -1516,7 +1562,17 @@ class Renderer:
                 for sc, eligible in zip(target_scenes, rust_eligible_scenes)
             )
 
-            if preloaded_image is None and all_rust and not keep_geometry and default_hooks and self._get_rust_handle() is not None:
+            # Direct Rust file decode skips Pillow; auto/cover_bleed already reject 100% transparent PNGs
+            # inside render, while opaque formats (JPG/RGB-PNG) can never be blank transparent. For
+            # alpha-capable files on contain/cover/stretch, decode once via Pillow so in-memory alpha check
+            # catches blank transparent PNGs before handing the decoded RGBA pixels to Rust.
+            rust_direct_safe = (
+                settings['fit'] in ('auto', 'cover_bleed')
+                or not needs_plain_rust_session
+                or not _file_may_have_transparency(path)
+            )
+            if (preloaded_image is None and all_rust and not keep_geometry and default_hooks
+                    and rust_direct_safe and self._get_rust_handle() is not None):
                 import rust_engine
                 try:
                     rust_session = rust_engine.RustArtworkSession.from_file(
@@ -1538,6 +1594,11 @@ class Renderer:
                         load_single_pillow()
                         continue
                     artwork=load_image(item,preserve_alpha=settings['fit'] in ('auto','cover_bleed'))
+                    try:
+                        _ensure_visible_artwork(artwork)
+                    except BaseException:
+                        artwork.close()
+                        raise
                     if settings.get('trim') and settings['fit']!='auto':
                         bounds=artwork.getchannel('A').getbbox()
                         if bounds:
