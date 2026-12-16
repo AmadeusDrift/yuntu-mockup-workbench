@@ -62,11 +62,14 @@ async function ensureTemplateQuality(templateId){
 }
 const sceneEditing=createSceneEditing(()=>{
   const template=currentTemplate(), scene=editorScenes()[editorSceneIndex];
+  const insp=state.task?.preview_acrylic_inspection;
+  const samePreviewSource=insp&&(!state.task?.preview_source||state.task.preview_source===source||state.task.preview_source===input);
   return {settings,scope:placementScope,art:artworkKey(source),get selected(){return pickedArtworks().map(artworkKey);},
     sceneKey:template&&scene?[template.id,template.digest,scene.id].join('/'):'',
     fixed:scene?.mode==='fixed',get url(){return samplePage().files.find(item=>item.path===source)?.url;},
     capabilities:template?.compatibility?.scene_quality?.[scene?.id],
-    capabilitiesLoading:isTemplateQualityLoading(template)};
+    capabilitiesLoading:isTemplateQualityLoading(template),
+    acrylicInspection:samePreviewSource?insp:null};
 });
 const placement=new Proxy({}, {
   get(_,key){return sceneEditing.editingValue(key);},
@@ -139,7 +142,7 @@ function paintProgress(){
     if(button.disabled!==pending)button.disabled=pending;
   }
 }
-const titles = {draft:'配置下一批',progress:'导出进度',workbench:'套图工作台', queue:'任务队列', adjust:'印花调整', templates:'模板管理', history:'批次记录', cache:'缓存管理'};
+const titles = {draft:'配置下一批',progress:'导出进度',workbench:'套图工作台', queue:'任务队列', adjust:'图片处理', templates:'模板管理', history:'批次记录', cache:'缓存管理'};
 const nextBatch=createNextBatch({snapshot:batchBody,templates:()=>state.templates,choose,request,refresh,esc:escapeHTML,
   render:()=>{if(page==='draft')renderPage();},
   submitted:job=>{notify('已加入套图队列');showProgress(job.cloudId||job.id);}});
@@ -149,7 +152,15 @@ const batchDeletion = createBatchDeletion({request,refresh,notify,escapeHTML});
 const taskQueue = createTaskQueue({state:()=>state, current:()=>({id:selectedId,output,settings}), nasExport, renderPage,
   locked:()=>!connected||busyRequest||!!window.workbenchUpdateInstalling,
   choose, request, refresh, notify, escapeHTML, icon, showProgress, batchDeletion});
-const artworkAdjust = createArtworkAdjust({request,choose,notify,refresh,state:()=>state,connected:()=>connected&&!busyRequest&&!editorFlight&&!editorRecovering});
+const artworkAdjust = createArtworkAdjust({request,choose,notify,refresh,state:()=>state,connected:()=>connected&&!busyRequest&&!editorFlight&&!editorRecovering,
+  useForMockup:async folder=>{
+    if(!folder)return;
+    input=folder; source=''; workflowStep=2;
+    navigate('workbench');
+    savePreferences();
+    await loadArtworks(0,true);
+    notify('已将处理结果目录填回套图印花文件夹');
+  }});
 function paintNamingGuardBanners(){
   const s2=$('#naming-guard-banner-step2');
   if(s2){
@@ -1142,8 +1153,8 @@ function renderTask() {
   lastTaskSignature=signature;
   if(task.status==='done') {
     const adjustment=['adjust_preview','adjust_export','adjust_batch'].includes(task.kind);
-    const message=task.message?.includes('停止')?task.message:task.kind==='adjust_preview'?'印花预览已生成':adjustment?'印花导出任务已结束':task.kind==='editor'?'印花编辑已就绪':task.kind==='preview'?'预览已生成':task.kind==='scan'?'模板已导入':'本次套图已处理完成';
-    container.innerHTML=`<div class="completion-bar"><span>✓ ${escapeHTML(message)}</span>${['adjust_export','adjust_batch'].includes(task.kind)?'<button class="text" data-action="adjust-open-output">打开保存文件夹 ↗</button>':task.nasExportId?nasExport.actions(state.history.find(h=>h.nas?.exportId===task.nasExportId)?.nas||{exportId:task.nasExportId}):task.kind==='batch'?'<button class="text" data-action="open-output">打开保存文件夹 ↗</button>':''}</div>`;
+    const message=task.message?.includes('停止')?task.message:task.kind==='adjust_preview'?'图片预览已生成':adjustment?'图片处理任务已完成':task.kind==='editor'?'印花编辑已就绪':task.kind==='preview'?'预览已生成':task.kind==='scan'?'模板已导入':'本次套图已处理完成';
+    container.innerHTML=`<div class="completion-bar"><span>✓ ${escapeHTML(message)}</span>${['adjust_export','adjust_batch'].includes(task.kind)?'<div class="actions"><button class="text" data-action="adjust-open-output">打开输出文件夹 ↗</button><button class="text" data-action="adjust-use-for-mockup">直接用此结果去套图 ↗</button></div>':task.nasExportId?nasExport.actions(state.history.find(h=>h.nas?.exportId===task.nasExportId)?.nas||{exportId:task.nasExportId}):task.kind==='batch'?'<button class="text" data-action="open-output">打开保存文件夹 ↗</button>':''}</div>`;
     return;
   }
   if (task.status === 'idle') { container.innerHTML=''; return; }
@@ -1357,6 +1368,7 @@ async function handleAction(name) {
     return;
   }
   if(name==='adjust-open-output'){try{await artworkAdjust.openOutput();}catch(error){notify(error.message,true);}return;}
+  if(name==='adjust-use-for-mockup'){try{await artworkAdjust.useLatestOutputForMockup();}catch(error){notify(error.message,true);}return;}
   if(name==='load-editor'){if(editorBlocked())return;editorEnabled=true;editorAttemptKey='';editorBaseKey='';queueEditorPreview(false);return;}
   if(name==='placement-center'||name==='placement-reset'){if(editorBlocked())return;placement.offset_x=0;placement.offset_y=0;if(name==='placement-reset')placement.scale=100;paintEditor();savePreferences();queueEditorPreview(false);return;}
   if(name==='overview-invert-page'){
@@ -2065,7 +2077,7 @@ async function refresh(signal) {
       initialized=true;
     }
     const signature=JSON.stringify(page==='queue'?state.templates.map(t=>[t.id,t.name]):[state.templates,state.history,state.cache]);
-    const previews=JSON.stringify([state.task.overview]);
+    const previews=JSON.stringify([state.task.overview,state.task.preview_acrylic_inspection]);
     const overviewFinished=state.task.kind==='overview'&&state.task.status==='done'&&state.task.overview&&previews!==previewSignature;
     if(overviewFinished){overviewOpen=false;previewView='overview';}
     const available=new Set(state.templates.map(t=>t.id));
@@ -2076,7 +2088,7 @@ async function refresh(signal) {
       renderTask();
       const editing=editorDrag||editorRangePointer!==null||editorFlight||draggedScene||document.activeElement?.matches('input,select,summary');
       if(page!=='draft'&&(overviewFinished||(signature!==catalogSignature&&!editing))) { renderPage(); catalogSignature=signature; }
-      else if(previews!==previewSignature&&$('#preview-content')){updatePreviewContent();updateWorkflow();}
+      else if(previews!==previewSignature&&$('#preview-content')){updatePreviewContent();updateWorkflow();if(!editing)paintQualityFields();}
       if(oldStatus!==state.task.status||page==='queue')updateLocks();
     }
     if(page==='workbench'&&workflowStep===4&&nasExport.enabled)updateWorkflow();

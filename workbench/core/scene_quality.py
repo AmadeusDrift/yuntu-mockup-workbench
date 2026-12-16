@@ -27,6 +27,6 @@ def label_content(ops):
 
 
 def depends_on_artwork(op):
-    return (op['kind'] in ('slot', 'hanging_chain') or bool(op.get('dimension_axis'))
+    return (op['kind'] in ('slot', 'hanging_chain', 'bottom_hook') or bool(op.get('dimension_axis'))
             or any(depends_on_artwork(child) for child in op.get('ops', ()))
             or bool(op.get('base_op') and depends_on_artwork(op['base_op'])))

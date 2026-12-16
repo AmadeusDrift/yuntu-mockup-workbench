@@ -7,10 +7,10 @@ export function createSceneEditing(context) {
   let picking = null;
   function effectiveCapabilities(state) {
     const known = state.capabilities && typeof state.capabilities === 'object' ? state.capabilities : null;
-    return known || {acrylic: true, chain: false, stake: false};
+    return known || {acrylic: true, chain: false, stake: false, hook: false};
   }
   function openKeyFor(state, caps) {
-    return (state.sceneKey || '') + ':' + (caps.chain || caps.stake ? '1' : '0');
+    return (state.sceneKey || '') + ':' + (caps.chain || caps.stake || caps.hook ? '1' : '0');
   }
   function local(state) {
     return state.settings.artwork_scene_placements?.[state.art]?.[state.sceneKey] || {};
@@ -81,8 +81,8 @@ export function createSceneEditing(context) {
     const state = context();
     if (state.fixed || !state.sceneKey) return '';
     const caps = effectiveCapabilities(state);
-    if (!(caps.acrylic || caps.chain || caps.stake)) return '';
-    const hasAccessory = Boolean(caps.chain || caps.stake);
+    if (!(caps.acrylic || caps.chain || caps.stake || caps.hook)) return '';
+    const hasAccessory = Boolean(caps.chain || caps.stake || caps.hook);
     const openKey = openKeyFor(state, caps);
     if (manualKey !== openKey) {
       manualKey = openKey;
@@ -94,8 +94,14 @@ export function createSceneEditing(context) {
     const read = editingValue;
     const checkbox = (key,label) => '<label class="check-label"><input type="checkbox" data-quality-field="'+key+'" '+
       (read(key)?'checked':'')+' data-edit>'+label+'</label>';
+    const inspWarnings = read('acrylic') && Array.isArray(state.acrylicInspection?.warnings)
+      ? state.acrylicInspection.warnings : [];
+    const acrylicWarning = inspWarnings.length
+      ? '<div class="acrylic-inspect-warning" role="status"><strong>亚克力描边预检提醒（不影响继续导出）</strong><ul>' +
+        inspWarnings.map(w => '<li>' + esc(w.message || w) + '</li>').join('') + '</ul></div>'
+      : '';
     const acrylic = caps.acrylic ? checkbox('acrylic','添加透明亚克力边')+(read('acrylic')?
-      '<label>边宽 · 主体最长边的 %<input type="number" min="0.3" max="8" step="0.1" data-quality-field="acrylic_width" value="'+esc(read('acrylic_width'))+'" data-edit></label>':'') : '';
+      '<label>边宽 · 主体最长边的 %<input type="number" min="0.3" max="8" step="0.1" data-quality-field="acrylic_width" value="'+esc(read('acrylic_width'))+'" data-edit></label>'+acrylicWarning:'') : '';
     const attachment = hasAccessory ? checkbox('match_hanging','让配件跟随印花轮廓') : '';
     const hint = caps.acrylic && !hasAccessory
       ? '<small class="quality-hint">'+(state.capabilitiesLoading
