@@ -727,13 +727,26 @@ def batch(service, input_folder, output_folder, settings, limit=0, resume=None, 
     elif resume is not None and (Path(resume) / '运行状态.json').is_file():
         resume_state_file = Path(resume) / '运行状态.json'
 
-    use_legacy = _use_legacy_batch_engine(settings) and (
-        resume_state_file is None
-        or json.loads(resume_state_file.read_text(encoding='utf-8')).get('schema') != 'image_studio_v1'
+    # Only resume pre-existing legacy parallel_batch directories whose 运行状态.json lives in dest.
+    use_legacy = (
+        resume_state_file is not None
+        and json.loads(resume_state_file.read_text(encoding='utf-8')).get('schema') != 'image_studio_v1'
     )
     if use_legacy:
         plan_outputs(files, 1, settings, engine.safe_name, source_root=source)
         rename_plan = None
+    elif _use_legacy_batch_engine(settings):
+        legacy_plans = plan_outputs(files, 1, settings, engine.safe_name, source_root=source)
+        rename_plan = {
+            'items': [
+                {
+                    'rel_path': rel_key,
+                    'outputs': [f"{entry['folder']}/{fname}" for fname in entry['files']],
+                    'warnings': [],
+                }
+                for rel_key, entry in legacy_plans.items()
+            ]
+        }
     else:
         dims, splits, formats = _estimate_output_specs(selected, settings)
         rename_plan = batch_rename.plan_batch_rename(

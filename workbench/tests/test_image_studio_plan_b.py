@@ -661,6 +661,64 @@ class P1AuditRegressionTests(unittest.TestCase):
             finally:
                 app.close()
 
+    def test_p1_2_legacy_folder_new_batch_externalizes_metadata_and_keeps_old_resume_compat(self):
+        from artwork_sources import discover
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / 'in'
+            src.mkdir()
+            Image.new('RGBA', (40, 40), (200, 50, 50, 255)).save(src / 'a.png')
+            Image.new('RGBA', (40, 40), (50, 50, 200, 255)).save(src / 'b.png')
+            app = Service(root / 'data')
+            try:
+                # 1. New batch in legacy_folder (每图独立子目录) mode: crop + resize enabled, rename disabled, PNG
+                settings = {
+                    'enable_crop': True, 'trim': 'transparent',
+                    'enable_resize': True, 'size_mode': 'width', 'width': 20,
+                    'enable_rename': False, 'format': 'png', 'output_layout': 'legacy_folder',
+                }
+                artwork_adjust_service.batch(app, src, root / 'out_new', settings)
+                task = _wait_task(app)
+                self.assertEqual(task['status'], 'done', task.get('error'))
+                dest = Path(task['results'][0])
+                self.assertTrue((dest / 'a' / 'a.png').is_file())
+                self.assertTrue((dest / 'b' / 'b.png').is_file())
+                # No metadata files in user output root -> discover() finds 2/2 images!
+                self.assertFalse((dest / '运行状态.json').exists())
+                self.assertFalse((dest / '批次运行锁').exists())
+                self.assertFalse((dest / '处理记录.csv').exists())
+                discovered = discover(dest)
+                self.assertEqual(sorted(p.name for p in discovered), ['a.png', 'b.png'])
+                # Separated metadata exists in app.root/adjust-batches and supports resume
+                entry = app.history[0]
+                self.assertTrue(entry.get('meta_dir'))
+                self.assertTrue((Path(entry['meta_dir']) / '运行状态.json').is_file())
+                stamp_a = (dest / 'a' / 'a.png').stat().st_mtime_ns
+                artwork_adjust_service.resume(app, str(dest))
+                task_resumed = _wait_task(app)
+                self.assertEqual(task_resumed['status'], 'done', task_resumed.get('error'))
+                self.assertEqual((dest / 'a' / 'a.png').stat().st_mtime_ns, stamp_a)
+
+                # 2. Old legacy batch whose 运行状态.json already lives in dest remains resumable
+                manifest = artwork_adjust.ensure_manifest(app.root)
+                old_dest, old_state = artwork_adjust.batch(manifest, src, root / 'out_old', settings, workers=1)
+                self.assertTrue((old_dest / '运行状态.json').is_file())
+                self.assertEqual(old_state['status'], '已完成')
+                app.history.append({
+                    'path': str(old_dest), 'name': '印花调整', 'kind': 'adjust_batch',
+                    'template_ids': [], 'template_names': [], 'status': '已完成',
+                    'created_at': '2026-01-01 00:00:00', 'settings': artwork_adjust.settings_checked(settings),
+                    'input': str(src), 'output': str(root / 'out_old'),
+                    'counts': {'success': 2, 'failed': 0},
+                })
+                old_stamp = (old_dest / 'a' / 'a.png').stat().st_mtime_ns
+                artwork_adjust_service.resume(app, str(old_dest))
+                task_old_resume = _wait_task(app)
+                self.assertEqual(task_old_resume['status'], 'done', task_old_resume.get('error'))
+                self.assertEqual((old_dest / 'a' / 'a.png').stat().st_mtime_ns, old_stamp)
+            finally:
+                app.close()
+
     def test_p1_3_bottom_hook_with_local_pixel_mask_remains_visible_after_upward_shift(self):
         # Original product 100x100 at (50, 40) -> bottom at y=140
         orig_prod = Image.new('RGBA', (100, 100), (200, 60, 60, 255))

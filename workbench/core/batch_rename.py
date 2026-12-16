@@ -256,6 +256,8 @@ def plan_batch_rename(files, source_root, settings, *, dimensions_map=None, spli
             raw_stem = path.stem
 
         clean_stem, stem_warnings = sanitize_stem(raw_stem, fallback=f'image_{idx + 1}', ext_len=len(ext) + 4)
+        if layout == 'legacy_folder':
+            rel_dir = clean_stem
 
         count = int(splits.get(resolved_str, 0) or 0)
         if count <= 0:
