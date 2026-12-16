@@ -8,7 +8,7 @@ from pathlib import Path
 from PIL import Image
 import artwork_adjust
 import engine
-from artwork_sources import signature
+from artwork_sources import fast_signature, signature
 from export_naming import plan_outputs
 from image_export import export_pixels, save_image
 
@@ -117,13 +117,16 @@ def _remember(service, values):
 def batch(service, input_folder, output_folder, settings, limit=0, resume=None):
     settings = artwork_adjust.settings_checked(settings)
     limit = _limit(limit)
-    images = service.input_images(input_folder, [])
+    images = service.input_images(
+        input_folder, [],
+        scan_cache=None if resume else getattr(service, 'scan_cache', None),
+    )
     if not images:
         raise ValueError('印花文件夹里没有支持的图片')
     source = Path(input_folder).resolve()
     output = _output_directory(service, output_folder, source)
     # Name collisions must fail before the service starts or creates any output.
-    files = [(path, *signature(path)) for path in (images[:limit] if limit else images)]
+    files = [(path, *fast_signature(path)) for path in (images[:limit] if limit else images)]
     plan_outputs(files, 1, settings, engine.safe_name, source_root=source)
     with service.lock:
         service.idle_required()

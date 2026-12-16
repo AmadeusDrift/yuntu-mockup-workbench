@@ -83,7 +83,8 @@ class NamingConflictGuardTests(unittest.TestCase):
             rels = [p.relative_to(source).as_posix() for p in found]
             self.assertEqual(rels, ['folder_a/prefer_ok.png', 'golden/safe_ascii.png', 'root_top.png'])
             self.assertEqual(len(excluded_dirs), 4)
-            self.assertEqual(sum(d['image_count'] for d in excluded_dirs), 4)
+            # Junk directories are pruned immediately without recursing to count inner images.
+            self.assertEqual(sum(d['image_count'] for d in excluded_dirs), 0)
             self.assertEqual({d['name'] for d in excluded_dirs}, {'参考图', 'old', 'v1_backup', '成品输出'})
 
             # Disabling junk dir exclusion restores all 7 images.
@@ -100,7 +101,7 @@ class NamingConflictGuardTests(unittest.TestCase):
             listing = app.artworks(source, exclude=[], exclude_junk_dirs=True)
             self.assertEqual(listing['total_all'], 3)
             self.assertEqual(listing['excluded_dirs_summary']['dir_count'], 4)
-            self.assertEqual(listing['excluded_dirs_summary']['image_count'], 4)
+            self.assertEqual(listing['excluded_dirs_summary']['image_count'], 0)
 
     def test_defense2_prefer_png_over_jpg_and_restore(self):
         with tempfile.TemporaryDirectory() as td:

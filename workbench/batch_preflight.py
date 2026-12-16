@@ -1,20 +1,31 @@
 """Read-only checks for the selected scenes, source files and export destination."""
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import hashlib
+import io
 import json
 import os
+import stat as stat_mod
 from pathlib import Path
 
 import catalog
 import compatibility
 import engine
 import nas_export
-from artwork_sources import cached_thumbnail, group_members, signature, source_key
+from artwork_sources import (
+    cached_thumbnail, fast_is_dir, fast_resolved_str, fast_signature,
+    get_scan_meta, group_members, signature, source_key, thumbnail_cache_key,
+)
 from artwork_selection import for_source, for_scene, select_paths
 from cache import cache_key
 from export_naming import plan_flat_outputs, plan_outputs
-from parallel_batch import batch_inputs, discover_inputs
-from PIL import Image, UnidentifiedImageError
+from parallel_batch import _is_remote_path, batch_inputs, discover_inputs
+from PIL import Image, ImageCms, UnidentifiedImageError
+
+PREFLIGHT_WORKERS = 8
+PREFLIGHT_WORKERS_SMB = 16
+HEADER_READ_BYTES = 8192
+HEADER_ALPHA_SCAN_MAX_BYTES = 64 * 1024
 
 
 def select_scenes(template, selection):
@@ -57,7 +68,7 @@ def check_output(output):
 
 
 def inspect_artwork(path, settings):
-    members = group_members(path)
+    members = group_members(path) if fast_is_dir(path, extensions=engine.EXTENSIONS) else None
     transparent = False
     max_alpha = 0
     for item in (members or {'single': path}).values():
@@ -69,6 +80,91 @@ def inspect_artwork(path, settings):
             transparent |= low < 255
             max_alpha = max(max_alpha, high)
     return dict(grouped=bool(members), transparent=transparent, max_alpha=max_alpha)
+
+
+def _validate_header_image(src):
+    w, h = src.size
+    if min(w, h) < 1:
+        raise ValueError('图片尺寸无效')
+    if Image.MAX_IMAGE_PIXELS and w * h > Image.MAX_IMAGE_PIXELS:
+        raise Image.DecompressionBombError(f'图片像素超过安全上限：{w}x{h}')
+    icc = src.info.get('icc_profile')
+    if icc:
+        try:
+            ImageCms.ImageCmsProfile(io.BytesIO(icc))
+        except Exception as exc:
+            raise ValueError('无法读取输入图的颜色配置文件') from exc
+    elif src.mode == 'CMYK':
+        raise ValueError('CMYK 产品图缺少颜色配置文件，请转换为 sRGB')
+    has_alpha_channel = 'A' in src.getbands() or 'transparency' in src.info
+    return w, h, src.mode, src.format or '', has_alpha_channel
+
+
+def inspect_artwork_header(path, settings, *, file_size=None):
+    """Fast header-only preflight check: validates container, size, color mode/ICC without full pixel decode."""
+    members = group_members(path) if fast_is_dir(path, extensions=engine.EXTENSIONS) else None
+    transparent = False
+    max_alpha = 0
+    width = height = 0
+    mode = ''
+    fmt = ''
+    for item in (members or {'single': path}).values():
+        item_size = file_size if (not members and file_size is not None) else None
+        if item_size is None:
+            meta = get_scan_meta(item)
+            item_size = meta.size if meta is not None else Path(item).stat().st_size
+        if item_size == 0:
+            raise ValueError('图片文件为空（0 字节）')
+        # Single unbuffered 8 KB read closes the SMB handle immediately and parses most headers in RAM.
+        with open(item, 'rb', buffering=0) as raw_fp:
+            head = raw_fp.read(HEADER_READ_BYTES)
+        eof_reached = len(head) < HEADER_READ_BYTES
+        parsed = False
+        if head:
+            try:
+                with Image.open(io.BytesIO(head)) as src:
+                    w, h, item_mode, item_fmt, has_alpha_channel = _validate_header_image(src)
+                    if has_alpha_channel and item_size <= HEADER_ALPHA_SCAN_MAX_BYTES:
+                        if eof_reached:
+                            alpha_im = src.convert('RGBA') if src.mode != 'RGBA' else src
+                            try:
+                                low, high = alpha_im.getchannel('A').getextrema()
+                            finally:
+                                if alpha_im is not src:
+                                    alpha_im.close()
+                            if high == 0:
+                                raise ValueError('图片完全透明，印花不会出现在成品中')
+                            transparent |= low < 255
+                            max_alpha = max(max_alpha, high)
+                            parsed = True
+                    else:
+                        transparent |= has_alpha_channel
+                        max_alpha = max(max_alpha, 255)
+                        parsed = True
+            except (UnidentifiedImageError, OSError, SyntaxError, EOFError):
+                if eof_reached:
+                    raise
+                parsed = False
+        if not parsed:
+            with Image.open(item) as src:
+                w, h, item_mode, item_fmt, has_alpha_channel = _validate_header_image(src)
+                if has_alpha_channel and item_size <= HEADER_ALPHA_SCAN_MAX_BYTES:
+                    alpha_im = src.convert('RGBA') if src.mode != 'RGBA' else src
+                    try:
+                        low, high = alpha_im.getchannel('A').getextrema()
+                    finally:
+                        if alpha_im is not src:
+                            alpha_im.close()
+                    if high == 0:
+                        raise ValueError('图片完全透明，印花不会出现在成品中')
+                    transparent |= low < 255
+                    max_alpha = max(max_alpha, high)
+                else:
+                    transparent |= has_alpha_channel
+                    max_alpha = max(max_alpha, 255)
+        width, height, mode, fmt = w, h, item_mode, item_fmt
+    return dict(grouped=bool(members), transparent=transparent, max_alpha=max_alpha,
+                width=width, height=height, mode=mode, format=fmt)
 
 
 def inspect_template(service, template):
@@ -195,6 +291,8 @@ def run(service, data, default_layout):
             discovered = discover_inputs(
                 engine, source, settings,
                 excluded_dirs=excluded_dirs, filtered_duplicates=filtered_duplicates,
+                scan_cache=getattr(service, 'scan_cache', None),
+                refresh=bool(data.get('refresh', False)),
             )
             selected_paths = select_paths(discovered, settings)
             limit_val = int(data.get('limit', 0))
@@ -204,31 +302,65 @@ def run(service, data, default_layout):
                 selected_paths = selected_paths[:limit_val]
             if not selected_paths:
                 raise ValueError('输入文件夹中没有可处理的印花图片')
-            from artwork_sources import signature
-            files = [(path, *signature(path)) for path in selected_paths]
+            files = [(path, *fast_signature(path)) for path in selected_paths]
     except (ValueError, TypeError, OSError) as exc:
         issue('error', '印花来源', exc, '核对印花目录、勾选范围、排除词和测试数量。')
     counts['artworks'] = len(files)
     counts['images'] = len(files) * counts['scenes']
+    full_decode = bool(data.get('full_decode', False))
+
+    work_items = []
     for path, size, stamp in files:
         label = source_key(path, source)
         options = for_source(settings, path)
-        try:
-            pixels = inspect_artwork(path, options)
-        except UnidentifiedImageError:
-            issue('error', label, '无法识别印花的图片格式。', '请将原图另存为 sRGB PNG 或 JPG，或在本批跳过这张。')
-            continue
-        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
-            issue('error', label, exc, '重新保存可读取的 sRGB 印花，或在本批跳过这张。')
-            continue
+        active_quality = []
         for subject, scene, caps in quality_scenes:
             local = for_scene(options, scene)
             if local.get('acrylic') or local.get('match_hanging'):
-                from accessory import check_source
+                active_quality.append((subject, caps, local))
+        work_items.append((path, size, label, options, active_quality))
+
+    def _inspect_one(item):
+        path, size, label, options, active_quality = item
+        try:
+            if full_decode or active_quality:
+                pixels = inspect_artwork(path, options)
+            else:
+                pixels = inspect_artwork_header(path, options, file_size=size)
+        except UnidentifiedImageError:
+            return [(
+                'error', label, '无法识别印花的图片格式。',
+                '请将原图另存为 sRGB PNG 或 JPG，或在本批跳过这张。',
+            )]
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+            return [(
+                'error', label, exc,
+                '重新保存可读取的 sRGB 印花，或在本批跳过这张。',
+            )]
+        findings = []
+        if active_quality:
+            from accessory import check_source
+            for subject, caps, local in active_quality:
                 try:
                     check_source(caps, local, **pixels)
                 except ValueError as exc:
-                    issue('error', subject + ' / ' + label, exc, '更换印花，或在该图该场景的「确认效果」中调整选项。')
+                    findings.append((
+                        'error', subject + ' / ' + label, exc,
+                        '更换印花，或在该图该场景的「确认效果」中调整选项。',
+                    ))
+        return findings
+
+    if len(work_items) > 1:
+        worker_cap = PREFLIGHT_WORKERS_SMB if _is_remote_path(source) else PREFLIGHT_WORKERS
+        max_workers = min(worker_cap, len(work_items))
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='preflight-check') as pool:
+            results_per_file = list(pool.map(_inspect_one, work_items))
+    else:
+        results_per_file = [_inspect_one(item) for item in work_items]
+
+    for findings in results_per_file:
+        for severity, subject, message, action in findings:
+            issue(severity, subject, message, action)
 
     persistent = isinstance(cloud, dict) and 'operatorId' not in cloud
     try:
@@ -302,35 +434,69 @@ def run(service, data, default_layout):
 MAX_PREFLIGHT_THUMBS = 40
 
 
-def _attach_thumbnails(service, items, *, max_generate=MAX_PREFLIGHT_THUMBS):
+def _attach_thumbnails(service, items, *, max_generate=MAX_PREFLIGHT_THUMBS, meta_by_key=None):
     cache = service.root / 'artworks'
     cache.mkdir(exist_ok=True)
     url_cache = {}
-    generated = 0
+    pending_generate = []
+    lookup = meta_by_key or {}
+
     for item in items:
         raw_path = item.get('path')
         if not raw_path:
             item['thumb_url'] = ''
             continue
         if raw_path in url_cache:
-            item['thumb_url'] = url_cache[raw_path]
             continue
-        url = ''
         try:
-            path = Path(raw_path)
-            resolved = path.resolve()
-            key = hashlib.sha256(('artwork-thumbnail-v2:' + str(resolved) + repr(signature(path))).encode('utf-8')).hexdigest()
+            norm = os.path.normcase(raw_path)
+            entry = lookup.get(norm)
+            if entry is not None:
+                path, meta = entry
+                resolved = meta.resolved
+                sig = (meta.size, meta.mtime_ns) if not meta.is_dir else signature(path)
+            elif 'mtime_ns' in item and 'size' in item:
+                path = Path(raw_path)
+                resolved = raw_path
+                sig = (item['size'], item['mtime_ns'])
+            else:
+                path = Path(raw_path)
+                resolved = fast_resolved_str(path)
+                sig = fast_signature(path)
+            key = thumbnail_cache_key(resolved, sig)
             cached_file = cache / (key + '.png')
             if cached_file.is_file():
-                url = '/media/artworks/' + cached_file.name
-            elif generated < max_generate:
-                thumb, _, _, _ = cached_thumbnail(path, cache, resolved)
-                url = '/media/artworks/' + thumb.name
-                generated += 1
+                url_cache[raw_path] = '/media/artworks/' + cached_file.name
+            elif len(pending_generate) < max_generate:
+                url_cache[raw_path] = ''
+                pending_generate.append((raw_path, path, resolved, sig))
+            else:
+                url_cache[raw_path] = ''
         except (OSError, ValueError):
-            url = ''
-        url_cache[raw_path] = url
-        item['thumb_url'] = url
+            url_cache[raw_path] = ''
+
+    if pending_generate:
+        def _gen(task):
+            raw_path, path, resolved, sig = task
+            try:
+                thumb, _, _, _ = cached_thumbnail(path, cache, resolved, sig=sig)
+                return raw_path, '/media/artworks/' + thumb.name
+            except (OSError, ValueError):
+                return raw_path, ''
+
+        if len(pending_generate) > 1:
+            with ThreadPoolExecutor(max_workers=min(PREFLIGHT_WORKERS, len(pending_generate)),
+                                    thread_name_prefix='preflight-thumb') as pool:
+                for raw_path, url in pool.map(_gen, pending_generate):
+                    url_cache[raw_path] = url
+        else:
+            raw_path, url = _gen(pending_generate[0])
+            url_cache[raw_path] = url
+
+    for item in items:
+        raw_path = item.get('path')
+        if raw_path:
+            item['thumb_url'] = url_cache.get(raw_path, '')
 
 
 def run_naming(service, data, default_layout):
@@ -389,6 +555,8 @@ def run_naming(service, data, default_layout):
         excluded_paths=excluded_paths,
         excluded_dirs=excluded_dirs,
         filtered_duplicates=filtered_duplicates,
+        scan_cache=getattr(service, 'scan_cache', None),
+        refresh=bool(data.get('refresh', False)),
     )
     excluded_dirs_summary = dict(
         dir_count=len(excluded_dirs),
@@ -418,11 +586,17 @@ def run_naming(service, data, default_layout):
 
     files = []
     for path in selected_paths:
-        try:
-            size = path.stat().st_size if path.is_file() else 0
-        except OSError:
-            size = 0
-        files.append((path, size, 0))
+        meta = get_scan_meta(path)
+        if meta is not None:
+            files.append((path, 0 if meta.is_dir else meta.size, meta.mtime_ns))
+        else:
+            try:
+                st = path.stat()
+                size = 0 if stat_mod.S_ISDIR(st.st_mode) else st.st_size
+                mtime_ns = st.st_mtime_ns
+            except OSError:
+                size, mtime_ns = 0, 0
+            files.append((path, size, mtime_ns))
 
     if not files:
         return dict(empty_result, **base_meta, ok=True, total_artworks=0)
@@ -496,13 +670,22 @@ def run_naming(service, data, default_layout):
     auto_renamed_groups = naming_report.get('auto_renamed_groups', [])
     flat_auto_renamed = flat_report.get('flat_auto_renamed', [])
 
-    # Attach cached thumbnails lazily (capped uncached generation for large batches).
+    # Attach cached thumbnails lazily (capped uncached generation for conflict/dedupe items only).
     thumb_targets = []
     for grp in (*conflicts, *auto_renamed_groups):
         thumb_targets.extend(grp.get('items', []))
     thumb_targets.extend(auto_renamed[:MAX_PREFLIGHT_THUMBS])
-    thumb_targets.extend(filtered_duplicates[:MAX_PREFLIGHT_THUMBS])
-    _attach_thumbnails(service, thumb_targets)
+    meta_by_key = {}
+    for path in discovered:
+        meta = get_scan_meta(path)
+        if meta is not None and meta.resolved:
+            meta_by_key[os.path.normcase(meta.resolved)] = (path, meta)
+    _attach_thumbnails(service, thumb_targets, meta_by_key=meta_by_key)
+    if filtered_duplicates:
+        _attach_thumbnails(
+            service, filtered_duplicates[:MAX_PREFLIGHT_THUMBS],
+            max_generate=0, meta_by_key=meta_by_key,
+        )
 
     return dict(
         ok=not conflicts and not error,

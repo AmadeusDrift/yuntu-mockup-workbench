@@ -689,6 +689,18 @@ def compile_psds(paths, cache_root, product_name='PRODUCT', progress=lambda text
         raise
 
 
+def normalize_edge_alpha(image, *, preserve_alpha=False):
+    """Strip 1px near-opaque anti-alias border on non-alpha-preserving modes without reloading from disk."""
+    if preserve_alpha or min(image.size) <= 2:
+        return image
+    alpha = image.getchannel('A') if image.mode == 'RGBA' else image.convert('RGBA').getchannel('A')
+    if 224 <= alpha.getextrema()[0] < 255 and alpha.crop((1, 1, image.width - 1, image.height - 1)).getextrema() == (255, 255):
+        copied = image.copy() if image.mode == 'RGBA' else image.convert('RGBA')
+        copied.putalpha(Image.new('L', copied.size, 255))
+        return copied
+    return image
+
+
 def load_image(path,preserve_alpha=False):
     with Image.open(path) as src:
         im=ImageOps.exif_transpose(src)
@@ -1440,23 +1452,27 @@ class Renderer:
             return canvas
         return compose(scene['ops'])
 
-    def render(self,path,settings,scene_indices=None):
+    def render(self,path,settings,scene_indices=None,*,preloaded_image=None):
         from artwork_selection import for_source, for_scene
         settings=for_source(settings,path)
         settings=dict(settings, normal_print_blend=True)
-        from artwork_sources import group_members,validate_roles
-        members=group_members(path)
+        from artwork_sources import fast_is_dir,group_members,validate_roles
+        members=None if preloaded_image is not None else (group_members(path) if fast_is_dir(path,extensions=EXTENSIONS) else None)
         if members:validate_roles(self.data)
         images={};prepared={'_rust_acrylic_sessions': {}}
         brightness = settings.get('brightness', 0)
         keep_geometry = any(row.get('acrylic') or row.get('match_hanging')
                             for row in (settings,*settings.get('_source_scenes',{}).values()))
         rust_session = None
+        borrowed_id = id(preloaded_image) if preloaded_image is not None else None
 
         def load_single_pillow():
             if 'single' in images:
                 return images['single']
-            artwork = load_image(path, preserve_alpha=settings['fit'] in ('auto', 'cover_bleed'))
+            if preloaded_image is not None:
+                artwork = normalize_edge_alpha(preloaded_image, preserve_alpha=settings['fit'] in ('auto', 'cover_bleed'))
+            else:
+                artwork = load_image(path, preserve_alpha=settings['fit'] in ('auto', 'cover_bleed'))
             if settings.get('trim') and settings['fit'] != 'auto':
                 bounds = artwork.getchannel('A').getbbox()
                 if bounds:
@@ -1464,11 +1480,14 @@ class Renderer:
                     if keep_geometry:
                         from accessory import record_trim
                         record_trim(cropped, artwork, bounds)
-                    artwork.close(); artwork = cropped
+                    if id(artwork) != borrowed_id:
+                        artwork.close()
+                    artwork = cropped
             if brightness:
                 adjusted = adjust_artwork_brightness(artwork, brightness)
                 adjusted.info.update(artwork.info)
-                artwork.close()
+                if id(artwork) != borrowed_id:
+                    artwork.close()
                 artwork = adjusted
             images['single'] = artwork
             return artwork
@@ -1497,7 +1516,7 @@ class Renderer:
                 for sc, eligible in zip(target_scenes, rust_eligible_scenes)
             )
 
-            if all_rust and not keep_geometry and default_hooks and self._get_rust_handle() is not None:
+            if preloaded_image is None and all_rust and not keep_geometry and default_hooks and self._get_rust_handle() is not None:
                 import rust_engine
                 try:
                     rust_session = rust_engine.RustArtworkSession.from_file(
@@ -1548,6 +1567,8 @@ class Renderer:
                 if extra_session is not None:
                     extra_session.close()
             owned_image_ids = {id(img) for img in images.values()}
+            if borrowed_id is not None:
+                owned_image_ids.add(borrowed_id)
             for key, value in list(prepared.items()):
                 if isinstance(key, tuple) and key and key[0] == 'acrylic' and isinstance(value, tuple):
                     for candidate in value:
@@ -1556,7 +1577,9 @@ class Renderer:
                                 candidate.close()
                             except Exception:
                                 pass
-            for image in images.values():image.close()
+            for image in images.values():
+                if id(image) != borrowed_id:
+                    image.close()
 
     def _render_images(self,artwork,settings,prepared,scene_indices=None):
         from artwork_selection import for_scene

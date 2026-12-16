@@ -78,7 +78,7 @@ export function createArtworkAdjust({request, choose, notify, refresh, state, co
 
   function paintFiles() {
     const host=document.querySelector('#adjust-file-list');if(!host)return;
-    host.innerHTML=files.length?`<div class="adjust-file-heading"><small>文件夹 ${total} 张 · 选择预览样本</small><div><button data-adjust-action="previous" ${offset===0?'disabled':''}>←</button><button data-adjust-action="next" ${offset+12>=total?'disabled':''}>→</button></div></div><div class="adjust-files">${files.map(file=>`<button data-adjust-source="${esc(file.path)}" title="${esc(file.name)}" class="${file.path===pref.preview_source?'selected':''}"><img src="${esc(file.url)}" alt="${esc(file.name)}"><span>${esc(file.name)}</span></button>`).join('')}</div>`:'';
+    host.innerHTML=files.length?`<div class="adjust-file-heading"><small>文件夹 ${total} 张 · 选择预览样本</small><div><button data-adjust-action="previous" ${offset===0?'disabled':''}>←</button><button data-adjust-action="next" ${offset+12>=total?'disabled':''}>→</button></div></div><div class="adjust-files">${files.map(file=>`<button data-adjust-source="${esc(file.path)}" title="${esc(file.name)}" class="${file.path===pref.preview_source?'selected':''}"><img src="${esc(file.url)}" alt="${esc(file.name)}" loading="lazy" decoding="async"><span>${esc(file.name)}</span></button>`).join('')}</div>`:'';
   }
 
   async function loadFiles(newOffset=0) {

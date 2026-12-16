@@ -50,18 +50,56 @@ class PreviewSession:
         self.renderer = None
         self.draft = None
         self.pin = None
+        self._artwork_key = None
+        self._artwork_image = None
 
     @property
     def retained_bytes(self):
-        return memory_bytes(self.renderer) + memory_bytes(self.draft)
+        artwork_bytes = 0
+        if self._artwork_image is not None:
+            artwork_bytes = (
+                self._artwork_image.width
+                * self._artwork_image.height
+                * len(self._artwork_image.getbands())
+            )
+        return memory_bytes(self.renderer) + memory_bytes(self.draft) + artwork_bytes
 
     def close(self):
         close_renderer(self.draft)
         close_renderer(self.renderer)
         self.renderer = self.draft = self.key = None
+        if self._artwork_image is not None:
+            try:
+                self._artwork_image.close()
+            except Exception:
+                pass
+            self._artwork_image = None
+            self._artwork_key = None
         pin, self.pin = self.pin, None
         if pin is not None:
             pin.__exit__(None, None, None)
+
+    def load_artwork(self, source, *, sig=None):
+        """Load and cache the current preview RGBA artwork once across editor/fit/render."""
+        from artwork_sources import fast_resolved_str, signature as artwork_signature
+        resolved = fast_resolved_str(source)
+        stamp = tuple(sig) if sig is not None else artwork_signature(source)
+        key = (resolved, stamp)
+        if self._artwork_key == key and self._artwork_image is not None:
+            return self._artwork_image, False
+        image = engine.load_image(source, preserve_alpha=True)
+        image_bytes = image.width * image.height * len(image.getbands())
+        max_cache_bytes = min(128 * 1024**2, max(0, self.limit_bytes // 2))
+        if image_bytes <= max_cache_bytes:
+            if self._artwork_image is not None:
+                try:
+                    self._artwork_image.close()
+                except Exception:
+                    pass
+            self._artwork_image = image
+            self._artwork_key = key
+            return image, False
+        return image, True
 
     @contextmanager
     def use(self, manifest, draft=False):

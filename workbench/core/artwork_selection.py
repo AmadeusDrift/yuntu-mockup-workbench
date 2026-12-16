@@ -3,10 +3,11 @@ import math
 import os
 from pathlib import Path
 from accessory import OPTION_KEYS as QUALITY_FIELDS, checked_option
+from artwork_sources import fast_resolved_str
 
 
 def path_key(path):
-    return os.path.normcase(str(Path(path).resolve()))
+    return os.path.normcase(fast_resolved_str(path))
 
 
 def checked_paths(paths, label):
@@ -107,7 +108,8 @@ def select_paths(paths, settings):
     if not wanted:
         raise ValueError('请选择至少一张需要套图的印花，或切换为全部印花')
     wanted -= skipped
-    available = {path_key(p) for p in paths}
+    keyed = [(p, path_key(p)) for p in paths]
+    available = {k for _, k in keyed}
     if not wanted <= available:
         raise ValueError('部分选中印花不在当前文件夹中、已被排除或已移动，请重新勾选')
-    return [p for p in paths if path_key(p) in wanted]
+    return [p for p, k in keyed if k in wanted]

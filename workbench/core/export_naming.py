@@ -5,6 +5,8 @@ import re
 from pathlib import Path
 from string import Formatter
 
+from artwork_sources import fast_resolved_str
+
 _INVALID_CHARS_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 _RESERVED_DEVICE_RE = re.compile(r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)', re.I)
 
@@ -17,10 +19,7 @@ class NamingConflictError(ValueError):
 
 
 def _path_key(path):
-    try:
-        return os.path.normcase(str(Path(path).resolve()))
-    except OSError:
-        return os.path.normcase(str(path))
+    return os.path.normcase(fast_resolved_str(path))
 
 
 def _normalize_overrides(raw_overrides):
@@ -310,7 +309,7 @@ def plan_flat_outputs(files, templates, settings, safe_name, source_root, *, rep
                             cand_name = _dedupe_segment(entry['stem'], digest, safe_name, max_len=100 - len(ext)) + ext
                         resolved_name = cand_name
                         auto_renamed.append(dict(
-                            path=str(entry['path'].resolve()),
+                            path=fast_resolved_str(entry['path']),
                             rel_path=rel_key,
                             name=entry['path'].name,
                             ext=entry['path'].suffix.lower(),
@@ -356,7 +355,7 @@ def plan_flat_outputs(files, templates, settings, safe_name, source_root, *, rep
                             cand_name = _dedupe_segment(entry['stem'], digest, safe_name, max_len=100 - len(ext)) + ext
                         resolved_name = cand_name
                         auto_renamed.append(dict(
-                            path=str(entry['path'].resolve()),
+                            path=fast_resolved_str(entry['path']),
                             rel_path=rel_key,
                             name=entry['path'].name,
                             ext=entry['path'].suffix.lower(),
@@ -404,7 +403,7 @@ def plan_flat_outputs(files, templates, settings, safe_name, source_root, *, rep
                         cand_name = _dedupe_segment(entry['stem'], digest, safe_name, max_len=100 - len(ext)) + ext
                     resolved_name = cand_name
                     auto_renamed.append(dict(
-                        path=str(entry['path'].resolve()),
+                        path=fast_resolved_str(entry['path']),
                         rel_path=rel_key,
                         name=entry['path'].name,
                         ext=entry['path'].suffix.lower(),
@@ -480,7 +479,7 @@ def plan_flat_outputs(files, templates, settings, safe_name, source_root, *, rep
                         cand_name = _dedupe_segment(entry['stem'], digest, safe_name, max_len=100 - len(ext)) + ext
                     resolved_name = cand_name
                     auto_renamed.append(dict(
-                        path=str(entry['path'].resolve()),
+                        path=fast_resolved_str(entry['path']),
                         rel_path=rel_key,
                         name=entry['path'].name,
                         ext=entry['path'].suffix.lower(),
@@ -508,7 +507,7 @@ def plan_flat_outputs(files, templates, settings, safe_name, source_root, *, rep
             for e in grp['entries']:
                 p = e['path']
                 items.append(dict(
-                    path=str(p.resolve()),
+                    path=fast_resolved_str(p),
                     rel_path=e['rel_key'],
                     name=p.name,
                     stem=p.stem,
@@ -610,7 +609,7 @@ def _classify_group(entries, rules, grouped, is_ancestor_clash, is_sku_clash=Fal
 def _format_conflict_item(entry):
     path = entry['path']
     return dict(
-        path=entry.get('resolved_path') or str(path.resolve()),
+        path=entry.get('resolved_path') or fast_resolved_str(path),
         rel_path=entry['rel_key'],
         name=path.name,
         stem=path.stem,
@@ -692,7 +691,7 @@ def plan_outputs(files, scenes, settings, safe_name, source_root=None, template_
         sku_folded = base_sku.casefold() if base_sku else None
         entry = dict(
             path=path,
-            resolved_path=os.path.abspath(str(path)),
+            resolved_path=fast_resolved_str(path),
             size=size,
             rel_key=rel_key,
             role=role,

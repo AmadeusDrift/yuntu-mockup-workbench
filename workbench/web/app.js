@@ -93,7 +93,7 @@ function selectionControls(){
 }
 let customSize = {width:1254,height:1254}, lastTaskSignature = '';
 let initialized = false, busyRequest = false, connected = false, catalogSignature = '', previewSignature = '', toastTimer;
-let artworkFiles = [], artworkTotal = 0, artworkOffset = 0, artworkFolder = '', artworkLoading = false, artworkError = '', artworkRequest = 0;
+let artworkFiles = [], artworkTotal = 0, artworkOffset = 0, artworkFolder = '', artworkLoading = false, artworkError = '', artworkRequest = 0, artworkThumbEpoch = 0;
 let artworkMatched=0, artworkSkipped=0, artworkSearch='', artworkSearchTimer;
 let artworkExcludedTotal = 0, artworkExcludedDirs = {dir_count:0, image_count:0, dirs:[]}, artworkFilteredDuplicates = [], artworkFilteredDuplicatesTotal = 0;
 const artworkPageSize=()=>settings.artwork_page_size||40;
@@ -412,11 +412,24 @@ function renderTemplateCards() {
     return `<article data-template-name="${attr(t.name.toLowerCase())}" class="template-card ${selectedIds.has(t.id)?'selected':''} ${selectedId===t.id?'current':''}"><button class="template-card-cover" data-configure-template="${attr(t.id)}" data-edit aria-label="预览 ${attr(t.name)}" ${selectedId===t.id?'aria-current="true"':''}>${thumb?`<img src="${attr(thumb)}" alt="${attr(t.name)}" loading="lazy">`:'<span>PSD 模板</span>'}${selectedId===t.id?'<span class="configuring">当前预览</span>':''}</button><label title="${attr(t.name)}"><input type="checkbox" data-select-template="${attr(t.id)}" ${selectedIds.has(t.id)?'checked':''} data-edit><strong>${escapeHTML(templateName(t))}</strong></label><small>${t.scenes?.length||0} 个场景${dirty.has(t.id)?' · 未保存':''}</small></article>`;
   }).join('')}</div>`;
 }
+function artworkThumbSrc(file, {withEpoch=true}={}) {
+  if (!file?.url) return '';
+  if (file.thumb_ready || file.url.startsWith('/media/')) return file.url;
+  if (file.thumb_key) {
+    return withEpoch && artworkThumbEpoch
+      ? `/api/artwork-thumb?key=${encodeURIComponent(file.thumb_key)}&epoch=${artworkThumbEpoch}`
+      : `/api/artwork-thumb?key=${encodeURIComponent(file.thumb_key)}`;
+  }
+  return file.url;
+}
 function renderScanDiagnostics() {
   const parts = [];
   if (artworkExcludedDirs?.dir_count > 0) {
     const dirs = artworkExcludedDirs.dirs || [];
-    parts.push(`<details class="guard-scan-notice"><summary>已自动跳过 ${artworkExcludedDirs.dir_count} 个杂项目录（共 ${artworkExcludedDirs.image_count} 张图片）</summary><div class="guard-scan-detail"><ul class="guard-scan-list">${dirs.map(d => `<li><span>${escapeHTML(d.rel_path)}</span><small>命中「${escapeHTML(d.keyword)}」· ${d.image_count} 张</small></li>`).join('')}</ul><div class="guard-scan-actions"><button type="button" data-action="disable-junk-dirs" data-edit>关闭杂项目录排除并重扫</button></div></div></details>`);
+    const countNote = artworkExcludedDirs.image_count > 0
+      ? `（共 ${artworkExcludedDirs.image_count} 张图片）`
+      : '（已跳过扫描）';
+    parts.push(`<details class="guard-scan-notice"><summary>已自动跳过 ${artworkExcludedDirs.dir_count} 个杂项目录${countNote}</summary><div class="guard-scan-detail"><ul class="guard-scan-list">${dirs.map(d => `<li><span>${escapeHTML(d.rel_path)}</span><small>命中「${escapeHTML(d.keyword)}」${d.image_count > 0 ? ` · ${d.image_count} 张` : ''}</small></li>`).join('')}</ul><div class="guard-scan-actions"><button type="button" data-action="disable-junk-dirs" data-edit>关闭杂项目录排除并重扫</button></div></div></details>`);
   }
   const restoredList = settings.restored_duplicate_artworks || [];
   const dupTotal = Math.max(artworkFilteredDuplicatesTotal || 0, artworkFilteredDuplicates.length);
@@ -432,15 +445,15 @@ function renderScanDiagnostics() {
   return parts.join('');
 }
 function renderArtworks() {
-  if(artworkLoading) return '<div class="artwork-empty" role="status">正在读取印花缩略图…</div>';
+  if(artworkLoading) return '<div class="artwork-empty" role="status">正在读取印花列表…</div>';
   if(artworkError) return `<div class="notice danger" role="alert">${escapeHTML(artworkError)}<button data-action="reload-artworks" data-edit>重试</button></div>`;
   if(!input.trim()) return '<div class="artwork-empty">选择文件夹后自动读取子目录；支持任意名称、任意数量的印花，可按子文件夹分款。</div>';
   const scanNotices = renderScanDiagnostics();
   const guardBanner = `<div id="naming-guard-banner-step2">${namingGuard.renderBanner('step2')}</div>`;
   const excludedTotal = Math.max(artworkExcludedTotal || 0, artworkExcluded.length);
-  if(!artworkFiles.length) return `${scanNotices}${guardBanner}<div class="artwork-empty">${artworkSearch.trim()?'没有匹配的印花，试试其他关键词。':`没有可用图片${excludedTotal||artworkExcludedDirs?.dir_count?'，请检查排除关键词或杂项目录设置':'，请选择其他印花文件夹'}。`}</div>${artworkPagination()}`;
+  if(!artworkFiles.length) return `${scanNotices}${guardBanner}<div class="artwork-empty">${artworkSearch.trim()?'没有匹配的印花，试试其他关键词。':`没有可用图片${excludedTotal||artworkExcludedDirs?.dir_count?'，请检查排除关键词或杂项目录设置':'，请选择其他印花文件夹'}。`} <button type="button" class="text artwork-refresh-btn" data-action="reload-artworks" data-edit>刷新目录</button></div>${artworkPagination()}`;
   const skipped=skippedKeys();
-  return `<div class="artwork-summary"><span>${artworkSearch.trim()?`找到 <strong>${artworkMatched}</strong> / ${artworkTotal} 项印花`:`共 <strong>${artworkTotal}</strong> 项印花`}${artworkSkipped?` · 已跳过 ${artworkSkipped} 张`:''}</span><small>点图预览 · 左上角勾选 · 右上角设总览或跳过</small></div>${scanNotices}${excludedTotal?`<details class="excluded-artworks"><summary>已按关键词排除 ${excludedTotal} 张图片</summary><p>${artworkExcluded.map(escapeHTML).join('<br>')}</p><small>${excludedTotal>artworkExcluded.length?`仅列出前 ${artworkExcluded.length} 条，共 ${excludedTotal} 张。`:''}若有需要处理的图片，请修改上方排除关键词。</small></details>`:''}${guardBanner}<div class="artwork-select-tools">${pickToolbar()}${exportScope()}</div><div class="artwork-grid">${artworkFiles.map(file=>{const picked=isPicked(file.path), inOverview=overviewSelected.has(file.path), isSkipped=skipped.has(artworkKey(file.path)), active=file.path===source;return `<div class="artwork-choice${isSkipped?' artwork-skipped':''}${picked?' is-picked':''}${inOverview?' is-overview':''}"><label class="artwork-flag artwork-flag-pick" title="${picked?'取消选中印花':'选中印花'}"><input type="checkbox" data-pick-artwork="${attr(file.path)}" ${picked?'checked':''} aria-label="选中印花 ${attr(file.name)}" data-edit></label><div class="artwork-corner-actions"><label class="overview-check artwork-flag-pill${inOverview?' is-active':''}" title="${inOverview?'移出总览':'加入总览'}"><input type="checkbox" data-overview-artwork="${attr(file.path)}" ${inOverview?'checked':''} aria-label="加入总览 ${attr(file.name)}" data-edit><span>总览</span></label><label class="artwork-skip artwork-flag-pill${isSkipped?' is-active':''}" title="${isSkipped?'取消跳过':'跳过套图'}"><input type="checkbox" data-skip-artwork="${attr(file.path)}" ${isSkipped?'checked':''} aria-label="跳过套图 ${attr(file.name)}" data-edit><span>跳过</span></label></div><button class="artwork-tile ${active?'selected':''}" data-artwork="${attr(file.path)}" data-edit aria-pressed="${active}" title="${attr(file.name)}"><span class="artwork-image"><img src="${attr(file.url)}" alt="${attr(file.name)}" loading="lazy">${active?'<span class="artwork-check" aria-hidden="true">✓</span>':''}</span><span class="artwork-name">${escapeHTML(file.name)}${file.kind==='triptych'?'<small>左 · 中 · 右（一套）</small>':''}</span></button></div>`;}).join('')}</div>${artworkPagination()}`;
+  return `<div class="artwork-summary"><span>${artworkSearch.trim()?`找到 <strong>${artworkMatched}</strong> / ${artworkTotal} 项印花`:`共 <strong>${artworkTotal}</strong> 项印花`}${artworkSkipped?` · 已跳过 ${artworkSkipped} 张`:''}</span><div class="artwork-summary-actions"><small>点图预览 · 左上角勾选 · 右上角设总览或跳过</small><button type="button" class="text artwork-refresh-btn" data-action="reload-artworks" data-edit title="重新扫描硬盘文件夹">刷新目录</button></div></div>${scanNotices}${excludedTotal?`<details class="excluded-artworks"><summary>已按关键词排除 ${excludedTotal} 张图片</summary><p>${artworkExcluded.map(escapeHTML).join('<br>')}</p><small>${excludedTotal>artworkExcluded.length?`仅列出前 ${artworkExcluded.length} 条，共 ${excludedTotal} 张。`:''}若有需要处理的图片，请修改上方排除关键词。</small></details>`:''}${guardBanner}<div class="artwork-select-tools">${pickToolbar()}${exportScope()}</div><div class="artwork-grid">${artworkFiles.map(file=>{const picked=isPicked(file.path), inOverview=overviewSelected.has(file.path), isSkipped=skipped.has(artworkKey(file.path)), active=file.path===source, pendingThumb=Boolean(file.thumb_key && file.thumb_ready===false), src=artworkThumbSrc(file);return `<div class="artwork-choice${isSkipped?' artwork-skipped':''}${picked?' is-picked':''}${inOverview?' is-overview':''}"><label class="artwork-flag artwork-flag-pick" title="${picked?'取消选中印花':'选中印花'}"><input type="checkbox" data-pick-artwork="${attr(file.path)}" ${picked?'checked':''} aria-label="选中印花 ${attr(file.name)}" data-edit></label><div class="artwork-corner-actions"><label class="overview-check artwork-flag-pill${inOverview?' is-active':''}" title="${inOverview?'移出总览':'加入总览'}"><input type="checkbox" data-overview-artwork="${attr(file.path)}" ${inOverview?'checked':''} aria-label="加入总览 ${attr(file.name)}" data-edit><span>总览</span></label><label class="artwork-skip artwork-flag-pill${isSkipped?' is-active':''}" title="${isSkipped?'取消跳过':'跳过套图'}"><input type="checkbox" data-skip-artwork="${attr(file.path)}" ${isSkipped?'checked':''} aria-label="跳过套图 ${attr(file.name)}" data-edit><span>跳过</span></label></div><button class="artwork-tile ${active?'selected':''}" data-artwork="${attr(file.path)}" data-edit aria-pressed="${active}" title="${attr(file.name)}"><span class="artwork-image${pendingThumb?' is-loading':''}${file.error?' is-error':''}">${src?`<img src="${attr(src)}" alt="${attr(file.name)}" loading="lazy" decoding="async" ${file.thumb_key?`data-thumb-key="${attr(file.thumb_key)}"`:''}>`:''}${active?'<span class="artwork-check" aria-hidden="true">✓</span>':''}</span><span class="artwork-name">${escapeHTML(file.name)}${file.kind==='triptych'?'<small>左 · 中 · 右（一套）</small>':''}</span></button></div>`;}).join('')}</div>${artworkPagination()}`;
 }
 function artworkPagination(){
   const size=artworkPageSize(), end=Math.min(artworkOffset+size,artworkMatched);
@@ -453,7 +466,7 @@ function samplePage(){
 function renderSampleNavigator(){
   const {offset,files}=samplePage();
   const filename=source.split(/[\\/]/).pop()||'请选择印花';
-  return `<section id="sample-navigator" class="sample-navigator" aria-label="切换预览印花"><div class="sample-heading"><div><small>预览样本 · 支持单独调整</small><strong title="${attr(source)}">${escapeHTML(filename)}</strong></div><span id="sample-position">${sampleIndex<0?'外部图片':sampleIndex+1} / ${artworkMatched}</span></div><div class="sample-navigation"><button data-sample-step="-1" data-edit aria-label="上一张印花">← 上一张</button><p>${sampleLoading?'正在读取下一页印花…':'点击缩略图切换，勾选后可单独调整位置。'}</p><button data-sample-step="1" data-edit aria-label="下一张印花">下一张 →</button></div><div class="sample-strip" role="group" aria-label="印花缩略图">${files.map((file,i)=>`<div class="sample-choice"><label><input type="checkbox" data-pick-artwork="${attr(file.path)}" ${isPicked(file.path)?'checked':''} data-edit>选中</label><button class="sample-thumb ${file.path===source?'selected':''}" data-sample-artwork="${attr(file.path)}" data-sample-index="${artworkIndices.get(file.path)??offset+i}" data-edit aria-pressed="${file.path===source}" title="${attr(file.name)}"><img src="${attr(file.url)}" alt="${attr(file.name)}" loading="lazy"><span>${(artworkIndices.get(file.path)??offset+i)+1}</span></button></div>`).join('')}</div>${selectionControls()}</section>`;
+  return `<section id="sample-navigator" class="sample-navigator" aria-label="切换预览印花"><div class="sample-heading"><div><small>预览样本 · 支持单独调整</small><strong title="${attr(source)}">${escapeHTML(filename)}</strong></div><span id="sample-position">${sampleIndex<0?'外部图片':sampleIndex+1} / ${artworkMatched}</span></div><div class="sample-navigation"><button data-sample-step="-1" data-edit aria-label="上一张印花">← 上一张</button><p>${sampleLoading?'正在读取下一页印花…':'点击缩略图切换，勾选后可单独调整位置。'}</p><button data-sample-step="1" data-edit aria-label="下一张印花">下一张 →</button></div><div class="sample-strip" role="group" aria-label="印花缩略图">${files.map((file,i)=>{const pendingThumb=Boolean(file.thumb_key && file.thumb_ready===false), src=artworkThumbSrc(file,{withEpoch:false});return `<div class="sample-choice"><label><input type="checkbox" data-pick-artwork="${attr(file.path)}" ${isPicked(file.path)?'checked':''} data-edit>选中</label><button class="sample-thumb ${file.path===source?'selected':''}${pendingThumb?' is-loading':''}" data-sample-artwork="${attr(file.path)}" data-sample-index="${artworkIndices.get(file.path)??offset+i}" data-edit aria-pressed="${file.path===source}" title="${attr(file.name)}">${src?`<img src="${attr(src)}" alt="${attr(file.name)}" loading="lazy" decoding="async" ${file.thumb_key?`data-thumb-key="${attr(file.thumb_key)}"`:''}>`:''}<span>${(artworkIndices.get(file.path)??offset+i)+1}</span></button></div>`;}).join('')}</div>${selectionControls()}</section>`;
 }
 function paintSampleNavigator(){
   const section=$('#sample-navigator');if(!section)return;
@@ -501,6 +514,7 @@ async function stepSample(delta){
         restored_duplicates:settings.restored_duplicate_artworks||[],
       });
       if(token!==sampleRequest||folder!==input.trim())return;
+      if(Number.isFinite(data.thumb_epoch))artworkThumbEpoch=data.thumb_epoch;
       files=data.files||[];artworkPages.set(offset,files);files.forEach((file,i)=>artworkIndices.set(file.path,offset+i));artworkMatched=data.total||0;
     }
     if(token!==sampleRequest)return;
@@ -1309,13 +1323,13 @@ function savePreferences() {
     catch(error) { notify(`设置未能保存：${error.message}`,true); }
   },500);
 }
-async function loadArtworks(offset=0, resetSource=false, preservePages=false) {
+async function loadArtworks(offset=0, resetSource=false, preservePages=false, refresh=false) {
   const token=++artworkRequest, folder=input.trim(), query=artworkSearch.trim(), size=artworkPageSize();
   if(folder!==artworkFolder){artworkTotal=0;artworkSkipped=0;artworkMatched=0;}
   artworkOffset=offset; artworkFolder=folder; artworkError=''; artworkLoading=!!folder;
   artworkFiles=[]; artworkExcluded=[]; artworkExcludedTotal=0;
   artworkExcludedDirs={dir_count:0,image_count:0,dirs:[]}; artworkFilteredDuplicates=[]; artworkFilteredDuplicatesTotal=0;
-  if(!preservePages||resetSource){artworkPages.clear();artworkIndices.clear();sampleIndex=-1;sampleTargetIndex=-1;sampleRequest++;sampleLoading=false;}
+  if(!preservePages||resetSource||refresh){artworkPages.clear();artworkIndices.clear();sampleIndex=-1;sampleTargetIndex=-1;sampleRequest++;sampleLoading=false;}
   if(resetSource){source='';overviewSelected.clear();overviewAdded.clear();showPreviewView('scenes');}
   const paint=()=>{if($('#artwork-browser')) { $('#artwork-browser').innerHTML=renderArtworks(); $('#artwork-browser').setAttribute('aria-busy',String(artworkLoading)); } updateLocks();};
   paint();
@@ -1328,8 +1342,10 @@ async function loadArtworks(offset=0, resetSource=false, preservePages=false) {
       junk_dir_keywords:settings.junk_dir_keywords,
       prefer_png_over_jpg:settings.prefer_png_over_jpg!==false,
       restored_duplicates:settings.restored_duplicate_artworks||[],
+      refresh:Boolean(refresh),
     });
     if(token!==artworkRequest || input.trim()!==folder || query!==artworkSearch.trim())return;
+    if(Number.isFinite(data.thumb_epoch))artworkThumbEpoch=data.thumb_epoch;
     artworkFiles=data.files||[]; artworkExcluded=data.excluded||[]; artworkExcludedTotal=data.excluded_total??data.excluded_count??artworkExcluded.length;
     artworkMatched=data.total||0;
     artworkTotal=data.total_all??artworkMatched; artworkSkipped=data.skipped_count||0; artworkOffset=data.offset??offset;
@@ -1472,7 +1488,7 @@ async function handleAction(name) {
     }
     if (name==='choose-input'||name==='choose-output') { const paths=await choose('folder'); if(paths.length) { if(name==='choose-input') { if(input!==paths[0]){settings.selected_artworks=[];settings.skipped_artworks=[];settings.restored_duplicate_artworks=[];tempConflictExcluded=[];tempNameOverrides={};settings.export_scope='all';artworkSearch='';clearTimeout(artworkSearchTimer);namingGuard.reset();}input=paths[0]; renderPage(); await loadArtworks(0,true); } else { output=paths[0]; outputPathEdited=true; renderPage(); } savePreferences(); } }
     if (name==='choose-image') { const paths=await choose('image'); if(paths.length)selectSample(paths[0]); }
-    if (name==='reload-artworks') await loadArtworks(artworkOffset);
+    if (name==='reload-artworks') await loadArtworks(artworkOffset, false, false, true);
     if (name==='artworks-prev') await loadArtworks(Math.max(0,artworkOffset-artworkPageSize()),false,true);
     if (name==='artworks-next') await loadArtworks(artworkOffset+artworkPageSize(),false,true);
     if (name==='save-template') { busyRequest=true; updateLocks(); await saveTemplate(); await refresh(); renderPage(); notify('场景设置已保存'); }
@@ -2102,6 +2118,34 @@ async function poll() {
   pollTimer=setTimeout(poll, state.cloudTransfers||state.nasTransfers||state.nasCleanups||activeStatuses.includes(state.task?.status)&&!['editor','preview'].includes(state.task?.kind)?1000:5000);
 }
 poll();
+
+app.addEventListener('load', (event) => {
+  const img = event.target;
+  if (!(img instanceof HTMLImageElement)) return;
+  const frame = img.closest('.artwork-image, .sample-thumb');
+  if (frame) frame.classList.remove('is-loading', 'is-error');
+  const key = img.dataset.thumbKey;
+  if (key) {
+    const staticUrl = `/media/artworks/${key}.png`;
+    for (const list of [artworkFiles, ...artworkPages.values()]) {
+      for (const item of list) {
+        if (item.thumb_key === key) {
+          item.url = staticUrl;
+          item.thumb_ready = true;
+        }
+      }
+    }
+  }
+}, true);
+app.addEventListener('error', (event) => {
+  const img = event.target;
+  if (!(img instanceof HTMLImageElement)) return;
+  const frame = img.closest('.artwork-image, .sample-thumb');
+  if (frame && img.dataset.thumbKey) {
+    frame.classList.remove('is-loading');
+    frame.classList.add('is-error');
+  }
+}, true);
 
 window.addEventListener('workbench-update-lock',updateLocks);
 window.addEventListener('resize',revealSampleThumbnail);
