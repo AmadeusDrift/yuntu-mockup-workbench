@@ -70,6 +70,8 @@ def create_server(service, port=0, identity=None):
                 return self.reply(service.progress_state())
             if route == '/api/task':
                 return self.reply(service.task_state())
+            if route == '/api/adjust/template-slots':
+                return self.reply(artwork_adjust_service.template_slots(service))
             if route.startswith('/media/'):
                 root = service.root
                 relative = route[len('/media/'):]
@@ -129,6 +131,10 @@ def create_server(service, port=0, identity=None):
                     result = artwork_adjust_service.batch(service, data['input'], data['output'], data['settings'], data.get('limit', 0))
                 elif route == '/api/adjust/export':
                     result = artwork_adjust_service.export_single(service, data['source'], data['output'], data['settings'])
+                elif route == '/api/adjust/rename-preview':
+                    result = artwork_adjust_service.rename_preview(service, data)
+                elif route == '/api/adjust/template-slots':
+                    result = artwork_adjust_service.template_slots(service)
                 elif route == '/api/editor':
                     result = service.editor(data['id'], data['source'], data['settings'], data.get('scene',0))
                 elif route == '/api/overview':

@@ -307,7 +307,7 @@ def attach_stake(compiler, slot, layer):
 
 
 def accessory_asset_names(op):
-    for key in ('fixed_asset', 'chain_mask', 'product_mask', 'unmatched_asset'):
+    for key in ('fixed_asset', 'chain_mask', 'hook_mask', 'product_mask', 'unmatched_asset'):
         if op.get(key):
             yield op[key]
     if op.get('stake'):
@@ -323,6 +323,8 @@ def scene_capabilities(scene):
                 result['stake'] |= bool(op.get('stake'))
             elif op['kind'] == 'hanging_chain':
                 result['chain'] = True
+            elif op['kind'] == 'bottom_hook':
+                result['hook'] = True
             if op.get('ops'):
                 visit(op['ops'])
             if op.get('base_op'):
@@ -333,6 +335,10 @@ def scene_capabilities(scene):
 
 
 def scale_accessory(op, factor):
+    if op['kind'] == 'bottom_hook':
+        from bottom_hooks import scale_bottom_hook
+        scale_bottom_hook(op, factor)
+        return
     if op['kind'] != 'hanging_chain':
         return
     width, height = op.get('bitmap_size', (0, 0))

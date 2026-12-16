@@ -707,6 +707,7 @@ class Service:
             preview_stamp=list(artwork_signature(source))
             with self.preview_session.use(manifest, draft=draft) as renderer:
                 fit_info=[]
+                acrylic_inspection=None
                 native_sizes=set()
                 def collect(ops):
                     for op in ops:
@@ -715,17 +716,21 @@ class Service:
                         if op.get('base_op'):collect([op['base_op']])
                 for candidate_scene in self.preview_session.renderer.data['scenes']:
                     if not candidate_scene.get('fixed'):collect(candidate_scene['ops'])
-                if source.is_file() and native_sizes and (settings['fit']=='auto' or 'orientation' in settings):
+                need_fit = bool(source.is_file() and native_sizes and (settings['fit']=='auto' or 'orientation' in settings))
+                if source.is_file() and native_sizes:
                     artwork=engine.load_image(source,preserve_alpha=True)
                     try:
-                        direction_source=engine.prepare_cover_artwork(artwork) if settings['fit']=='cover_bleed' else artwork
-                        turned={0:direction_source}
-                        for size in sorted(native_sizes):
-                            direction=engine.orientation_info(direction_source,size,settings.get('orientation','original'),rotation=settings.get('rotation',0))
-                            angle=direction['rotation']
-                            if angle in (0,90,180,270) and angle not in turned:turned[angle]=engine.rotate_artwork(direction_source,angle)
-                            info=engine.auto_fit_info(turned.get(angle,direction_source),size,policy=settings.get('fit_policy',1)) if settings['fit']=='auto' else dict(mode=settings['fit'],reason={'contain':'等比完整放入','cover':'等比铺满、居中裁切','cover_bleed':'去白边后等比铺满','stretch':'拉伸填满'}[settings['fit']])
-                            fit_info.append(dict(size=list(size),mode=info['mode'],rotation=angle,reason=direction['reason']+'；'+info['reason']))
+                        from accessory_outline import inspect_acrylic_artwork
+                        acrylic_inspection = inspect_acrylic_artwork(artwork)
+                        if need_fit:
+                            direction_source=engine.prepare_cover_artwork(artwork) if settings['fit']=='cover_bleed' else artwork
+                            turned={0:direction_source}
+                            for size in sorted(native_sizes):
+                                direction=engine.orientation_info(direction_source,size,settings.get('orientation','original'),rotation=settings.get('rotation',0))
+                                angle=direction['rotation']
+                                if angle in (0,90,180,270) and angle not in turned:turned[angle]=engine.rotate_artwork(direction_source,angle)
+                                info=engine.auto_fit_info(turned.get(angle,direction_source),size,policy=settings.get('fit_policy',1)) if settings['fit']=='auto' else dict(mode=settings['fit'],reason={'contain':'等比完整放入','cover':'等比铺满、居中裁切','cover_bleed':'去白边后等比铺满','stretch':'拉伸填满'}[settings['fit']])
+                                fit_info.append(dict(size=list(size),mode=info['mode'],rotation=angle,reason=direction['reason']+'；'+info['reason']))
                     finally:artwork.close()
                 destination = self.root / 'previews' / uuid.uuid4().hex
                 destination.mkdir()
@@ -746,7 +751,7 @@ class Service:
                     previews.append({'name': name, 'url': f'/media/previews/{destination.name}/{i}.png','scene_index':i})
                     image.close()
                     self.update(progress=position + 1, total=len(indices), message='生成场景 ' + name)
-                self.update(preview=previews, preview_quality='draft' if draft else 'full', preview_signature=preview_stamp, preview_manifest=hashlib.sha256(manifest.read_bytes()).hexdigest(), preview_fit=fit_info, preview_template_id=template['id'], preview_settings=settings,
+                self.update(preview=previews, preview_quality='draft' if draft else 'full', preview_signature=preview_stamp, preview_manifest=hashlib.sha256(manifest.read_bytes()).hexdigest(), preview_fit=fit_info, preview_acrylic_inspection=acrylic_inspection, preview_template_id=template['id'], preview_settings=settings,
                             preview_source=requested_source, preview_scenes=[
                                 {k: s.get(k,{}) for k in ('id', 'mode', 'targets', 'artwork_roles')} for s in template['scenes']])
             # Keep recent previews only; paths checked before any recursive removal.

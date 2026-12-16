@@ -4,9 +4,10 @@ import math
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw
 
-from accessory_outline import apply_acrylic, checked_width
+from accessory_outline import apply_acrylic, checked_width, inspect_acrylic_artwork
 from accessory_templates import (ChainRun, accessory_asset_names, attach_stake, chain_bindings, compile_chain,
                                  scale_accessory, scene_capabilities)
+from bottom_hooks import compile_bottom_hook, hook_bindings, render_bottom_hook
 
 
 OPTION_KEYS = frozenset(('acrylic', 'acrylic_width', 'match_hanging', 'attachment_points', 'stake_point'))
@@ -48,13 +49,15 @@ def record_trim(cropped, original, bounds):
 def _active_options(caps, options):
     match = options.get('match_hanging', False)
     return (options.get('acrylic', False) and caps.get('acrylic', False),
-            match and caps.get('chain', False), match and caps.get('stake', False))
+            match and caps.get('chain', False),
+            match and caps.get('stake', False),
+            match and caps.get('hook', False))
 
 
 def check_source(caps, options, *, grouped, transparent, max_alpha):
     """Preflight and the renderer share the same eligibility and combination rules."""
-    acrylic, chain, stake = _active_options(caps, options)
-    if not (acrylic or chain or stake):
+    acrylic, chain, stake, hook = _active_options(caps, options)
+    if not (acrylic or chain or stake or hook):
         return
     if grouped:
         raise ValueError('亚克力描边和配件匹配支持单张印花，三联画请关闭这两项')
@@ -88,14 +91,14 @@ def remap_attachment_points(points, source_size, crop_origin, scale_xy=(1.0, 1.0
 
 
 def prepare_scene_artwork(scene, artwork, settings, prepared, *, max_edge=None):
-    context = {'match_chain': False, 'match_stake': False}
+    context = {'match_chain': False, 'match_stake': False, 'match_hook': False}
     acrylic = settings.get('acrylic', False)
     matching = settings.get('match_hanging', False)
     if scene.get('fixed') or not (acrylic or matching):
         return artwork, context
     caps = scene_capabilities(scene)
-    acrylic, context['match_chain'], context['match_stake'] = _active_options(caps, settings)
-    if not any((acrylic, context['match_chain'], context['match_stake'])):
+    acrylic, context['match_chain'], context['match_stake'], context['match_hook'] = _active_options(caps, settings)
+    if not any((acrylic, context['match_chain'], context['match_stake'], context['match_hook'])):
         return artwork, context
     if isinstance(artwork, dict):
         check_source(caps, settings, grouped=True, transparent=False, max_alpha=0)

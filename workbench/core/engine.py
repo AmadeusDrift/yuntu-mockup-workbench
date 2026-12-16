@@ -477,8 +477,9 @@ class Compiler:
         from scene_quality import dimension_groups, label_content
         dynamic=getattr(self,'target_layer_ids',None)
         axes=dimension_groups(layers) if dynamic and not getattr(self,'legacy',False) else {}
-        from accessory import chain_bindings, compile_chain
+        from accessory import chain_bindings, compile_chain, compile_bottom_hook, hook_bindings
         bindings=chain_bindings(layers,self) if dynamic and not getattr(self,'legacy',False) else {}
+        h_bindings=hook_bindings(layers,self) if dynamic and not getattr(self,'legacy',False) else {}
         for index,layer in enumerate(layers):
             # A print placeholder can have a valid replacement transform but
             # no saved pixels or effects to contribute to the original image.
@@ -503,8 +504,12 @@ class Compiler:
                 continue
             blend_if=self.check_layer(layer,here)
             chain=compile_chain(self,layer,size,here,bindings[id(layer)],blend_if,with_original=True) if id(layer) in bindings else None
+            hook=(compile_bottom_hook(self,layer,size,here,h_bindings[id(layer)],blend_if,with_original=True)
+                  if chain is None and id(layer) in h_bindings else None)
             if chain is not None:
                 static=run.add_chain(static,*chain)
+            elif hook is not None:
+                static=run.add_chain(static,*hook)
             elif axis:
                 if (layer.clipping or layer.has_effects() or blend_if
                         or layer.blend_mode not in (BlendMode.NORMAL,BlendMode.PASS_THROUGH)):
@@ -1294,7 +1299,7 @@ class Renderer:
                 except Exception:
                     pass
         self._ensure_python_assets()
-        from accessory import prepare_scene_artwork, render_chain, render_stake
+        from accessory import prepare_scene_artwork, render_bottom_hook, render_chain, render_stake
         options=dict(placement or {},fit=mode,fit_policy=fit_policy,orientation=orientation,rotation=rotation)
         artwork,attachment=prepare_scene_artwork(scene,artwork,options,prepared,max_edge=self._acrylic_work_edge(opts))
         if artwork is not original_artwork:
@@ -1324,6 +1329,8 @@ class Renderer:
                     continue
                 elif op['kind']=='hanging_chain':
                     layer=render_chain(self,op,size,artwork,attachment,options,prepared)
+                elif op['kind']=='bottom_hook':
+                    layer=render_bottom_hook(self,op,size,artwork,attachment,options,prepared)
                 elif op['kind']=='static':
                     layer=self._static_layers[id(op)][0]
                     if region:layer=layer.crop(region)
@@ -1337,7 +1344,8 @@ class Renderer:
                         if mask is not None and region:mask=mask.crop(region)
                         canvas=blend_pass_through(canvas,after,mask=mask,opacity=op.get('opacity',255))
                         continue
-                    layer=(self.assets[op['unmatched_asset']].copy() if op.get('unmatched_asset') and not attachment['match_chain']
+                    layer=(self.assets[op['unmatched_asset']].copy()
+                           if op.get('unmatched_asset') and not (attachment['match_chain'] or attachment['match_hook'])
                            else compose(op['ops']))
                 elif op['kind']=='clipstack':
                     base=compose([op['base_op']]) if op.get('base_op') else self.assets[op['base']].convert('RGBA')

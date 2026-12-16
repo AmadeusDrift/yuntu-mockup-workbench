@@ -172,17 +172,17 @@ class ArtworkAdjustTests(unittest.TestCase):
                          dict(quality=0), dict(sharpen=101), dict(sharpen=2.5), dict(padding=-1),
                          dict(width=float('nan')), dict(height=float('inf')), dict(width=True),
                          dict(size_mode='width', width=0), dict(size_mode='height', height=0),
-                         dict(size_mode='box', width=8193, height=1),
-                         dict(size_mode='box', width=8192, height=4000),
+                         dict(size_mode='box', width=20001, height=1),
+                         dict(size_mode='box', width=15000, height=10000),
                          dict(size_mode='width', width=.01, unit='mm', ppi=1),
                          dict(naming=dict(folder='../{name}', image='{name}', start=1))]:
             with self.subTest(settings=settings), self.assertRaises(ValueError):
                 self.adjust.settings_checked(settings)
         with Image.new('RGBA', (10, 10), 'red') as source:
-            with self.assertRaisesRegex(ValueError, '8192|3200'):
-                self.adjust.process_image(source, dict(padding=4096))
-        with Image.new('RGBA', (8193, 1), 'red') as source:
-            with self.assertRaisesRegex(ValueError, '8192|3200'):
+            with self.assertRaisesRegex(ValueError, '20000|1 亿'):
+                self.adjust.process_image(source, dict(padding=10000))
+        with Image.new('RGBA', (20001, 1), 'red') as source:
+            with self.assertRaisesRegex(ValueError, '20000|1 亿'):
                 self.adjust.process_image(source, {})
 
     def test_fully_transparent_input_fails_in_every_trim_mode(self):
@@ -202,10 +202,10 @@ class ArtworkAdjustTests(unittest.TestCase):
             with result:
                 self.assertEqual(result.getpixel((0, 0))[3], 240)
             self.assertEqual(path.read_bytes(), before)
-            with Image.new('RGBA', (8193, 1), 'red') as source:
+            with Image.new('RGBA', (20001, 1), 'red') as source:
                 source.save(path)
             with patch.object(engine, 'load_image', side_effect=AssertionError('must check size before decode')):
-                with self.assertRaisesRegex(ValueError, '8192|3200'):
+                with self.assertRaisesRegex(ValueError, '20000|1 亿'):
                     self.adjust.process_file(path, {})
 
     def test_real_batch_stops_checkpoints_resumes_and_keeps_sources(self):

@@ -258,3 +258,127 @@ def apply_acrylic(image, width, *, source_transparent=False):
     glass.paste(Image.fromarray(rgba_full), (left, top))
     glass.alpha_composite(artwork, dest=(pad, pad))
     return glass
+
+
+def _connected_component_areas(mask):
+    """Fast 4-connected component areas on a small boolean mask (row-run flood fill)."""
+    height, width = mask.shape
+    rows = [bytearray(row) for row in mask.astype(np.uint8)]
+    areas = []
+    for y in range(height):
+        row = rows[y]
+        seed = row.find(b'\1')
+        while seed != -1:
+            pending = [(y, seed)]
+            area = 0
+            while pending:
+                cy, x = pending.pop()
+                cur = rows[cy]
+                if not cur[x]:
+                    continue
+                left = cur.rfind(b'\0', 0, x + 1) + 1
+                right = cur.find(b'\0', x)
+                if right == -1:
+                    right = width
+                count = right - left
+                cur[left:right] = bytes(count)
+                area += count
+                for ny in (cy - 1, cy + 1):
+                    if 0 <= ny < height:
+                        nbr = rows[ny]
+                        pos = left
+                        while pos < right:
+                            pos = nbr.find(b'\1', pos, right)
+                            if pos == -1:
+                                break
+                            pending.append((ny, pos))
+                            end = nbr.find(b'\0', pos, right)
+                            if end == -1:
+                                break
+                            pos = end + 1
+            areas.append(area)
+            seed = row.find(b'\1', seed + 1)
+    areas.sort(reverse=True)
+    return areas
+
+
+def inspect_acrylic_artwork(image, *, max_edge=192):
+    """Fast (<5ms) thumbnail pre-check for acrylic outline readiness.
+
+    Checks:
+      1) Missing transparent background (opaque alpha);
+      2) Foreground or specks touching the canvas border;
+      3) Separated tiny island specks or disconnected components.
+    """
+    rgba = image.convert('RGBA')
+    try:
+        if max(rgba.size) > max_edge:
+            thumb = rgba.copy()
+            thumb.thumbnail((max_edge, max_edge), Image.Resampling.BILINEAR)
+        else:
+            thumb = rgba
+        try:
+            alpha = np.asarray(thumb.getchannel('A'))
+        finally:
+            if thumb is not rgba:
+                thumb.close()
+    finally:
+        if rgba is not image:
+            rgba.close()
+
+    warnings = []
+    has_transparency = bool(int(alpha.min()) < 255)
+    if not has_transparency:
+        warnings.append({
+            'code': 'opaque',
+            'message': '当前印花没有透明背景，亚克力边只能沿外框生成；建议先去白底/抠图。',
+        })
+
+    mask = alpha >= 16
+    if not mask.any():
+        warnings.append({
+            'code': 'empty',
+            'message': '当前印花没有可见主体像素，无法生成亚克力边。',
+        })
+        return {
+            'ok': False,
+            'has_transparency': has_transparency,
+            'touches_edge': False,
+            'component_count': 0,
+            'island_count': 0,
+            'warnings': warnings,
+        }
+
+    touches_edge = bool(
+        mask[0, :].any() or mask[-1, :].any() or mask[:, 0].any() or mask[:, -1].any()
+    )
+    if has_transparency and touches_edge:
+        warnings.append({
+            'code': 'edge_touch',
+            'message': '主体或边缘杂点紧贴画布边缘，亚克力边可能被裁断，建议先适当留边。',
+        })
+
+    areas = _connected_component_areas(mask)
+    component_count = len(areas)
+    main_area = areas[0] if areas else 0
+    speck_limit = max(24, int(main_area * 0.04))
+    small_islands = [a for a in areas[1:] if a <= speck_limit]
+    if small_islands:
+        warnings.append({
+            'code': 'isolated_specks',
+            'message': f'检测到 {len(small_islands)} 处分离孤岛杂点，生成亚克力边时可能出现多余小泡，建议清理杂点。',
+        })
+    elif component_count >= 2:
+        warnings.append({
+            'code': 'disconnected_parts',
+            'message': f'检测到 {component_count} 块分离主体，请确认各块是否需要独立亚克力描边。',
+        })
+
+    return {
+        'ok': not warnings,
+        'has_transparency': has_transparency,
+        'touches_edge': touches_edge,
+        'component_count': component_count,
+        'island_count': len(small_islands),
+        'warnings': warnings,
+    }
