@@ -53,6 +53,7 @@ async function ensureTemplateQuality(templateId){
     const latest=state.templates.find(t=>t.id===template.id);
     if(latest&&templateQualitySignature(latest)===sig&&result?.compatibility){
       latest.compatibility=result.compatibility;
+      if(page==='workbench'||page==='templates')catalogSignature=stateSignature();
       if(selectedId===latest.id)paintQualityFields();
     }
   }catch(_){
@@ -75,11 +76,23 @@ const placement=new Proxy({}, {
     return true;
   }
 });
+let qualityScopeMarkup='', qualityFieldsMarkup='';
 function paintQualityFields(focusSelector){
   const scope=$('#scene-scope-fields'),element=$('#scene-quality-fields');
   if(!element||!scope)return;
-  scope.innerHTML=sceneEditing.scopeFields();
-  element.innerHTML=sceneEditing.fields(escapeHTML);
+  if(!focusSelector&&(scope.contains(document.activeElement)||element.contains(document.activeElement))&&document.activeElement?.matches?.('input,select,textarea'))return;
+  const nextScope=sceneEditing.scopeFields();
+  if(scope.dataset.markup!==nextScope&&!(scope.dataset.markup===undefined&&qualityScopeMarkup===nextScope)){
+    scope.innerHTML=nextScope;
+  }
+  scope.dataset.markup=nextScope;
+  qualityScopeMarkup=nextScope;
+  const nextFields=sceneEditing.fields(escapeHTML);
+  if(element.dataset.markup!==nextFields&&!(element.dataset.markup===undefined&&qualityFieldsMarkup===nextFields)){
+    element.innerHTML=nextFields;
+  }
+  element.dataset.markup=nextFields;
+  qualityFieldsMarkup=nextFields;
   if(focusSelector)(scope.querySelector(focusSelector)||element.querySelector(focusSelector))?.focus({preventScroll:true});
 }
 function pickToolbar(){
@@ -363,12 +376,22 @@ function paintServiceStatus() {
     btn.setAttribute('aria-pressed', String(on));
   });
 }
+function stateSignature() {
+  return JSON.stringify(
+    page==='queue'?state.templates.map(t=>[t.id,t.name])
+    :page==='workbench'||page==='templates'?state.templates
+    :page==='history'?state.history
+    :page==='cache'?state.cache
+    :[state.templates,state.history,state.cache]
+  );
+}
 function renderShell() {
   closeHistoryMenu();
   app.innerHTML = `<div class="app"><aside class="sidebar"><div class="brand"><span class="brand-mark">${icon('grid')}</span><b>套图工作台</b></div><nav aria-label="主导航">${[['workbench','grid'],['queue','queue'],['progress','download'],['adjust','image'],['templates','layers'],['history','history'],['cache','cache']].map(([key,symbol]) => `<button type="button" data-page="${key}" class="${page===key?'active':''}" title="${titles[key]}" aria-label="${titles[key]}" ${page===key?'aria-current="page"':''}><span class="nav-symbol" aria-hidden="true">${icon(symbol)}</span><span class="nav-text">${titles[key]}</span>${key==='queue'?'<small data-queue-count hidden></small>':''}</button>`).join('')}</nav><div class="service"></div></aside><div class="workspace"><header class="topbar"><span>套图工具 <em>/</em> <strong>${titles[page]}</strong></span><div class="top-actions"></div></header><main data-surface="${page}"><div id="connection"></div><div id="task-panel"></div><div id="page-content"></div></main></div></div>`;
   paintServiceStatus();
   updateQueueCount();
   renderPage(); renderTask();
+  catalogSignature = stateSignature();
 }
 function renderPage() {
   if (!$('#page-content')) return;
@@ -552,22 +575,39 @@ function renderEngineSection() {
     <p class="field-help engine-inline-status" id="engine-inline-status">${escapeHTML(engineDetailLine())}</p>
   </section>`;
 }
-function renderAdvanced() {
-  const original=!settings.width&&!settings.height;
-  const format=nasExport.enabled?'JPG（云图）':settings.format.toUpperCase();
+function advancedSummaryText() {
+  const original=settings.width===0&&settings.height===0;
+  const format=nasExport.enabled?'JPG（云图）':String(settings.format||'jpg').toUpperCase();
   const scope=settings.export_scope==='selected'?'勾选印花':'全部印花';
+  const w=Number.isFinite(settings.width)&&settings.width>0?settings.width:'—';
+  const h=Number.isFinite(settings.height)&&settings.height>0?settings.height:'—';
+  return `${scope} · ${original?'原尺寸':`${w} × ${h}`} · ${format}`;
+}
+function updateAdvancedSummary() {
+  const summary=$('#advanced-settings > summary small');
+  if(summary){
+    const text=advancedSummaryText();
+    if(summary.textContent!==text)summary.textContent=text;
+  }
+}
+function renderAdvanced() {
+  const original=settings.width===0&&settings.height===0;
+  const widthVal=original?customSize.width:(Number.isFinite(settings.width)?settings.width:'');
+  const heightVal=original?customSize.height:(Number.isFinite(settings.height)?settings.height:'');
+  const qualityVal=Number.isFinite(settings.quality)?settings.quality:'';
+  const ppiVal=Number.isFinite(settings.ppi)?settings.ppi:'';
   return `<details class="advanced-settings" id="advanced-settings" ${advancedOpen?'open':''}>
-    <summary>范围与高级设置 <small>${scope} · ${original?'原尺寸':settings.width+' × '+settings.height} · ${format}</small></summary>
+    <summary>范围与高级设置 <small>${escapeHTML(advancedSummaryText())}</small></summary>
     <div class="v15-advanced-group">
       <h4 class="v15-form-group-title">数量与画质</h4>
       <div class="form-grid export-settings">${exportScope()}
         <label>处理上限（0 为全部）<input type="number" min="0" data-model="limit" value="${attr(limit)}" data-edit></label>
         <label>导出格式${nasExport.enabled?'<select aria-label="云图导出格式" disabled><option>JPG（云图）</option></select>':`<select data-setting="format" data-edit>${options([['jpg','JPG'],['png','PNG']],settings.format)}</select>`}</label>
-        <label>图片质量（1–100）<input type="number" min="1" max="100" data-setting="quality" value="${attr(settings.quality)}" data-edit></label></div>
+        <label>图片质量（1–100）<input type="number" min="1" max="100" data-setting="quality" value="${attr(qualityVal)}" data-edit></label></div>
       <label class="check-label"><input type="checkbox" data-original-size ${original?'checked':''} data-edit>沿用 PSD 原始尺寸与比例</label>
-      <div class="form-grid export-settings"><label>导出宽度（px）<input type="number" min="1" max="8192" data-setting="width" data-dimension value="${settings.width||customSize.width}" data-edit></label>
-        <label>导出高度（px）<input type="number" min="1" max="8192" data-setting="height" data-dimension value="${settings.height||customSize.height}" data-edit></label>
-        <label>分辨率（PPI）<input type="number" min="1" max="2400" data-setting="ppi" value="${attr(settings.ppi)}" data-edit></label></div>
+      <div class="form-grid export-settings"><label>导出宽度（px）<input type="number" min="16" max="8192" data-setting="width" data-dimension value="${attr(widthVal)}" data-edit></label>
+        <label>导出高度（px）<input type="number" min="16" max="8192" data-setting="height" data-dimension value="${attr(heightVal)}" data-edit></label>
+        <label>分辨率（PPI）<input type="number" min="1" max="2400" data-setting="ppi" value="${attr(ppiVal)}" data-edit></label></div>
     </div>
   </details>`;
 }
@@ -652,6 +692,12 @@ function editorKey(){
 function previewSceneSettings(){return currentTemplate()?scenesFor(currentTemplate()).map(({id,mode,targets,artwork_roles})=>({id,mode,targets,artwork_roles:artwork_roles||{}})):[];}
 function templateIdentity(){const template=currentTemplate();return [selectedId,template?.digest,template?.signature,previewSceneSettings()];}
 function previewSettings(){const {output_layout,flat_naming,...renderSettings}=settings;return renderSettings;}
+const NON_PREVIEW_SETTINGS = new Set([
+  'naming','input_layout','input_exclude','input_recursive','exclude_junk_dirs',
+  'junk_dir_keywords','prefer_png_over_jpg','restored_duplicate_artworks',
+  'name_overrides','skipped_artworks','artwork_placements','selected_artworks',
+  'export_scope','engine_mode','performance_mode','width','height','quality','ppi',
+]);
 function pixelSettings(value=previewSettings()){
   const art=artworkKey(source), scenes=value.artwork_scene_placements?.[art];
   value={...value,...value.artwork_placements?.[art]};
@@ -659,7 +705,7 @@ function pixelSettings(value=previewSettings()){
   if(scenes&&Object.keys(scenes).length)value.artwork_scene_placements=scenes;
   // The renderer enforces this policy independently of the preview request.
   delete value.normal_print_blend;
-  return Object.fromEntries(Object.keys(value).sort().filter(key=>!['naming','input_layout','input_exclude','input_recursive','exclude_junk_dirs','junk_dir_keywords','prefer_png_over_jpg','restored_duplicate_artworks','name_overrides','skipped_artworks','artwork_placements','selected_artworks','export_scope','engine_mode','performance_mode'].includes(key)).map(key=>[key,value[key]]));
+  return Object.fromEntries(Object.keys(value).sort().filter(key=>!NON_PREVIEW_SETTINGS.has(key)).map(key=>[key,value[key]]));
 }
 function currentPreviewKey(allScenes=false){return JSON.stringify([templateIdentity(),source.trim()||input.trim(),allScenes?null:editorSceneIndex,pixelSettings()]);}
 function makeEditorDesired(interactive=false,allScenes=false){
@@ -670,7 +716,9 @@ function makeEditorDesired(interactive=false,allScenes=false){
 function renderPlacementEditor(){
   const scenes=editorScenes();if(editorSceneIndex>=scenes.length)editorSceneIndex=0;
   const autoReady=editorEnabled||(workflowStep===3&&Boolean(selectedId&&(source.trim()||input.trim())));
-  return `<section class="placement-editor" aria-label="印花位置编辑"><div class="placement-editor-heading"><h3>拖动与缩放印花</h3><button data-action="load-editor" data-edit>${autoReady?'重新加载母稿':'加载印花编辑'}</button></div><p class="field-help">左侧方框用于定位印花，成品构图以右侧场景预览为准。</p><div class="quality-context"><label>编辑场景<select id="editor-scene" data-edit>${scenes.map((scene,i)=>`<option value="${i}" ${i===editorSceneIndex?'selected':''}>${escapeHTML(scene.name)}${scene.mode==='fixed'?' · 固定场景':''}</option>`).join('')}</select></label><div id="scene-scope-fields">${sceneEditing.scopeFields()}</div></div><div id="placement-stage" class="placement-stage" tabindex="0" role="group" aria-label="拖动印花调整位置，双击居中复位，方向键微调"><canvas id="placement-canvas"></canvas><span class="placement-center" aria-hidden="true"></span><span id="placement-snap-x" class="placement-snap-line snap-vertical" hidden aria-hidden="true"></span><span id="placement-snap-y" class="placement-snap-line snap-horizontal" hidden aria-hidden="true"></span><div id="placement-bounds" class="placement-bounds" hidden></div><button type="button" class="placement-resize" data-resize-artwork aria-label="拖动等比缩放印花" title="拖动等比缩放" data-edit hidden></button><p id="placement-placeholder">${autoReady?'正在准备母稿…':'选择印花后将自动加载母稿编辑器'}</p></div><p id="placement-status" class="field-help" role="status"></p><div class="placement-controls">${[['scale','缩放',10,300],['offset_x','水平位置',-100,100],['offset_y','垂直位置',-100,100]].map(([key,label,min,max])=>`<label>${label} · %<div><input type="range" min="${min}" max="${max}" step="0.1" value="${placement[key]}" data-placement="${key}" aria-label="${label}" data-edit><input type="number" min="${min}" max="${max}" step="0.1" value="${placement[key]}" data-placement="${key}" aria-label="${label}百分比" data-edit></div></label>`).join('')}</div><div class="placement-actions"><button data-action="placement-center" data-edit>居中</button><button data-action="placement-reset" data-edit>重置位置与缩放</button></div><p class="field-help">拖动移动（靠近中心 ±1.5% 自动磁吸对齐），双击画布居中复位，拖动右下角等比缩放。</p><div id="scene-quality-fields">${sceneEditing.fields(escapeHTML)}</div></section>`;
+  qualityScopeMarkup=sceneEditing.scopeFields();
+  qualityFieldsMarkup=sceneEditing.fields(escapeHTML);
+  return `<section class="placement-editor" aria-label="印花位置编辑"><div class="placement-editor-heading"><h3>拖动与缩放印花</h3><button data-action="load-editor" data-edit>${autoReady?'重新加载母稿':'加载印花编辑'}</button></div><p class="field-help">左侧方框用于定位印花，成品构图以右侧场景预览为准。</p><div class="quality-context"><label>编辑场景<select id="editor-scene" data-edit>${scenes.map((scene,i)=>`<option value="${i}" ${i===editorSceneIndex?'selected':''}>${escapeHTML(scene.name)}${scene.mode==='fixed'?' · 固定场景':''}</option>`).join('')}</select></label><div id="scene-scope-fields">${qualityScopeMarkup}</div></div><div id="placement-stage" class="placement-stage" tabindex="0" role="group" aria-label="拖动印花调整位置，双击居中复位，方向键微调"><canvas id="placement-canvas"></canvas><span class="placement-center" aria-hidden="true"></span><span id="placement-snap-x" class="placement-snap-line snap-vertical" hidden aria-hidden="true"></span><span id="placement-snap-y" class="placement-snap-line snap-horizontal" hidden aria-hidden="true"></span><div id="placement-bounds" class="placement-bounds" hidden></div><button type="button" class="placement-resize" data-resize-artwork aria-label="拖动等比缩放印花" title="拖动等比缩放" data-edit hidden></button><p id="placement-placeholder">${autoReady?'正在准备母稿…':'选择印花后将自动加载母稿编辑器'}</p></div><p id="placement-status" class="field-help" role="status"></p><div class="placement-controls">${[['scale','缩放',10,300],['offset_x','水平位置',-100,100],['offset_y','垂直位置',-100,100]].map(([key,label,min,max])=>`<label>${label} · %<div><input type="range" min="${min}" max="${max}" step="0.1" value="${placement[key]}" data-placement="${key}" aria-label="${label}" data-edit><input type="number" min="${min}" max="${max}" step="0.1" value="${placement[key]}" data-placement="${key}" aria-label="${label}百分比" data-edit></div></label>`).join('')}</div><div class="placement-actions"><button data-action="placement-center" data-edit>居中</button><button data-action="placement-reset" data-edit>重置位置与缩放</button></div><p class="field-help">拖动移动（靠近中心 ±1.5% 自动磁吸对齐），双击画布居中复位，拖动右下角等比缩放。</p><div id="scene-quality-fields">${qualityFieldsMarkup}</div></section>`;
 }
 function paintEditor(activeField=document.activeElement){
   document.querySelectorAll('[data-placement]').forEach(field=>{if(field!==activeField)field.value=placement[field.dataset.placement];});
@@ -926,6 +974,7 @@ function updateWorkflow() {
   document.querySelectorAll('[data-action="open-output"]').forEach(button=>button.disabled=!(activeOutput()||output.trim()));
   document.querySelectorAll('[data-fit-choice]').forEach(button=>{const selected=button.dataset.fitChoice===settings.fit;button.classList.toggle('selected',selected);button.setAttribute('aria-pressed',String(selected));});
   if($('#naming-example'))$('#naming-example').textContent=namingExample();
+  updateAdvancedSummary();
   updateNamingRuleWarning();
 }
 function previewChanged() {
@@ -1166,8 +1215,9 @@ function updateLocks() {
       return;
     }
     const previewMode=['preview','preview-single'].includes(element.dataset.action);
-    const live=previewMode||element.closest('[data-step-panel="3"]')||element.hasAttribute('data-artwork');
-    element.disabled = (element.hasAttribute('data-artwork')||element.hasAttribute('data-sample-artwork')||element.hasAttribute('data-sample-step')?artworkBlocked():live?editorBlocked():blocked()) || (previewMode&&artworkLoading) || (['overview-set','overview-many'].includes(element.dataset.action)&&compatibilityBlocked(currentTemplate())) || (['batch','enqueue'].includes(element.dataset.action)&&settings.export_scope==='selected'&&!pickedForExport().length) || (['batch','enqueue'].includes(element.dataset.action)&&batchBlocked) || (element.dataset.action==='overview-many'&&!overviewSelected.size) || (element.dataset.action==='overview-invert'&&(artworkLoading||!artworkTotal&&!overviewAdded.size||artworkTotal-overviewSelected.size>100)) || (element.dataset.action==='overview-set'&&!source) || (element.hasAttribute('data-dimension') && settings.width===0 && settings.height===0) || (element.hasAttribute('data-needs-artworks') && artworkLoading) || (element.dataset.action==='artworks-prev' && (artworkLoading || artworkOffset===0)) || (element.dataset.action==='artworks-next' && (artworkLoading || artworkOffset+artworkPageSize()>=artworkMatched)) || ((element.hasAttribute('data-sample-artwork')||element.hasAttribute('data-sample-step'))&&artworkLoading) || (element.hasAttribute('data-sample-step')&&(artworkMatched===0||Number(element.dataset.sampleStep)<0&&sampleTargetIndex<=0||Number(element.dataset.sampleStep)>0&&sampleTargetIndex>=artworkMatched-1)) || (element.hasAttribute('data-resume') && !historyPath(state.history[Number(element.dataset.resume)]||{}));
+    const step4Field=Boolean(element.closest?.('[data-step-panel="4"]')&&element.matches?.('input,select'));
+    const live=previewMode||element.closest?.('[data-step-panel="3"]')||element.hasAttribute('data-artwork');
+    element.disabled = (step4Field||element.hasAttribute('data-artwork')||element.hasAttribute('data-sample-artwork')||element.hasAttribute('data-sample-step')?artworkBlocked():live?editorBlocked():blocked()) || (previewMode&&artworkLoading) || (['overview-set','overview-many'].includes(element.dataset.action)&&compatibilityBlocked(currentTemplate())) || (['batch','enqueue'].includes(element.dataset.action)&&settings.export_scope==='selected'&&!pickedForExport().length) || (['batch','enqueue'].includes(element.dataset.action)&&batchBlocked) || (element.dataset.action==='overview-many'&&!overviewSelected.size) || (element.dataset.action==='overview-invert'&&(artworkLoading||!artworkTotal&&!overviewAdded.size||artworkTotal-overviewSelected.size>100)) || (element.dataset.action==='overview-set'&&!source) || (element.hasAttribute('data-dimension') && settings.width===0 && settings.height===0) || (element.hasAttribute('data-needs-artworks') && artworkLoading) || (element.dataset.action==='artworks-prev' && (artworkLoading || artworkOffset===0)) || (element.dataset.action==='artworks-next' && (artworkLoading || artworkOffset+artworkPageSize()>=artworkMatched)) || ((element.hasAttribute('data-sample-artwork')||element.hasAttribute('data-sample-step'))&&artworkLoading) || (element.hasAttribute('data-sample-step')&&(artworkMatched===0||Number(element.dataset.sampleStep)<0&&sampleTargetIndex<=0||Number(element.dataset.sampleStep)>0&&sampleTargetIndex>=artworkMatched-1)) || (element.hasAttribute('data-resume') && !historyPath(state.history[Number(element.dataset.resume)]||{}));
   });
   document.querySelectorAll('[data-control]').forEach(element => { element.disabled = busyRequest; });
   updateWorkflow();
@@ -1267,14 +1317,16 @@ async function saveTemplate() {
 }
 function validateSettings() {
   const originalSize = settings.width===0 && settings.height===0;
-  for (const [key,name,max] of [['width','宽度',8192],['height','高度',8192],['quality','质量',100],['ppi','PPI',2400]]) {
+  for (const [key,name,min,max] of [['width','宽度',16,8192],['height','高度',16,8192],['quality','质量',1,100],['ppi','PPI',1,2400]]) {
     if(originalSize && (key==='width'||key==='height')) continue;
-    if (!Number.isInteger(Number(settings[key])) || Number(settings[key])<1 || Number(settings[key])>max) throw new Error(`${name}请填写 1–${max} 的整数。`);
+    const value = settings[key];
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) throw new Error(`${name}请填写 ${min}–${max} 的整数。`);
   }
   if(!originalSize && settings.width*settings.height>32000000) throw new Error('导出总像素不能超过 3200 万，请减小宽度或高度。');
   for(const key of ['scale','offset_x','offset_y'])if(!Number.isFinite(settings[key])||settings[key]!==clampPlacement(key,settings[key]))throw new Error('缩放范围为 10–300%，位置范围为 -100–100%。');
   if (!Number.isInteger(settings.brightness) || Math.abs(settings.brightness) > 30) throw new Error('印花亮度请填写 -30～30 的整数。');
   if (!Number.isFinite(settings.rotation) || settings.rotation < -180 || settings.rotation > 180) throw new Error('角度微调请填写 -180～180 度的数字。');
+  if (settings.naming && settings.naming.start !== undefined && (!Number.isInteger(settings.naming.start) || settings.naming.start < 1 || settings.naming.start > 999999)) throw new Error('起始编号请填写 1–999999 的整数。');
   if (!Number.isInteger(Number(limit)) || Number(limit)<0) throw new Error('处理上限请填写大于或等于 0 的整数。');
 }
 async function choose(kind) {
@@ -1757,11 +1809,57 @@ app.addEventListener('input',(event)=> {
   }
   if(field.id==='template-search'){templateSearch=field.value;filterTemplates();return;}
   if(field.hasAttribute('data-flat-name')){settings.flat_naming=field.value;updateWorkflow();savePreferences();namingGuard.schedulePreflight(260);return;}
-  if(field.dataset.naming) { settings.naming[field.dataset.naming]=field.type==='number'?Number(field.value):field.value; if($('#naming-example'))$('#naming-example').textContent=namingExample(); updateNamingRuleWarning(); savePreferences(); namingGuard.schedulePreflight(260); }
-  if(field.dataset.model) { const value=field.type==='number'?Number(field.value):field.value; if(field.dataset.model==='input'){if(input!==value){settings.selected_artworks=[];settings.skipped_artworks=[];settings.restored_duplicate_artworks=[];tempConflictExcluded=[];tempNameOverrides={};settings.export_scope='all';artworkSearch='';clearTimeout(artworkSearchTimer);namingGuard.reset();}input=value;} if(field.dataset.model==='output'){output=value;outputPathEdited=true;} if(field.dataset.model==='source')source=value; if(field.dataset.model==='limit'){limit=value;namingGuard.schedulePreflight(240);} }
-  if(field.dataset.model)paintPreviewStatus();
-  if(field.dataset.setting) { settings[field.dataset.setting]=field.type==='checkbox'?field.checked:(field.type==='number'||field.type==='range')?Number(field.value):field.value; if(field.dataset.setting==='brightness')$('#artwork-brightness-value').textContent=field.value; if(['engine_mode','performance_mode'].includes(field.dataset.setting))paintServiceStatus(); if(!['input_layout','input_exclude','input_recursive','exclude_junk_dirs','prefer_png_over_jpg','export_scope','engine_mode','performance_mode'].includes(field.dataset.setting))queueEditorPreview(true);paintPreviewStatus(); }
-  if(field.dataset.setting || field.dataset.model==='limit')savePreferences();
+  if(field.dataset.naming) {
+    const key=field.dataset.naming;
+    settings.naming[key]=field.type==='number'?(field.value.trim()===''?NaN:Number(field.value)):field.value;
+    if($('#naming-example'))$('#naming-example').textContent=namingExample();
+    updateNamingRuleWarning(); savePreferences(); namingGuard.schedulePreflight(260); updateWorkflow();
+    return;
+  }
+  if(field.dataset.model) {
+    const raw=field.value;
+    const value=field.type==='number'?(raw.trim()===''?0:Number(raw)):raw;
+    if(field.dataset.model==='input'){if(input!==value){settings.selected_artworks=[];settings.skipped_artworks=[];settings.restored_duplicate_artworks=[];tempConflictExcluded=[];tempNameOverrides={};settings.export_scope='all';artworkSearch='';clearTimeout(artworkSearchTimer);namingGuard.reset();}input=value;}
+    if(field.dataset.model==='output'){output=value;outputPathEdited=true;}
+    if(field.dataset.model==='source')source=value;
+    if(field.dataset.model==='limit'){
+      limit=raw.trim()===''?0:Number(raw);
+      namingGuard.schedulePreflight(240);
+      savePreferences();
+      updateWorkflow();
+      return;
+    }
+    paintPreviewStatus();
+    updateWorkflow();
+    if(field.dataset.model==='source')observeEditor();
+    return;
+  }
+  if(field.dataset.setting) {
+    const key=field.dataset.setting;
+    if(field.type==='checkbox'){
+      settings[key]=field.checked;
+    }else if(field.type==='number'||field.type==='range'){
+      const raw=field.value.trim();
+      settings[key]=raw===''?NaN:Number(raw);
+      if((key==='width'||key==='height')&&Number.isInteger(settings[key])&&settings[key]>=16&&settings[key]<=8192){
+        customSize[key]=settings[key];
+      }
+    }else{
+      settings[key]=field.value;
+    }
+    if(key==='brightness')$('#artwork-brightness-value').textContent=field.value;
+    if(['engine_mode','performance_mode'].includes(key))paintServiceStatus();
+    if(['width','height','quality','ppi','format','export_scope'].includes(key))updateAdvancedSummary();
+    const affectsPreview=!NON_PREVIEW_SETTINGS.has(key);
+    if(affectsPreview){
+      if(field.tagName!=='SELECT'&&(field.type!=='number'||Number.isFinite(settings[key])))queueEditorPreview(true);
+      paintPreviewStatus();
+    }
+    savePreferences();
+    updateWorkflow();
+    if(affectsPreview&&(field.type!=='number'||Number.isFinite(settings[key])))observeEditor();
+    return;
+  }
   updateWorkflow(); observeEditor();
 });
 app.addEventListener('change',async (event)=> {
@@ -1801,7 +1899,27 @@ app.addEventListener('change',async (event)=> {
   }
   if(field.dataset.placement){field.value=placement[field.dataset.placement];saveFinishedEdit();paintQualityFields();queueEditorPreview(false);return;}
   if(field.id==='editor-scene'){editorSceneIndex=Number(field.value);sceneEditing.closePicker();paintQualityFields();paintEditor();updateLocks();observeEditor();return;}
-  if(field.dataset.setting&&!['input_layout','input_exclude','input_recursive','exclude_junk_dirs','prefer_png_over_jpg','export_scope','engine_mode','performance_mode'].includes(field.dataset.setting))queueEditorPreview(false);
+  if(field.dataset.setting==='rotation'&&field.value.trim()===''){settings.rotation=0;field.value='0';}
+  if(field.dataset.setting&&!NON_PREVIEW_SETTINGS.has(field.dataset.setting)){
+    if(field.type!=='number'||Number.isFinite(settings[field.dataset.setting]))queueEditorPreview(false);
+  }
+  if(field.dataset.model==='limit'){
+    if(field.value.trim()===''){limit=0;field.value='0';updateWorkflow();savePreferences();}
+    else if(!Number.isInteger(Number(limit))||Number(limit)<0)notify('处理上限请填写大于或等于 0 的整数。',true);
+    return;
+  }
+  if(field.dataset.naming==='start'){
+    const value=settings.naming?.start;
+    if(!Number.isInteger(value)||value<1||value>999999)notify('起始编号请填写 1–999999 的整数。',true);
+    else savePreferences();
+    return;
+  }
+  if(['width','height','quality','ppi'].includes(field.dataset.setting)){
+    updateAdvancedSummary();
+    try{validateSettings();}catch(error){notify(error.message,true);}
+    updateLocks();
+    return;
+  }
   if(['input_recursive','exclude_junk_dirs','prefer_png_over_jpg'].includes(field.dataset.setting)){
     settings[field.dataset.setting]=field.checked;
     if(field.dataset.setting==='prefer_png_over_jpg'&&!field.checked)settings.restored_duplicate_artworks=[];
@@ -1839,7 +1957,25 @@ app.addEventListener('change',async (event)=> {
     if(!custom)settings.naming[key]=field.value;
     renderPage();savePreferences();namingGuard.schedulePreflight(100);
   }
-  if(field.hasAttribute('data-original-size')) { if(field.checked)customSize={width:settings.width,height:settings.height}; settings.width=field.checked?0:customSize.width; settings.height=field.checked?0:customSize.height; renderPage(); savePreferences(); }
+  if(field.hasAttribute('data-original-size')) {
+    if(field.checked){
+      const w=Number.isInteger(settings.width)&&settings.width>=16&&settings.width<=8192?settings.width:customSize.width;
+      const h=Number.isInteger(settings.height)&&settings.height>=16&&settings.height<=8192?settings.height:customSize.height;
+      customSize={width:w||1254,height:h||1254};
+      settings.width=0;
+      settings.height=0;
+    }else{
+      settings.width=customSize.width||1254;
+      settings.height=customSize.height||1254;
+    }
+    const widthInput=$('[data-setting="width"]'), heightInput=$('[data-setting="height"]');
+    if(widthInput)widthInput.value=String(settings.width||customSize.width);
+    if(heightInput)heightInput.value=String(settings.height||customSize.height);
+    updateAdvancedSummary();
+    updateLocks();
+    savePreferences();
+    return;
+  }
   if(field.id==='artwork-page-size'){
     const size=Number(field.value);
     if(!Number.isInteger(size)||size<1||size>100){field.value=artworkPageSize();notify('每页数量请填写 1 到 100 的整数',true);return;}
@@ -1862,18 +1998,39 @@ app.addEventListener('change',async (event)=> {
   }
   if(field.dataset.qualityField){
     const key=field.dataset.qualityField;
+    const hadFocus=document.activeElement===field;
     if(!field.reportValidity()||field.type==='number'&&field.value==='')return;
     if(!sceneEditing.write(key,field.type==='checkbox'?field.checked:Number(field.value))){
       notify('请先勾选要调整的印花，再选择其中一张预览',true);
     }else{saveFinishedEdit();queueEditorPreview(false);}
-    paintQualityFields('[data-quality-field="'+key+'"]');return;
+    if(field.type==='checkbox'||placementScope!=='all'){
+      paintQualityFields(hadFocus?'[data-quality-field="'+key+'"]':undefined);
+    }
+    return;
   }
   if(field.hasAttribute('data-quality-coord')){
     if(!field.reportValidity()||field.value==='')return;
     sceneEditing.setPoint(Number(field.dataset.qualityCoord),Number(field.value)/100);
-    paintQualityFields('[data-quality-coord="'+field.dataset.qualityCoord+'"]');return;
+    const hadFocus=document.activeElement===field;
+    const coord0=$('[data-quality-coord="0"]'), coord1=$('[data-quality-coord="1"]');
+    const markers=document.querySelectorAll('.quality-marker');
+    const activeMarker=markers.length>1&&$('[data-quality-next]')?.textContent?.includes('保存')?markers[1]:markers[0];
+    if(activeMarker&&coord0&&coord1){
+      activeMarker.style.left=`${Math.max(0,Math.min(100,Number(coord0.value)||0))}%`;
+      activeMarker.style.top=`${Math.max(0,Math.min(100,Number(coord1.value)||0))}%`;
+    }else{
+      paintQualityFields(hadFocus?'[data-quality-coord="'+field.dataset.qualityCoord+'"]':undefined);
+    }
+    return;
   }
-  if(field.dataset.setting==='export_scope'){renderPage();savePreferences();namingGuard.schedulePreflight(100);return;}
+  if(field.dataset.setting==='export_scope'){
+    document.querySelectorAll('[data-setting="export_scope"]').forEach(el=>{if(el!==field)el.value=settings.export_scope;});
+    updateAdvancedSummary();
+    updateLocks();
+    savePreferences();
+    namingGuard.schedulePreflight(100);
+    return;
+  }
   const currentOverview=field.hasAttribute('data-overview-current');
   const overviewArtwork=currentOverview?source:field.dataset.overviewArtwork;
   if(overviewArtwork){
@@ -2064,7 +2221,7 @@ async function refresh(signal) {
       if(settings.width&&settings.height)customSize={width:settings.width,height:settings.height};
       initialized=true;
     }
-    const signature=JSON.stringify(page==='queue'?state.templates.map(t=>[t.id,t.name]):[state.templates,state.history,state.cache]);
+    const signature=stateSignature();
     const previews=JSON.stringify([state.task.overview]);
     const overviewFinished=state.task.kind==='overview'&&state.task.status==='done'&&state.task.overview&&previews!==previewSignature;
     if(overviewFinished){overviewOpen=false;previewView='overview';}
@@ -2074,7 +2231,7 @@ async function refresh(signal) {
     if(!$('#page-content')||!wasConnected) { renderShell(); catalogSignature=signature; }
     else {
       renderTask();
-      const editing=editorDrag||editorRangePointer!==null||editorFlight||draggedScene||document.activeElement?.matches('input,select,summary');
+      const editing=editorDrag||editorRangePointer!==null||editorFlight||draggedScene||Boolean(document.activeElement?.matches?.('input,select,textarea,summary'));
       if(page!=='draft'&&(overviewFinished||(signature!==catalogSignature&&!editing))) { renderPage(); catalogSignature=signature; }
       else if(previews!==previewSignature&&$('#preview-content')){updatePreviewContent();updateWorkflow();}
       if(oldStatus!==state.task.status||page==='queue')updateLocks();
