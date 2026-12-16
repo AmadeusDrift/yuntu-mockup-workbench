@@ -427,12 +427,14 @@ class DirectoryScanCache:
             )
             if self.ttl_seconds > 0:
                 with self._lock:
-                    latest_gen = max(
+                    current_key_gen = self._generations.get(cache_key)
+                    min_valid_gen = max(
                         self._global_invalidate_gen,
                         self._folder_invalidate_gen.get(norm_root, 0),
-                        self._generations.get(cache_key, 0),
                     )
-                    if my_gen >= latest_gen:
+                    # Only allow write-back when this key is still tracked at the exact same
+                    # generation (eviction after 128+ other scans or any refresh/invalidate drops it).
+                    if current_key_gen == my_gen and my_gen >= min_valid_gen:
                         self._entries[cache_key] = {
                             'scanned_at': time.monotonic(),
                             'root_mtime_ns': root_mtime_ns,

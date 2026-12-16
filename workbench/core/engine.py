@@ -696,39 +696,6 @@ def _ensure_visible_artwork(artwork):
         raise ValueError('图片完全透明，印花不会出现在成品中')
 
 
-def _file_may_have_transparency(path):
-    """Fast header check for whether an artwork file can contain an alpha channel."""
-    suffix = Path(path).suffix.lower()
-    if suffix in ('.jpg', '.jpeg', '.bmp'):
-        return False
-    if suffix == '.png':
-        try:
-            with open(path, 'rb', buffering=0) as fp:
-                head = fp.read(4096)
-        except OSError:
-            return True
-        if len(head) >= 26 and head[:8] == b'\x89PNG\r\n\x1a\n' and head[12:16] == b'IHDR':
-            color_type = head[25]
-            if color_type in (4, 6):
-                return True
-            if color_type in (0, 2, 3):
-                pos = 8
-                n = len(head)
-                while pos + 12 <= n:
-                    chunk_len = int.from_bytes(head[pos:pos + 4], 'big')
-                    chunk_type = head[pos + 4:pos + 8]
-                    if chunk_type == b'tRNS':
-                        return True
-                    if chunk_type == b'IDAT':
-                        return False
-                    next_pos = pos + 12 + chunk_len
-                    if next_pos <= pos or next_pos > n:
-                        return True
-                    pos = next_pos
-                return True
-    return True
-
-
 def normalize_edge_alpha(image, *, preserve_alpha=False):
     """Strip 1px near-opaque anti-alias border on non-alpha-preserving modes without reloading from disk."""
     if preserve_alpha or min(image.size) <= 2:
@@ -1562,14 +1529,14 @@ class Renderer:
                 for sc, eligible in zip(target_scenes, rust_eligible_scenes)
             )
 
-            # Direct Rust file decode skips Pillow; auto/cover_bleed already reject 100% transparent PNGs
-            # inside render, while opaque formats (JPG/RGB-PNG) can never be blank transparent. For
-            # alpha-capable files on contain/cover/stretch, decode once via Pillow so in-memory alpha check
-            # catches blank transparent PNGs before handing the decoded RGBA pixels to Rust.
+            # Direct Rust file decode skips Pillow; auto/cover_bleed already reject 100% transparent
+            # artworks inside render. For contain/cover/stretch (regardless of file extension, e.g.
+            # a transparent PNG renamed to .jpg), decode once via Pillow to check alpha.getbbox() in
+            # memory before handing decoded RGBA pixels to Rust via from_image. Never probe the file
+            # when preloaded_image is already supplied.
             rust_direct_safe = (
                 settings['fit'] in ('auto', 'cover_bleed')
                 or not needs_plain_rust_session
-                or not _file_may_have_transparency(path)
             )
             if (preloaded_image is None and all_rust and not keep_geometry and default_hooks
                     and rust_direct_safe and self._get_rust_handle() is not None):

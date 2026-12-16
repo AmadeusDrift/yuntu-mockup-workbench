@@ -1047,6 +1047,158 @@ class ReviewP1RegressionTests(unittest.TestCase):
                 app.nas.shutdown()
                 app.close()
 
+    def test_p1_1_evicted_generation_key_after_128_dirs_drops_stale_writeback(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / 'target_dir'
+            done_sub = target / 'done_sub'
+            _save_image(target / 'old.png')
+            _save_image(done_sub / 'sub.png')
+            other_dirs = []
+            for i in range(132):
+                d = root / f'other_{i:03d}'
+                _save_image(d / 'a.png', size=(8, 8))
+                other_dirs.append(d)
+
+            cache = artwork_sources.DirectoryScanCache(ttl_seconds=30.0, max_entries=16)
+            target_norm = os.path.normcase(str(target.resolve()))
+            target_scanned = threading.Event()
+            release_target = threading.Event()
+            real_discover = artwork_sources.discover
+            target_calls = 0
+
+            def gated_discover(folder, *args, **kwargs):
+                nonlocal target_calls
+                res = real_discover(folder, *args, **kwargs)
+                if os.path.normcase(str(Path(folder).resolve())) == target_norm:
+                    target_calls += 1
+                    if target_calls == 1:
+                        target_scanned.set()
+                        release_target.wait(5.0)
+                return res
+
+            with patch.object(artwork_sources, 'discover', side_effect=gated_discover), \
+                    patch.object(artwork_sources, '_is_remote_folder', return_value=True):
+                stale_out = {}
+
+                def run_slow_target():
+                    stale_out['files'], stale_out['hit'] = cache.get_or_scan(
+                        target, engine.EXTENSIONS, recursive=True, exclude_junk_dirs=True,
+                    )
+
+                t_slow = threading.Thread(target=run_slow_target)
+                t_slow.start()
+                self.assertTrue(target_scanned.wait(3.0))
+
+                # Scan >128 distinct other directories so _generations evicts target's key.
+                for d in other_dirs:
+                    cache.get_or_scan(d, engine.EXTENSIONS, recursive=True, exclude_junk_dirs=True)
+
+                # Mutate target directory while slow scan is still blocked.
+                _save_image(target / 'fresh.png')
+                (done_sub / '运行状态.json').write_text('{"status": "已完成"}', encoding='utf-8')
+
+                # Release the slow scan -> its evicted generation must NOT write back stale data!
+                release_target.set()
+                t_slow.join(timeout=5.0)
+                self.assertFalse(t_slow.is_alive())
+                self.assertEqual(sorted(p.name for p in stale_out['files']), ['old.png', 'sub.png'])
+
+                # Next lookup must miss cache (not serve stale write-back) and see fresh state!
+                fresh_files, was_hit = cache.get_or_scan(
+                    target, engine.EXTENSIONS, recursive=True, exclude_junk_dirs=True,
+                )
+                self.assertFalse(was_hit, 'Evicted slow scan must never write back into cache')
+                self.assertEqual(sorted(p.name for p in fresh_files), ['fresh.png', 'old.png'])
+
+    def test_p1_3_renamed_jpg_blank_transparent_png_rejected_and_preloaded_zero_reopen(self):
+        import builtins
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / 'input'
+            source.mkdir()
+
+            # Build a real >64 KB 100% transparent PNG saved with a disguised `.jpg` extension!
+            w, h = 256, 256
+            raw_rgba = bytearray(w * h * 4)
+            rng = random.Random(2027)
+            rgb_noise = rng.randbytes(w * h * 3)
+            raw_rgba[0::4] = rgb_noise[0::3]
+            raw_rgba[1::4] = rgb_noise[1::3]
+            raw_rgba[2::4] = rgb_noise[2::3]
+            disguised = source / 'disguised_blank.jpg'
+            Image.frombytes('RGBA', (w, h), bytes(raw_rgba)).save(disguised, format='PNG')
+            self.assertGreater(disguised.stat().st_size, batch_preflight.HEADER_ALPHA_SCAN_MAX_BYTES)
+
+            valid = source / 'valid.png'
+            _save_image(valid, size=(120, 120), color=(30, 160, 220, 255))
+
+            app, manifest, _ = _make_service_with_template(root)
+            try:
+                # 1. Renamed .jpg transparent PNG must be intercepted in contain/cover/stretch under BOTH Rust & Python.
+                for fit_mode in ('contain', 'cover', 'stretch'):
+                    for eng_mode in ('auto', 'python'):
+                        with self.subTest(fit=fit_mode, engine_mode=eng_mode):
+                            out_dir = root / f'out_{fit_mode}_{eng_mode}'
+                            out_dir.mkdir()
+                            settings = engine.settings_checked(dict(
+                                width=0, height=0, ppi=72, quality=95, fit=fit_mode, format='jpg',
+                                engine_mode=eng_mode, input_layout='flat', input_exclude=[],
+                                naming=dict(folder='{name}', image='{scene:02}', start=1, auto_dedupe=True),
+                            ))
+                            dest, state = engine.batch(manifest, source, out_dir, settings)
+                            bad_rec = state['records'].get('disguised_blank.jpg')
+                            ok_rec = state['records'].get('valid.png')
+                            self.assertIsNotNone(bad_rec)
+                            self.assertEqual(bad_rec['status'], '失败', f'{fit_mode}/{eng_mode} allowed blank disguised jpg')
+                            self.assertIn('完全透明', bad_rec.get('error', ''))
+                            self.assertEqual(bad_rec.get('outputs', []), [])
+                            self.assertFalse((dest / 'disguised_blank').exists())
+                            self.assertIsNotNone(ok_rec)
+                            self.assertEqual(ok_rec['status'], '成功')
+                            self.assertTrue((dest / 'valid' / '01.jpg').is_file())
+
+                # 2. Passing preloaded_image on contain/cover/stretch must perform ZERO disk opens on source file!
+                preloaded = engine.load_image(valid, preserve_alpha=True)
+                try:
+                    renderer = engine.Renderer(manifest)
+                    try:
+                        real_open = builtins.open
+                        valid_norm = os.path.normcase(str(valid.resolve()))
+                        disk_opens = []
+
+                        def spy_open(file, *args, **kwargs):
+                            if isinstance(file, (str, os.PathLike)):
+                                try:
+                                    if os.path.normcase(os.path.abspath(os.fspath(file))) == valid_norm:
+                                        disk_opens.append(str(file))
+                                except OSError:
+                                    pass
+                            return real_open(file, *args, **kwargs)
+
+                        with patch.object(builtins, 'open', side_effect=spy_open):
+                            for fit_mode in ('contain', 'cover', 'stretch'):
+                                cfg = engine.settings_checked(dict(
+                                    width=0, height=0, ppi=72, quality=95, fit=fit_mode, format='png',
+                                ))
+                                rendered = list(renderer.render(valid, cfg, preloaded_image=preloaded))
+                                self.assertEqual(len(rendered), 1)
+                                for _, im in rendered:
+                                    im.close()
+                        self.assertEqual(
+                            disk_opens, [],
+                            f'Renderer.render with preloaded_image must not reopen source file: {disk_opens}',
+                        )
+                    finally:
+                        renderer.close()
+                finally:
+                    preloaded.close()
+            finally:
+                app.shutdown_pools(wait=True)
+                app.nas.shutdown()
+                app.close()
+
 
 if __name__ == '__main__':
     unittest.main()
