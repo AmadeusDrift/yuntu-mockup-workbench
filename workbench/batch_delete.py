@@ -300,7 +300,10 @@ class LocalBatchDeletion:
                 return uploaded, workbook
             if not _link(folder / 'cloud.sqlite3'):
                 with suppress(sqlite3.Error, ValueError, OSError, KeyError):
-                    uploaded = max(uploaded, len(checkpoint_links(folder, batch, cloud.api)))
+                    uploaded = max(uploaded, len(checkpoint_links(
+                        folder, batch, cloud.api,
+                        image_origins=getattr(cloud, 'image_origins', None),
+                    )))
             db_path = folder / 'spool.sqlite3'
             if _link(db_path) or not db_path.is_file():
                 return uploaded, workbook

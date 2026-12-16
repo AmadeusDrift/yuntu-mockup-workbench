@@ -154,6 +154,7 @@ class TaskQueue:
                                 cloud_folder,
                                 {'exportId': cloud_id, 'rows': job['plan']['explicit']['rows']},
                                 self.service.cloud.api,
+                                image_origins=getattr(self.service.cloud, 'image_origins', None),
                             )
                         except (ValueError, OSError, KeyError, TypeError) as exc:
                             raise ValueError(f'云图正式回执校验失败，请重新重试上传交付：{exc}') from exc

@@ -1,12 +1,23 @@
 import json
+import sqlite3
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from xml.etree import ElementTree
+from zipfile import ZipFile
 
-from cloud_export import CloudExports
+from cloud_export import (
+    DEFAULT_IMAGE_ORIGINS,
+    CloudExports,
+    _is_valid_cloud_url,
+    _parse_image_origins,
+    _validate_receipt_data,
+    assemble,
+    checkpoint_links,
+)
 import test_export_rules as fixtures
 
 
@@ -181,3 +192,201 @@ class CloudLocalTests(unittest.TestCase):
             self.assertEqual(restored.jobs[ident]['upload'], 'ready')
             self.assertEqual(restored.jobs[ident]['groupConfirmed'], [dict(confirmed=9, completeSets=3, partialSets=0)])
             self.assertTrue(Path(job['workbookPath']).is_file())
+
+
+class CloudDualTrackUrlTests(unittest.TestCase):
+    API = 'https://yuntu-workbench.gy1207981728.workers.dev'
+    IMG = 'https://img.htcerp.app'
+
+    @staticmethod
+    def _write_checkpoint(folder, batch, records):
+        with sqlite3.connect(folder / 'cloud.sqlite3') as db:
+            db.execute('CREATE TABLE checkpoint(owner TEXT, meta TEXT)')
+            db.execute('CREATE TABLE checkpoint_item(owner TEXT, itemId TEXT, data TEXT)')
+            owner = batch['owner']
+            meta = dict(ownerId=owner, clientTaskId=batch['batchId'], groupId=batch['groupId'])
+            db.execute('INSERT INTO checkpoint VALUES (?,?)', (owner, json.dumps(meta)))
+            for item_id, payload in records:
+                db.execute('INSERT INTO checkpoint_item VALUES (?,?,?)', (owner, item_id, json.dumps(payload)))
+        db.close()
+
+    def test_server_config_loads_image_origins_and_validates_entries(self):
+        from service import Service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Service(Path(tmp))
+            self.assertEqual(app.cloud.image_origins, ('https://img.htcerp.app',))
+        self.assertEqual(_parse_image_origins({}), DEFAULT_IMAGE_ORIGINS)
+        self.assertEqual(_parse_image_origins({'imageBases': []}), ())
+        self.assertEqual(
+            _parse_image_origins({'imageBases': ['https://img.htcerp.app/', 'https://cdn.htcerp.app', 'https://img.htcerp.app']}),
+            ('https://img.htcerp.app', 'https://cdn.htcerp.app'),
+        )
+        self.assertEqual(
+            _parse_image_origins({'publicImageBases': ['https://public.htcerp.app/']}),
+            ('https://public.htcerp.app',),
+        )
+        for bad in (
+            {'imageBases': 'https://img.htcerp.app'},
+            {'imageBases': ['http://img.htcerp.app']},
+            {'imageBases': ['https://img.htcerp.app/prefix']},
+            {'imageBases': ['https://img.htcerp.app?x=1']},
+            {'imageBases': ['https://user@img.htcerp.app']},
+        ):
+            with self.assertRaises(ValueError):
+                _parse_image_origins(bad)
+
+    def test_is_valid_cloud_url_dual_track_and_strict_rejections(self):
+        fid = 'abc_123-XYZ'
+        self.assertTrue(_is_valid_cloud_url(f'{self.API}/img/{fid}', fid, self.API, (self.IMG,), '001/01.jpg'))
+        self.assertTrue(_is_valid_cloud_url(f'{self.IMG}/{fid}.jpg', fid, self.API, (self.IMG,), '001/01.jpg'))
+        self.assertTrue(_is_valid_cloud_url(f'{self.IMG}/{fid}.jpg', fid, self.API, (self.IMG,), ''))
+        self.assertTrue(_is_valid_cloud_url(f'{self.IMG}/{fid}.png', fid, self.API, (self.IMG,), '001/01.PNG'))
+        self.assertTrue(_is_valid_cloud_url(f'{self.IMG}/{fid}.webp', fid, self.API, (self.IMG,), '001/01.webp'))
+        self.assertTrue(_is_valid_cloud_url(f'https://custom.img.test/{fid}.jpg', fid, self.API, ('https://custom.img.test/',), '001/01.jpg'))
+
+        invalid_cases = [
+            (f'https://evil.example/{fid}.jpg', fid, '001/01.jpg'),
+            (f'https://img.htcerp.app.evil.com/{fid}.jpg', fid, '001/01.jpg'),
+            (f'http://img.htcerp.app/{fid}.jpg', fid, '001/01.jpg'),
+            (f'{self.IMG}/other_fid.jpg', fid, '001/01.jpg'),
+            (f'{self.API}/img/other_fid', fid, '001/01.jpg'),
+            (f'{self.IMG}/{fid}.png', fid, '001/01.jpg'),
+            (f'{self.IMG}/{fid}.gif', fid, '001/01.jpg'),
+            (f'{self.IMG}/{fid}.svg', fid, '001/01.jpg'),
+            (f'{self.IMG}/{fid}.html', fid, '001/01.jpg'),
+            (f'{self.IMG}/{fid}.JPG', fid, '001/01.jpg'),
+            (f'{self.IMG}/{fid}', fid, '001/01.jpg'),
+            (f'{self.IMG}/{fid}.jpg?v=1', fid, '001/01.jpg'),
+            (f'{self.IMG}/{fid}.jpg#frag', fid, '001/01.jpg'),
+            (f'{self.IMG}/img/{fid}.jpg', fid, '001/01.jpg'),
+            (f'{self.IMG}/../{fid}.jpg', fid, '001/01.jpg'),
+            (f'{self.API}/img/{fid}?v=1', fid, '001/01.jpg'),
+            (f'{self.IMG}/../escape.jpg', '../escape', '001/01.jpg'),
+            (f'{self.IMG}/a/b.jpg', 'a/b', '001/01.jpg'),
+            (f'{self.IMG}/.jpg', '', '001/01.jpg'),
+            (f'{self.IMG}/{fid}.txt', fid, '001/01.txt'),
+        ]
+        for url, test_fid, filename in invalid_cases:
+            self.assertFalse(
+                _is_valid_cloud_url(url, test_fid, self.API, (self.IMG,), filename),
+                msg=f'Expected rejection for url={url!r} fid={test_fid!r} filename={filename!r}',
+            )
+        self.assertFalse(_is_valid_cloud_url(f'{self.IMG}/{fid}.jpg', fid, self.API, (), '001/01.jpg'))
+
+    def test_validate_receipt_and_checkpoint_links_support_legacy_new_mixed_and_reject_bad(self):
+        sha1 = '1' * 64
+        sha2 = '2' * 64
+        sha3 = '3' * 64
+        items = [
+            dict(file='sku1/01.jpg', sku='sku1', slot=1, sha256=sha1),
+            dict(file='sku1/02.jpg', sku='sku1', slot=2, sha256=sha2),
+            dict(file='sku1/03.jpg', sku='sku1', slot=3, sha256=sha3),
+        ]
+        batch = dict(
+            exportId='a' * 32,
+            batchId='batch-dual-track',
+            owner='mockup-psd',
+            groupId='mockup-carousel',
+            rows=items,
+        )
+
+        # 1) Legacy track
+        legacy_rows = [
+            dict(number=i, file=item['file'], sha256=item['sha256'], fileId=f'leg-{i}', url=f'{self.API}/img/leg-{i}')
+            for i, item in enumerate(items, 1)
+        ]
+        self.assertEqual(
+            _validate_receipt_data(items, dict(exportId=batch['exportId'], rows=legacy_rows), batch, self.API),
+            {1: f'{self.API}/img/leg-1', 2: f'{self.API}/img/leg-2', 3: f'{self.API}/img/leg-3'},
+        )
+
+        # 2) New direct track
+        new_rows = [
+            dict(number=i, file=item['file'], sha256=item['sha256'], fileId=f'new-{i}', url=f'{self.IMG}/new-{i}.jpg')
+            for i, item in enumerate(items, 1)
+        ]
+        self.assertEqual(
+            _validate_receipt_data(items, dict(exportId=batch['exportId'], rows=new_rows), batch, self.API),
+            {1: f'{self.IMG}/new-1.jpg', 2: f'{self.IMG}/new-2.jpg', 3: f'{self.IMG}/new-3.jpg'},
+        )
+
+        # 3) Mixed legacy + new direct track in one batch
+        mixed_rows = [legacy_rows[0], new_rows[1], new_rows[2]]
+        self.assertEqual(
+            _validate_receipt_data(items, dict(exportId=batch['exportId'], rows=mixed_rows), batch, self.API),
+            {1: f'{self.API}/img/leg-1', 2: f'{self.IMG}/new-2.jpg', 3: f'{self.IMG}/new-3.jpg'},
+        )
+
+        # 4) Rejections in _validate_receipt_data
+        bad_variants = [
+            dict(number=1, file=items[0]['file'], sha256=sha1, fileId='bad-1', url='https://evil.example/bad-1.jpg'),
+            dict(number=1, file=items[0]['file'], sha256=sha1, fileId='bad-1', url=f'{self.IMG}/mismatch.jpg'),
+            dict(number=1, file=items[0]['file'], sha256=sha1, fileId='bad-1', url=f'{self.IMG}/bad-1.png'),
+            dict(number=1, file=items[0]['file'], sha256=sha1, fileId='bad-1', url=f'{self.IMG}/bad-1.jpg?x=1'),
+            dict(number=1, file=items[0]['file'], sha256=sha1, fileId='bad-1', url=f'{self.IMG}/../bad-1.jpg'),
+            dict(number=1, file=items[0]['file'], sha256=sha1, fileId='../bad', url=f'{self.IMG}/../bad.jpg'),
+        ]
+        for bad_row in bad_variants:
+            bad_receipt = dict(exportId=batch['exportId'], rows=[bad_row, new_rows[1], new_rows[2]])
+            with self.assertRaises(ValueError):
+                _validate_receipt_data(items, bad_receipt, batch, self.API)
+
+        # 5) checkpoint_links accepts legacy + new direct and ignores bad URLs
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self._write_checkpoint(folder, batch, [
+                ('1', dict(id='1', status='success', relativePath=items[0]['file'], sha256=sha1, fileId='leg-1', url=f'{self.API}/img/leg-1')),
+                ('2', dict(id='2', status='success', relativePath=items[1]['file'], sha256=sha2, fileId='new-2', url=f'{self.IMG}/new-2.jpg')),
+                ('3', dict(id='3', status='success', relativePath=items[2]['file'], sha256=sha3, fileId='bad-3', url='https://evil.example/bad-3.jpg')),
+            ])
+            found = checkpoint_links(folder, batch, self.API)
+            self.assertEqual(found, {1: (sha1, f'{self.API}/img/leg-1'), 2: (sha2, f'{self.IMG}/new-2.jpg')})
+
+            for bad_fid, bad_url in (
+                ('mismatch', f'{self.IMG}/other.jpg'),
+                ('bad-ext', f'{self.IMG}/bad-ext.gif'),
+                ('../trav', f'{self.IMG}/../trav.jpg'),
+                ('bad-q', f'{self.IMG}/bad-q.jpg?token=1'),
+            ):
+                folder_bad = Path(tmp) / f'case-{abs(hash(bad_url))}'
+                folder_bad.mkdir()
+                self._write_checkpoint(folder_bad, batch, [
+                    ('1', dict(id='1', status='success', relativePath=items[0]['file'], sha256=sha1, fileId=bad_fid, url=bad_url)),
+                ])
+                self.assertEqual(checkpoint_links(folder_bad, batch, self.API), {})
+
+    def test_assemble_writes_new_direct_and_mixed_urls_to_workbook(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, source, output, settings = fixtures.make_batch(root)
+            app = fixtures.ExportRuleTests.batch_service(root)
+            with patch.object(app.cloud, 'retry_delays', (), create=True), patch.object(
+                    app.cloud, '_call', side_effect=ConnectionError('QA offline')):
+                ident = app.batch(['a'], source, output, settings, cloud={})['cloudId']
+                stop = time.monotonic() + 12
+                while app.control is not None or app.cloud.active is not None:
+                    self.assertLess(time.monotonic(), stop)
+                    time.sleep(.02)
+            private = app.cloud.root / ident
+            items = json.loads((private / 'items.json').read_bytes())
+            batch = json.loads((private / 'plan.json').read_bytes())['cloud']
+            rows = [
+                dict(
+                    number=number,
+                    file=item['file'],
+                    sha256=item['sha256'],
+                    fileId=f'mix-{number}',
+                    url=(f'{self.IMG}/mix-{number}.jpg' if number % 2 else f'{app.cloud.api}/img/mix-{number}'),
+                )
+                for number, item in enumerate(items, 1)
+            ]
+            (private / 'urls.json').write_text(json.dumps(dict(exportId=ident, rows=rows)), encoding='utf-8')
+            workbook = Path(app.cloud.jobs[ident]['workbookPath'])
+            assemble(private, batch, app.cloud.api, workbook, image_origins=app.cloud.image_origins)
+            self.assertTrue(workbook.is_file())
+            with ZipFile(workbook) as book:
+                sheet = book.read('xl/worksheets/sheet1.xml').decode('utf-8')
+            values = {''.join(c.itertext()) for c in ElementTree.fromstring(sheet).findall('.//{*}c')}
+            for row in rows:
+                self.assertIn(row['url'], values)
