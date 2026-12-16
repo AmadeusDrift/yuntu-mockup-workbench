@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -173,41 +174,41 @@ def template_slots(service):
     return {'slots': items}
 
 
-def _estimate_dimensions_and_splits(paths, settings):
-    """Fast header-only dimension inspection when rename template needs {width}/{height} or split=squares."""
+def _estimate_output_specs(paths, settings):
+    """Predict exact per-file output dimensions, split counts, and concrete extensions before planning."""
+    is_lossless = artwork_adjust.is_lossless_rename_only(settings)
     need_dims = (
         settings.get('enable_rename')
         and settings.get('rename', {}).get('mode') == 'template'
         and ('{width' in settings['rename'].get('template', '') or '{height' in settings['rename'].get('template', ''))
     )
-    need_squares = settings.get('enable_crop') and settings.get('crop_mode') == 'squares'
+    need_splits = settings.get('enable_crop') and settings.get('crop_mode') in ('squares', 'triptych')
+    need_keep_fmt = (not is_lossless) and (
+        not settings.get('enable_resize', True) or settings.get('format') == 'keep'
+    )
     dims = {}
     splits = {}
-    if not (need_dims or need_squares):
-        return dims, splits
+    formats = {}
+    if is_lossless and not need_dims:
+        return dims, splits, formats
+    if not (need_dims or need_splits or need_keep_fmt):
+        return dims, splits, formats
     for path in paths:
         rp = str(Path(path).resolve())
         try:
-            with Image.open(path) as header:
-                w, h = header.size
-                if settings.get('enable_crop') and settings.get('rotate') in (90, 270):
-                    w, h = h, w
-                if need_dims:
-                    try:
-                        tw, th = artwork_adjust._target_size((w, h), settings)
-                        dims[rp] = (tw, th)
-                    except ValueError:
-                        dims[rp] = (w, h)
-                if need_squares:
-                    side = max(1, min(w, h))
-                    long_edge = max(w, h)
-                    splits[rp] = max(1, math.ceil(long_edge / side))
+            spec = artwork_adjust.predict_output_spec(path, settings)
+            if need_dims:
+                dims[rp] = spec['output_size']
+            if need_splits:
+                splits[rp] = spec['split_count']
+            if need_keep_fmt or is_lossless:
+                formats[rp] = spec['ext']
         except (OSError, ValueError):
             if need_dims:
                 dims[rp] = (0, 0)
-            if need_squares:
-                splits[rp] = 1
-    return dims, splits
+            if need_splits:
+                splits[rp] = 3 if settings.get('crop_mode') == 'triptych' else 1
+    return dims, splits, formats
 
 
 def rename_preview(service, payload):
@@ -254,8 +255,11 @@ def rename_preview(service, payload):
             'items': [],
         }
 
-    dims, splits = _estimate_dimensions_and_splits(paths, settings)
-    plan = batch_rename.plan_batch_rename(paths, src_root, settings, dimensions_map=dims, split_counts=splits, strict_raise=False)
+    dims, splits, formats = _estimate_output_specs(paths, settings)
+    plan = batch_rename.plan_batch_rename(
+        paths, src_root, settings,
+        dimensions_map=dims, split_counts=splits, formats_map=formats, strict_raise=False,
+    )
     items = plan['items']
     if query:
         items = [
@@ -293,7 +297,10 @@ def preview(service, source, settings):
         token = uuid.uuid4().hex
         original_path = folder / (token + '_original.png')
         processed_path = folder / (token + '.png')
+        stage_path = folder / (token + '_stage.png')
         split_paths = []
+        crop_stage_url = ''
+        crop_stage_size = None
         with artwork_adjust.load_source(source) as original:
             if settings['crop_mode'] in ('triptych', 'squares') or settings.get('crop_overrides'):
                 outputs, info = artwork_adjust.process_image_outputs(original, settings, source_key=str(source))
@@ -337,10 +344,22 @@ def preview(service, source, settings):
             finally:
                 for img in outputs:
                     img.close()
+            if settings['enable_crop'] and (
+                settings['crop_mode'] in ('rect', 'circle')
+                or settings['rotate'] or settings['flip_h'] or settings['flip_v']
+            ):
+                stage_img, _ = artwork_adjust.build_crop_stage_image(original, settings)
+                try:
+                    crop_stage_size = list(stage_img.size)
+                    stage_img.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+                    stage_img.save(stage_path, format='PNG')
+                    crop_stage_url = '/media/artworks/adjust/' + stage_path.name
+                finally:
+                    stage_img.close()
             original.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
             original.save(original_path, format='PNG')
         if signature(source) != stamp:
-            for p in (original_path, processed_path, *split_paths):
+            for p in (original_path, processed_path, stage_path, *split_paths):
                 p.unlink(missing_ok=True)
             raise ValueError('印花在生成预览时发生变化，请重新生成')
         if service.control.stop.is_set():
@@ -351,6 +370,8 @@ def preview(service, source, settings):
             settings=copy.deepcopy(settings),
             url='/media/artworks/adjust/' + processed_path.name,
             original_url='/media/artworks/adjust/' + original_path.name,
+            crop_stage_url=crop_stage_url or ('/media/artworks/adjust/' + original_path.name),
+            crop_stage_size=crop_stage_size or info.get('crop_stage_size') or info.get('source_size'),
             split_urls=split_urls,
             effective_format=eff_fmt,
             format_fallback=fmt_fallback,
@@ -414,15 +435,23 @@ def _write_bytes_atomic(target, data):
         raise
 
 
-def _studio_checkpoint(dest, state, files_meta, source_root, journal=None):
-    path = dest / '运行状态.json'
+def _studio_meta_dir(service_root, dest):
+    """Store image-studio batch checkpoints outside the user output directory so mockup discovery sees every image."""
+    batch_id = hashlib.sha256(os.path.normcase(str(Path(dest).resolve())).encode('utf-8')).hexdigest()[:16]
+    return Path(service_root) / 'adjust-batches' / batch_id
+
+
+def _studio_checkpoint(meta_dir, state, files_meta, source_root, journal=None):
+    meta_dir = Path(meta_dir)
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    path = meta_dir / '运行状态.json'
     tmp = path.with_name(path.name + '.part')
     with open(tmp, 'w', encoding='utf-8') as stream:
         json.dump(state, stream, ensure_ascii=False, indent=2)
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(tmp, path)
-    csv_path = dest / '处理记录.csv'
+    csv_path = meta_dir / '处理记录.csv'
     csv_tmp = csv_path.with_name(csv_path.name + '.part')
     with open(csv_tmp, 'w', encoding='utf-8-sig', newline='') as stream:
         writer = csv.writer(stream)
@@ -460,11 +489,13 @@ def _studio_record_intact(dest, record):
     return True
 
 
-def _run_studio_batch(source, output, settings, files_with_sig, plan, *, resume=None, control=None, progress=lambda *args: None):
+def _run_studio_batch(service_root, source, output, settings, files_with_sig, plan, *,
+                      resume=None, resume_meta_dir=None, control=None, progress=lambda *args: None):
     """High-concurrency image studio batch engine supporting flat/preserve_tree, lossless rename copy, splits, and resume."""
     start = time.perf_counter()
     control = control or engine.Control()
     is_lossless = artwork_adjust.is_lossless_rename_only(settings)
+    conflict_policy = (settings.get('rename') or {}).get('conflict_policy', 'dedupe') if settings.get('enable_rename') else 'dedupe'
     cores = max(1, os.cpu_count() or 4)
     if int(settings.get('workers', 0) or 0) > 0:
         workers = int(settings['workers'])
@@ -484,18 +515,60 @@ def _run_studio_batch(source, output, settings, files_with_sig, plan, *, resume=
 
     dest = Path(resume) if resume else engine.unique_dir(output, '图片处理')
     dest.mkdir(parents=True, exist_ok=True)
-    with batch_lock(dest):
+    if resume_meta_dir is not None:
+        meta_dir = Path(resume_meta_dir)
+    elif resume and (Path(resume) / '运行状态.json').is_file():
+        meta_dir = Path(resume)
+    else:
+        meta_dir = _studio_meta_dir(service_root, dest)
+    meta_dir.mkdir(parents=True, exist_ok=True)
+
+    with batch_lock(meta_dir):
         if resume:
-            state = json.loads((dest / '运行状态.json').read_text(encoding='utf-8'))
-            replay_journal(dest, state)
+            state = json.loads((meta_dir / '运行状态.json').read_text(encoding='utf-8'))
+            replay_journal(meta_dir, state)
             if state.get('identity') != identity:
                 raise ValueError('输入文件或处理设置与原批次不同，不能继续该批次')
         else:
-            state = {'identity': identity, 'records': {}, 'schema': 'image_studio_v1'}
+            state = {'identity': identity, 'records': {}, 'schema': 'image_studio_v1', 'dest': str(dest)}
+
+        # Runtime collision ownership map (folded_rel -> owner_rel_key) prevents any silent overwrite.
+        alloc_lock = threading.Lock()
+        owner_by_output = {}
+        for owner_rel, rec in state['records'].items():
+            for out_rel in rec.get('outputs', ()):
+                owner_by_output[out_rel.casefold()] = owner_rel
+        for item in plan['items']:
+            for out_rel in item['outputs']:
+                owner_by_output.setdefault(out_rel.casefold(), item['rel_path'])
+
+        def claim_output_rel(candidate_rel, owner_rel):
+            with alloc_lock:
+                folded = candidate_rel.casefold()
+                existing_owner = owner_by_output.get(folded)
+                if existing_owner is None or existing_owner == owner_rel:
+                    owner_by_output[folded] = owner_rel
+                    return candidate_rel, False
+                if conflict_policy == 'error':
+                    raise ValueError(f'目标文件名冲突，已拦截以防覆盖：{candidate_rel}（已由 {existing_owner} 占用）')
+                p = Path(candidate_rel)
+                parent_str = '' if str(p.parent) in ('', '.') else p.parent.as_posix()
+                base_stem = p.stem
+                ext = p.suffix
+                counter = 2
+                while True:
+                    cand_stem = batch_rename._dedupe_stem(base_stem, counter, ext_len=len(ext))
+                    cand_fname = cand_stem + ext
+                    cand_rel = f'{parent_str}/{cand_fname}' if parent_str else cand_fname
+                    if cand_rel.casefold() not in owner_by_output:
+                        owner_by_output[cand_rel.casefold()] = owner_rel
+                        return cand_rel, True
+                    counter += 1
 
         state['status'] = '运行中'
         state['mode'] = 'lossless_copy' if is_lossless else 'image_process'
-        _studio_checkpoint(dest, state, files_meta, source)
+        state['dest'] = str(dest)
+        _studio_checkpoint(meta_dir, state, files_meta, source)
         progress(0, len(files_with_sig), '', '运行中', str(dest))
 
         completed = 0
@@ -511,7 +584,9 @@ def _run_studio_batch(source, output, settings, files_with_sig, plan, *, resume=
             hashes = {}
             warnings = list(planned.get('warnings', ()))
             if is_lossless:
-                rel_out = target_rels[0]
+                rel_out, renamed_dyn = claim_output_rel(target_rels[0], rel_key)
+                if renamed_dyn:
+                    warnings.append(f'防覆盖自动调整为 {Path(rel_out).name}')
                 dst_path = dest / rel_out
                 sz, dg = batch_rename.copy_file_atomic(src_path, dst_path)
                 sizes[rel_out] = sz
@@ -533,7 +608,6 @@ def _run_studio_batch(source, output, settings, files_with_sig, plan, *, resume=
                 if fmt_fallback:
                     warnings.append('含透明区域，已自动保存为 PNG')
                 actual_outputs = []
-                # Ensure output list aligns with actual produced split count
                 if len(images) == len(target_rels):
                     out_rels = target_rels
                 else:
@@ -547,11 +621,13 @@ def _run_studio_batch(source, output, settings, files_with_sig, plan, *, resume=
                         fname = f'{base_stem}-{idx_p:0{pad_w}d}{ext}' if len(images) > 1 else f'{base_stem}{ext}'
                         out_rels.append(f'{parent_str}/{fname}' if parent_str else fname)
                 for img, rel_out in zip(images, out_rels):
-                    # Adjust suffix if format_fallback changed .jpg -> .png
                     out_p = Path(rel_out)
                     desired_ext = '.' + eff_fmt
                     if out_p.suffix.lower() != desired_ext and not (desired_ext == '.jpg' and out_p.suffix.lower() == '.jpeg'):
                         rel_out = out_p.with_suffix(desired_ext).as_posix()
+                    rel_out, renamed_dyn = claim_output_rel(rel_out, rel_key)
+                    if renamed_dyn:
+                        warnings.append(f'防覆盖自动调整为 {Path(rel_out).name}')
                     data, eff_q, exceeded = encode_image_bytes(
                         img, eff_fmt,
                         quality=settings['quality'],
@@ -577,7 +653,7 @@ def _run_studio_batch(source, output, settings, files_with_sig, plan, *, resume=
                 for img in images:
                     img.close()
 
-        journal_path = dest / '批次进度追加.jsonl'
+        journal_path = meta_dir / '批次进度追加.jsonl'
         try:
             with open(journal_path, 'a+', encoding='utf-8', newline='\n') as journal, \
                  ThreadPoolExecutor(max_workers=workers, thread_name_prefix='img-studio') as pool:
@@ -624,11 +700,11 @@ def _run_studio_batch(source, output, settings, files_with_sig, plan, *, resume=
             state['status'] = '处理中断' if failed_exc else ('已停止' if control.stop.is_set() else '已完成')
             state['last_run_seconds'] = round(time.perf_counter() - start, 3)
             with open(journal_path, 'a+', encoding='utf-8', newline='\n') as journal:
-                _studio_checkpoint(dest, state, files_meta, source, journal=journal)
-    return dest, state
+                _studio_checkpoint(meta_dir, state, files_meta, source, journal=journal)
+    return dest, state, meta_dir
 
 
-def batch(service, input_folder, output_folder, settings, limit=0, resume=None):
+def batch(service, input_folder, output_folder, settings, limit=0, resume=None, *, resume_meta_dir=None):
     settings = artwork_adjust.settings_checked(settings)
     limit = _limit(limit)
     source = Path(input_folder).resolve()
@@ -645,17 +721,24 @@ def batch(service, input_folder, output_folder, settings, limit=0, resume=None):
     selected = images[:limit] if limit else images
     files = [(path, *signature(path)) for path in selected]
 
+    resume_state_file = None
+    if resume_meta_dir is not None and (Path(resume_meta_dir) / '运行状态.json').is_file():
+        resume_state_file = Path(resume_meta_dir) / '运行状态.json'
+    elif resume is not None and (Path(resume) / '运行状态.json').is_file():
+        resume_state_file = Path(resume) / '运行状态.json'
+
     use_legacy = _use_legacy_batch_engine(settings) and (
-        resume is None or not (Path(resume) / '运行状态.json').is_file()
-        or json.loads((Path(resume) / '运行状态.json').read_text(encoding='utf-8')).get('schema') != 'image_studio_v1'
+        resume_state_file is None
+        or json.loads(resume_state_file.read_text(encoding='utf-8')).get('schema') != 'image_studio_v1'
     )
     if use_legacy:
         plan_outputs(files, 1, settings, engine.safe_name, source_root=source)
         rename_plan = None
     else:
-        dims, splits = _estimate_dimensions_and_splits(selected, settings)
+        dims, splits, formats = _estimate_output_specs(selected, settings)
         rename_plan = batch_rename.plan_batch_rename(
-            files, source, settings, dimensions_map=dims, split_counts=splits, strict_raise=True
+            files, source, settings,
+            dimensions_map=dims, split_counts=splits, formats_map=formats, strict_raise=True,
         )
 
     with service.lock:
@@ -669,7 +752,7 @@ def batch(service, input_folder, output_folder, settings, limit=0, resume=None):
         created_at = time.strftime('%Y-%m-%d %H:%M:%S')
         batch_title = '印花调整' if use_legacy else '图片处理'
 
-        def remember_history(dest, status, records):
+        def remember_history(dest, status, records, meta_dir=None):
             entry = dict(
                 path=str(dest), name=batch_title, kind='adjust_batch', template_ids=[],
                 template_names=[], status=status, created_at=created_at, settings=settings,
@@ -678,16 +761,20 @@ def batch(service, input_folder, output_folder, settings, limit=0, resume=None):
                     'failed': sum(record['status'] == '失败' for record in records.values()),
                 },
             )
+            if meta_dir is not None:
+                entry['meta_dir'] = str(meta_dir)
             with service.lock:
                 previous = next((item for item in service.history if item['path'] == str(dest)), None)
                 if previous:
                     entry['created_at'] = previous.get('created_at', created_at)
+                    if meta_dir is None and previous.get('meta_dir'):
+                        entry['meta_dir'] = previous['meta_dir']
                 service.history = [entry] + [item for item in service.history if item['path'] != str(dest)]
                 service.save('history.json', service.history)
 
         def progress(n, total, name, status, dest):
             if n == 0 and not name:
-                remember_history(dest, '运行中', {})
+                remember_history(dest, '运行中', {}, meta_dir=(None if use_legacy else _studio_meta_dir(service.root, dest)))
                 service.update(results=[str(dest)])
             service.update(progress=n, total=total, message=f'{batch_title} · {name} · {status}')
 
@@ -697,12 +784,13 @@ def batch(service, input_folder, output_folder, settings, limit=0, resume=None):
                 manifest, source, output, settings, limit=limit,
                 resume=resume, control=service.control, progress=progress,
             )
+            meta_dir = None
         else:
-            dest, state = _run_studio_batch(
-                source, output, settings, files, rename_plan,
-                resume=resume, control=service.control, progress=progress,
+            dest, state, meta_dir = _run_studio_batch(
+                service.root, source, output, settings, files, rename_plan,
+                resume=resume, resume_meta_dir=resume_meta_dir, control=service.control, progress=progress,
             )
-        remember_history(dest, state['status'], state['records'])
+        remember_history(dest, state['status'], state['records'], meta_dir=meta_dir)
         service.update(results=[str(dest)])
 
     return service.start('adjust_batch', work)
@@ -713,10 +801,15 @@ def resume(service, path):
                   and item.get('kind') == 'adjust_batch'), None)
     if not entry:
         raise ValueError('这个印花调整批次不在本机记录中')
-    state = json.loads((Path(path) / '运行状态.json').read_text(encoding='utf-8'))
+    meta_dir = entry.get('meta_dir')
+    state_file = (Path(meta_dir) / '运行状态.json') if meta_dir else (Path(path) / '运行状态.json')
+    if not state_file.is_file() and (Path(path) / '运行状态.json').is_file():
+        state_file = Path(path) / '运行状态.json'
+        meta_dir = None
+    state = json.loads(state_file.read_text(encoding='utf-8'))
     identity = state['identity']
     return batch(service, identity['input'], entry['output'], identity['settings'],
-                 limit=len(identity['files']), resume=path)
+                 limit=len(identity['files']), resume=path, resume_meta_dir=meta_dir)
 
 
 def export_single(service, source, output_folder, settings):
@@ -736,9 +829,10 @@ def export_single(service, source, output_folder, settings):
         planned = plan_outputs(files, 1, settings, engine.safe_name, source_root=source.parent)
         planned_names = [planned[source.name]['files'][0]]
     else:
-        dims, splits = _estimate_dimensions_and_splits([source], settings)
+        dims, splits, formats = _estimate_output_specs([source], settings)
         plan = batch_rename.plan_batch_rename(
-            [source], source.parent, settings, dimensions_map=dims, split_counts=splits, strict_raise=True
+            [source], source.parent, settings,
+            dimensions_map=dims, split_counts=splits, formats_map=formats, strict_raise=True,
         )
         planned_names = [Path(rel).name for rel in plan['items'][0]['outputs']]
 

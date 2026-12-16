@@ -814,6 +814,8 @@ export function createArtworkAdjust({request, choose, notify, refresh, state, co
     }
     const srcKey = currentOverrideKey();
     const hasOverride = Boolean(pref.settings.crop_overrides?.[srcKey]);
+    const stageUrl = preview.crop_stage_url || preview.original_url;
+    const [sw, sh] = preview.crop_stage_size || preview.source_size || [1, 1];
     let overlayHtml = '';
     if (s.crop_mode === 'rect') {
       const r = currentRect();
@@ -824,7 +826,6 @@ export function createArtworkAdjust({request, choose, notify, refresh, state, co
       </div>`;
     } else {
       const c = currentCircle();
-      const [sw, sh] = preview.source_size || [1, 1];
       const minSide = Math.min(sw, sh);
       const diamW = (minSide * c.r / sw) * 100;
       const diamH = (minSide * c.r / sh) * 100;
@@ -836,9 +837,10 @@ export function createArtworkAdjust({request, choose, notify, refresh, state, co
         </div>
       </div>`;
     }
+    const stageAr = (sw / Math.max(1, sh)).toFixed(6);
     return `<div class="adjust-stage-box">
-      <div class="adjust-interactive-wrap" data-interactive-wrap>
-        <img src="${esc(preview.original_url)}" alt="原始图片（可拖动裁切框）" draggable="false">
+      <div class="adjust-interactive-wrap" data-interactive-wrap style="--stage-ar:${stageAr}">
+        <img src="${esc(stageUrl)}" alt="裁切参考底图（可拖动裁切框）" draggable="false">
         ${overlayHtml}
       </div>
     </div>
@@ -883,7 +885,7 @@ export function createArtworkAdjust({request, choose, notify, refresh, state, co
     } else {
       const pair = sz => `${sz[0]} × ${sz[1]} px`;
       const interactiveSig = s.enable_crop && (s.crop_mode === 'rect' || s.crop_mode === 'circle')
-        ? JSON.stringify([s.crop_mode, currentRect(), currentCircle(), Boolean(s.crop_overrides?.[currentOverrideKey()])])
+        ? JSON.stringify([s.crop_mode, currentRect(), currentCircle(), Boolean(s.crop_overrides?.[currentOverrideKey()]), preview.crop_stage_url, preview.crop_stage_size])
         : 'static';
       const sig = JSON.stringify([preview.url, preview.split_urls, background, stale, interactiveSig]);
       if (container.dataset.signature !== sig) {
@@ -898,11 +900,17 @@ export function createArtworkAdjust({request, choose, notify, refresh, state, co
         const outCaption = preview.split_count > 1
           ? `处理后（已切分 ${preview.split_count} 张） <small>单张 ${pair(preview.output_size)}</small>`
           : `处理后 <small>${pair(preview.output_size)}</small>`;
+        const interactive = s.enable_crop && (s.crop_mode === 'rect' || s.crop_mode === 'circle');
+        const stageSz = preview.crop_stage_size || preview.source_size;
+        const transformed = interactive && (preview.settings?.rotate || preview.settings?.flip_h || preview.settings?.flip_v || (stageSz[0] !== preview.source_size[0] || stageSz[1] !== preview.source_size[1]));
+        const leftCaption = transformed
+          ? `裁切底图（已应用旋转/裁边） <small>${pair(stageSz)}</small>`
+          : `原图 <small>${pair(preview.source_size)}</small>`;
         container.innerHTML = `<p class="adjust-preview-status ${stale ? 'stale' : ''}" role="status">${stale ? '参数已改变，点击右上角「更新预览」查看最新效果' : '预览与当前参数一致'}</p>
           ${warnBanner}
           <div class="adjust-comparison preview-grid" data-background="${background}">
             <figure>
-              <figcaption>原图 <small>${pair(preview.source_size)}</small></figcaption>
+              <figcaption>${leftCaption}</figcaption>
               ${renderInteractiveSourceStage(pair)}
             </figure>
             <figure>
@@ -1169,7 +1177,7 @@ export function createArtworkAdjust({request, choose, notify, refresh, state, co
       box.style.height = `${(nextRect.h * 100).toFixed(2)}%`;
     } else {
       let {cx, cy, r} = startVal;
-      const [sw, sh] = preview?.source_size || [1, 1];
+      const [sw, sh] = preview?.crop_stage_size || preview?.source_size || [1, 1];
       const minSide = Math.min(sw, sh);
       if (mode === 'move') {
         const halfW = (minSide * r) / (2 * sw);

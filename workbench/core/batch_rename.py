@@ -115,7 +115,8 @@ def sanitize_stem(stem, fallback='image', *, max_len=100, ext_len=4):
         cleaned = fallback
         warnings.append('文件名清洗后为空，已回退为默认名称')
     if _RESERVED_DEVICE_RE.match(cleaned):
-        cleaned = cleaned + '_file'
+        head, dot, tail = cleaned.partition('.')
+        cleaned = f'{head}_file{dot}{tail}' if dot else f'{cleaned}_file'
         warnings.append('命中 Windows 保留文件名，已自动追加 _file')
     limit = max(12, max_len - ext_len)
     if len(cleaned) > limit:
@@ -127,9 +128,11 @@ def sanitize_stem(stem, fallback='image', *, max_len=100, ext_len=4):
     return cleaned, warnings
 
 
-def _format_extension(fmt, source_path, *, needs_alpha=False):
+def _format_extension(fmt, source_path, *, needs_alpha=False, is_lossless=False):
+    ext = Path(source_path).suffix.lower()
+    if is_lossless:
+        return ext or '.png'
     if fmt == 'keep':
-        ext = Path(source_path).suffix.lower()
         if needs_alpha and ext in ('.jpg', '.jpeg', '.bmp'):
             return '.png'
         if ext in ('.png', '.jpg', '.jpeg', '.webp'):
@@ -170,7 +173,7 @@ def _dedupe_stem(stem, counter, *, max_len=100, ext_len=4):
     return head + tail
 
 
-def plan_batch_rename(files, source_root, settings, *, dimensions_map=None, split_counts=None, strict_raise=False):
+def plan_batch_rename(files, source_root, settings, *, dimensions_map=None, split_counts=None, formats_map=None, strict_raise=False):
     """Plan deterministic output paths for flat or preserve_tree layouts.
 
     Parameters
@@ -209,15 +212,20 @@ def plan_batch_rename(files, source_root, settings, *, dimensions_map=None, spli
     trim = settings.get('trim', 'none') if enable_crop else 'none'
     padding = int(settings.get('padding', 0) or 0) if enable_crop else 0
     fmt = settings.get('format', 'png') if enable_resize else 'keep'
+    size_mode = settings.get('size_mode', 'original') if enable_resize else 'original'
+    fit_mode = settings.get('fit', 'contain')
+    artwork_scale = int(settings.get('artwork_scale', 100) or 100)
     needs_alpha = (
         crop_mode == 'circle'
         or trim in ('cutout', 'black_cutout')
         or padding > 0
+        or (enable_resize and size_mode == 'artwork_scale' and artwork_scale < 100)
     )
     is_lossless = artwork_adjust.is_lossless_rename_only(settings)
 
     dims = dimensions_map or {}
     splits = split_counts or {}
+    fmts = formats_map or {}
 
     # Pass 1: build intended target paths per input file (expanding split outputs).
     raw_entries = []
@@ -236,7 +244,12 @@ def plan_batch_rename(files, source_root, settings, *, dimensions_map=None, spli
                 rel_dir = rel_parent.as_posix()
 
         w, h = dims.get(resolved_str, (0, 0))
-        ext = _format_extension(fmt, path, needs_alpha=needs_alpha)
+        if resolved_str in fmts:
+            ext = fmts[resolved_str]
+            if not ext.startswith('.'):
+                ext = '.' + ext
+        else:
+            ext = _format_extension(fmt, path, needs_alpha=needs_alpha, is_lossless=is_lossless)
         if enable_rename:
             raw_stem = _apply_rename_stem(path, idx, cfg, rules, width=w, height=h, seq_info=seq_info)
         else:

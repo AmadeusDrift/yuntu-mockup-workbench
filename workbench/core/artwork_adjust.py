@@ -704,7 +704,8 @@ def _apply_resize_and_sharpen(image, settings):
                 fmt_for_canvas = settings['format'] if settings['format'] in ('png', 'jpg') else 'png'
                 resized = resize_canvas(current, target, fit=fit, format=fmt_for_canvas, resample=Image.Resampling.LANCZOS)
                 if fit == 'contain' and fmt_for_canvas != 'jpg':
-                    produced_alpha = True
+                    if current.width / current.height != target[0] / target[1]:
+                        produced_alpha = True
                 if current is not image:
                     current.close()
                 current = resized
@@ -718,6 +719,185 @@ def _apply_resize_and_sharpen(image, settings):
     if current is image:
         current = image.copy()
     return current, produced_alpha
+
+
+def build_crop_stage_image(image, settings):
+    """Return RGBA image after EXIF transpose, rotate/flip, and auto-trim (interactive crop coordinate frame)."""
+    settings = settings_checked(settings)
+    checked_size(image.size, '原图')
+    current = ImageOps.exif_transpose(image).convert('RGBA')
+    produced_alpha = False
+    try:
+        if settings['enable_crop']:
+            if settings['rotate'] or settings['flip_h'] or settings['flip_v']:
+                turned = _apply_rotate_flip(current, settings)
+                if turned is not current:
+                    current.close()
+                    current = turned
+            with current.getchannel('A') as alpha:
+                bounds = alpha.getbbox()
+            if bounds is None:
+                raise ValueError('印花图片完全透明，没有可处理的内容')
+            trim = settings['trim']
+            if trim == 'transparent':
+                cropped = current.crop(bounds)
+            elif trim == 'white':
+                cropped = _trim_white_margins(current, threshold=max(230, min(252, settings['white_threshold'] + 15)))
+            elif trim == 'cutout':
+                cropped = _remove_white_background(current, threshold=settings['white_threshold'])
+                produced_alpha = True
+            elif trim == 'black_cutout':
+                cropped = _remove_black_background(current)
+                produced_alpha = True
+            else:
+                cropped = current
+            if cropped is not current:
+                current.close()
+                current = cropped
+        result, current = current, None
+        return result, produced_alpha
+    finally:
+        if current is not None:
+            current.close()
+
+
+def _predict_rect_size(stage_size, settings, source_key=None):
+    w, h = stage_size
+    override = _find_override(settings, source_key)
+    rect = override if (override and 'w' in override and 'h' in override) else settings.get('crop_rect')
+    if rect is not None:
+        x0 = max(0, min(w - 1, round(rect['x'] * w)))
+        y0 = max(0, min(h - 1, round(rect['y'] * h)))
+        cw = max(1, min(w - x0, round(rect['w'] * w)))
+        ch = max(1, min(h - y0, round(rect['h'] * h)))
+        return cw, ch
+    aspect_key = settings.get('crop_aspect', 'free')
+    if aspect_key == 'free':
+        return w, h
+    if aspect_key == 'custom':
+        ar = float(settings.get('crop_aspect_w', 1)) / max(1e-6, float(settings.get('crop_aspect_h', 1)))
+    else:
+        aw, ah = ASPECT_RATIOS[aspect_key]
+        ar = aw / ah
+    if w / h > ar:
+        return max(1, min(w, round(h * ar))), h
+    return w, max(1, min(h, round(w / ar)))
+
+
+def _predict_circle_size(stage_size, settings, source_key=None):
+    w, h = stage_size
+    override = _find_override(settings, source_key)
+    circle = override if (override and 'cx' in override and 'cy' in override) else settings.get('circle_center')
+    max_diam = min(w, h)
+    r_frac = max(0.1, min(1.0, float(circle.get('r', 1.0)))) if circle else 1.0
+    diam = max(2, min(max_diam, round(max_diam * r_frac)))
+    return diam, diam
+
+
+def _predict_triptych_panel_size(size, settings):
+    w, h = size
+    if w < 3:
+        return max(1, w), h
+    if settings.get('enable_resize', True) and settings.get('size_mode') == 'box':
+        tw = _pixels(settings['width'], settings)
+        th = _pixels(settings['height'], settings)
+        desired_ar = (3.0 * tw) / max(1.0, float(th))
+        if w / h > desired_ar:
+            cw = max(3, min(w, round(h * desired_ar)))
+            ch = h
+        else:
+            cw = w
+            ch = max(1, min(h, round(w / desired_ar)))
+        cw = (cw // 3) * 3
+        return max(1, cw // 3), ch
+    cw = (w // 3) * 3
+    return max(1, cw // 3), h
+
+
+def predict_output_spec(source_path, settings):
+    """Predict exact (output_size, split_count, ext) matching process_file_outputs without full encode."""
+    settings = settings_checked(settings)
+    path = Path(source_path)
+    orig_ext = path.suffix.lower() or '.png'
+
+    if is_lossless_rename_only(settings):
+        with Image.open(path) as hdr:
+            w, h = hdr.size
+            exif = hdr.getexif()
+            if exif and exif.get(274) in (5, 6, 7, 8):
+                w, h = h, w
+        return {'output_size': (w, h), 'split_count': 1, 'ext': orig_ext}
+
+    enable_crop = settings['enable_crop']
+    trim = settings['trim'] if enable_crop else 'none'
+    need_pixel_stage = enable_crop and trim != 'none'
+    produced_alpha = False
+    stage_has_alpha = False
+
+    if need_pixel_stage:
+        with load_source(path) as img:
+            stage_img, stage_alpha_prod = build_crop_stage_image(img, settings)
+            try:
+                stage_w, stage_h = stage_img.size
+                produced_alpha |= stage_alpha_prod
+                if settings['format'] == 'keep' and orig_ext in ('.jpg', '.jpeg', '.bmp'):
+                    stage_has_alpha = stage_img.getchannel('A').getextrema()[0] < 255
+            finally:
+                stage_img.close()
+    else:
+        with Image.open(path) as hdr:
+            stage_w, stage_h = hdr.size
+            exif = hdr.getexif()
+            if exif and exif.get(274) in (5, 6, 7, 8):
+                stage_w, stage_h = stage_h, stage_w
+            if enable_crop and settings['rotate'] in (90, 270):
+                stage_w, stage_h = stage_h, stage_w
+
+    cur_w, cur_h = stage_w, stage_h
+    split_count = 1
+    if enable_crop:
+        crop_mode = settings['crop_mode']
+        if crop_mode == 'rect':
+            cur_w, cur_h = _predict_rect_size((cur_w, cur_h), settings, source_key=str(path))
+        elif crop_mode == 'circle':
+            cur_w, cur_h = _predict_circle_size((cur_w, cur_h), settings, source_key=str(path))
+            produced_alpha = True
+        padding = settings['padding']
+        if padding:
+            cur_w += padding * 2
+            cur_h += padding * 2
+            produced_alpha = True
+        if crop_mode == 'triptych':
+            cur_w, cur_h = _predict_triptych_panel_size((cur_w, cur_h), settings)
+            split_count = 3
+        elif crop_mode == 'squares':
+            side = max(1, min(cur_w, cur_h))
+            long_edge = max(cur_w, cur_h)
+            split_count = 1 if cur_w == cur_h else max(1, math.ceil(long_edge / side))
+            cur_w, cur_h = side, side
+
+    out_w, out_h = cur_w, cur_h
+    if settings['enable_resize']:
+        mode = settings['size_mode']
+        if mode == 'artwork_scale':
+            if settings['artwork_scale'] < 100:
+                produced_alpha = True
+        else:
+            out_w, out_h = _target_size((cur_w, cur_h), settings)
+            if (out_w, out_h) != (cur_w, cur_h):
+                fit = settings['fit'] if mode == 'box' else 'stretch'
+                fmt_for_canvas = settings['format'] if settings['format'] in ('png', 'jpg') else 'png'
+                if fit == 'contain' and fmt_for_canvas != 'jpg' and (cur_w / cur_h != out_w / out_h):
+                    produced_alpha = True
+
+    eff_fmt, _ = resolve_output_format(
+        settings, path, produced_alpha=(produced_alpha or stage_has_alpha)
+    )
+    if settings['format'] == 'keep' and eff_fmt == 'jpg' and orig_ext == '.jpeg':
+        ext = '.jpeg'
+    else:
+        ext = '.' + eff_fmt
+    return {'output_size': (out_w, out_h), 'split_count': split_count, 'ext': ext}
 
 
 def process_image_outputs(image, settings, *, source_key=None):
@@ -734,6 +914,7 @@ def process_image_outputs(image, settings, *, source_key=None):
     outputs = []
     try:
         info['source_size'] = list(current.size)
+        info['crop_stage_size'] = list(current.size)
         if settings['enable_crop']:
             # 1. Rotation & flip
             if settings['rotate'] or settings['flip_h'] or settings['flip_v']:
@@ -763,6 +944,8 @@ def process_image_outputs(image, settings, *, source_key=None):
             if cropped is not current:
                 current.close()
                 current = cropped
+
+            info['crop_stage_size'] = list(current.size)
 
             # 3. Interactive / aspect / circle / split crop
             crop_mode = settings['crop_mode']

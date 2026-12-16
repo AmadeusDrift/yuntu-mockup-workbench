@@ -136,6 +136,55 @@ def calibrate_bottom_hook(hook_bitmap, hook_origin, product_bitmap=None, product
     }
 
 
+def _classify_hook_mask(mask, layer):
+    """Distinguish a local hook-attached pixel mask (moves with hook) from a broad scene foreground mask."""
+    arr = np.asarray(mask)
+    bg_val = int(np.median([arr[0, 0], arr[0, -1], arr[-1, 0], arr[-1, -1]]))
+    if bg_val < 128:
+        # Dark-background reveal mask is inherently local to the hook pixels.
+        return 'local', bg_val
+    bbox = None
+    layer_mask = getattr(layer, 'mask', None)
+    if layer_mask is not None and getattr(layer_mask, 'bbox', None):
+        bbox = layer_mask.bbox
+    if bbox is None:
+        diff = arr != bg_val
+        if not diff.any():
+            return 'local', bg_val
+        ys = np.flatnonzero(diff.any(axis=1))
+        xs = np.flatnonzero(diff.any(axis=0))
+        bbox = (int(xs[0]), int(ys[0]), int(xs[-1]) + 1, int(ys[-1]) + 1)
+    mw = max(0, bbox[2] - bbox[0])
+    mh = max(0, bbox[3] - bbox[1])
+    lw = max(1, int(getattr(layer, 'width', 0) or 1))
+    lh = max(1, int(getattr(layer, 'height', 0) or 1))
+    if mw <= max(lw * 2.0, 64) and mh <= max(lh * 2.0, 64):
+        return 'local', bg_val
+    return 'scene', bg_val
+
+
+def _shift_mask(mask, dx, dy, *, fill=0):
+    """Translate an 'L' channel mask by (dx, dy) pixels, filling uncovered border with `fill`."""
+    dx, dy = int(dx), int(dy)
+    if dx == 0 and dy == 0:
+        return mask
+    w, h = mask.size
+    shifted = Image.new('L', (w, h), int(fill))
+    sx0 = max(0, -dx)
+    sy0 = max(0, -dy)
+    dx0 = max(0, dx)
+    dy0 = max(0, dy)
+    cw = min(w - sx0, w - dx0)
+    ch = min(h - sy0, h - dy0)
+    if cw > 0 and ch > 0:
+        crop = mask.crop((sx0, sy0, sx0 + cw, sy0 + ch))
+        try:
+            shifted.paste(crop, (dx0, dy0))
+        finally:
+            crop.close()
+    return shifted
+
+
 def compile_bottom_hook(compiler, layer, size, label, binding, blend_if=None, *, with_original=False):
     if binding is None or blend_if:
         return None
@@ -144,6 +193,27 @@ def compile_bottom_hook(compiler, layer, size, label, binding, blend_if=None, *,
         return None
     bitmap = bitmap.convert('RGBA')
     product, placement = binding
+    original_mask = compiler.mask(layer, size, label, include_vector=False)
+    mask_mode = None
+    mask_bg = 0
+    cal_bitmap = bitmap
+    if original_mask is not None:
+        mask_mode, mask_bg = _classify_hook_mask(original_mask, layer)
+        if mask_mode == 'local':
+            # Calibrate against the masked visible pixels of the hook.
+            local_canvas = Image.new('RGBA', size)
+            _composite_offset(local_canvas, bitmap, (layer.left, layer.top))
+            local_canvas.putalpha(ImageChops.multiply(local_canvas.getchannel('A'), original_mask))
+            x0, y0 = int(layer.left), int(layer.top)
+            bw, bh = bitmap.size
+            cx0, cy0 = max(0, x0), max(0, y0)
+            cx1, cy1 = min(size[0], x0 + bw), min(size[1], y0 + bh)
+            if cx1 > cx0 and cy1 > cy0:
+                cal_bitmap = Image.new('RGBA', (bw, bh))
+                sub = local_canvas.crop((cx0, cy0, cx1, cy1))
+                cal_bitmap.paste(sub, (cx0 - x0, cy0 - y0))
+                sub.close()
+            local_canvas.close()
     prod_img = None
     prod_origin = (0, 0)
     try:
@@ -152,10 +222,12 @@ def compile_bottom_hook(compiler, layer, size, label, binding, blend_if=None, *,
     except Exception:
         prod_img = None
     calibration = calibrate_bottom_hook(
-        bitmap, (layer.left, layer.top),
+        cal_bitmap, (layer.left, layer.top),
         product_bitmap=prod_img, product_origin=prod_origin,
         product_quad=placement.get('quad'),
     )
+    if cal_bitmap is not bitmap:
+        cal_bitmap.close()
     if prod_img is not None:
         prod_img.close()
     if calibration is None:
@@ -172,7 +244,6 @@ def compile_bottom_hook(compiler, layer, size, label, binding, blend_if=None, *,
         'calibration': calibration,
         'product': dict(placement),
     }
-    original_mask = compiler.mask(layer, size, label, include_vector=False)
     fixed = None
     if original_mask is not None or with_original:
         fixed = Image.new('RGBA', size)
@@ -180,6 +251,8 @@ def compile_bottom_hook(compiler, layer, size, label, binding, blend_if=None, *,
     if original_mask is not None:
         fixed.putalpha(ImageChops.multiply(fixed.getchannel('A'), original_mask))
         op['hook_mask'] = compiler.asset(original_mask)
+        op['hook_mask_mode'] = mask_mode
+        op['hook_mask_bg'] = mask_bg
         if not with_original:
             op['fixed_asset'] = compiler.asset(fixed)
     product_mask = compiler.mask(product, size, product.name)
@@ -360,5 +433,17 @@ def render_bottom_hook(renderer, op, size, artwork, context, settings, prepared)
     new_x, new_y = compute_hook_position(target_x, target_bottom_y, target_top_y, cal)
     _composite_offset(canvas, bitmap, (new_x, new_y))
     if op.get('hook_mask'):
-        canvas.putalpha(ImageChops.multiply(canvas.getchannel('A'), renderer.assets[op['hook_mask']]))
+        hmask = renderer.assets[op['hook_mask']]
+        shifted_mask = None
+        if op.get('hook_mask_mode', 'local') == 'local':
+            dx = int(round(new_x - op['origin'][0]))
+            dy = int(round(new_y - op['origin'][1]))
+            if dx != 0 or dy != 0:
+                shifted_mask = _shift_mask(hmask, dx, dy, fill=int(op.get('hook_mask_bg', 0)))
+                hmask = shifted_mask
+        try:
+            canvas.putalpha(ImageChops.multiply(canvas.getchannel('A'), hmask))
+        finally:
+            if shifted_mask is not None:
+                shifted_mask.close()
     return canvas

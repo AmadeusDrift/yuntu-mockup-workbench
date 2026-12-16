@@ -495,5 +495,276 @@ class PlanBPodFeaturesTests(unittest.TestCase):
         self.assertAlmostEqual(op_scaled['calibration']['overlap'], cal['overlap'] * 0.5, places=3)
 
 
+class P1AuditRegressionTests(unittest.TestCase):
+    """Targeted regression tests for all 4 P1 defects found in independent audit."""
+
+    def test_p1_1_keep_format_alpha_collision_and_artwork_scale_no_overwrite(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / 'in'
+            src.mkdir()
+            Image.new('RGB', (100, 200), (220, 40, 40)).save(src / 'hero.jpg', format='JPEG')
+            Image.new('RGBA', (100, 200), (40, 80, 220, 255)).save(src / 'hero.png', format='PNG')
+            app = Service(root / 'data')
+            try:
+                for mode_cfg in (
+                    {'size_mode': 'box', 'width': 100, 'height': 100, 'fit': 'contain'},
+                    {'size_mode': 'artwork_scale', 'artwork_scale': 60},
+                ):
+                    with self.subTest(mode_cfg=mode_cfg):
+                        # Strict mode rejects before creating files
+                        s_err = {
+                            'enable_crop': False, 'enable_resize': True, 'enable_rename': True,
+                            'format': 'keep', 'output_layout': 'flat',
+                            'rename': {'mode': 'keep', 'conflict_policy': 'error'},
+                            **mode_cfg,
+                        }
+                        rp = artwork_adjust_service.rename_preview(app, {'input': str(src), 'settings': s_err})
+                        self.assertEqual(rp['conflict_count'], 1, rp)
+                        with self.assertRaisesRegex(ValueError, '重名冲突'):
+                            artwork_adjust_service.batch(app, src, root / 'out_err', s_err)
+
+                        # Dedupe mode writes 2 distinct non-overlapping PNGs
+                        s_dedupe = dict(s_err, rename={'mode': 'keep', 'conflict_policy': 'dedupe'})
+                        artwork_adjust_service.batch(app, src, root / 'out_ok', s_dedupe)
+                        task = _wait_task(app)
+                        self.assertEqual(task['status'], 'done', task.get('error'))
+                        dest = Path(task['results'][0])
+                        pngs = sorted(p.name for p in dest.glob('*.png'))
+                        self.assertEqual(pngs, ['hero.png', 'hero_2.png'])
+                        self.assertNotEqual(_sha256(dest / 'hero.png'), _sha256(dest / 'hero_2.png'))
+            finally:
+                app.close()
+
+    def test_p1_1_trimmed_squares_collision_with_existing_suffixed_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / 'in'
+            src.mkdir()
+            # sku.png is 200x200 canvas with opaque 200x80 strip -> after transparent trim becomes 200x80 -> 3 squares
+            im1 = Image.new('RGBA', (200, 200), (0, 0, 0, 0))
+            im1.paste((210, 40, 40, 255), (0, 60, 200, 140))
+            im1.save(src / 'sku.png')
+            # sku-01.png is opaque 100x100 -> 1 square named sku-01.png (collides with sku.png's first square!)
+            Image.new('RGBA', (100, 100), (40, 180, 70, 255)).save(src / 'sku-01.png')
+
+            app = Service(root / 'data')
+            try:
+                settings = {
+                    'enable_crop': True, 'trim': 'transparent', 'crop_mode': 'squares',
+                    'enable_resize': False, 'enable_rename': True, 'output_layout': 'flat',
+                    'rename': {'mode': 'keep', 'conflict_policy': 'dedupe'},
+                }
+                rp = artwork_adjust_service.rename_preview(app, {'input': str(src), 'settings': settings})
+                self.assertEqual(rp['total_outputs'], 4)
+                self.assertEqual(rp['dedupe_count'], 1)
+                artwork_adjust_service.batch(app, src, root / 'out', settings)
+                task = _wait_task(app)
+                self.assertEqual(task['status'], 'done', task.get('error'))
+                dest = Path(task['results'][0])
+                files = sorted(p.name for p in dest.glob('*.png'))
+                self.assertEqual(len(files), 4, files)
+                self.assertEqual(len(set(files)), 4)
+            finally:
+                app.close()
+
+    def test_p1_1_template_width_height_reflects_circle_and_triptych_final_size(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / 'in'
+            src.mkdir()
+            Image.new('RGBA', (300, 100), (40, 120, 220, 255)).save(src / 'wide.png')
+            app = Service(root / 'data')
+            try:
+                for crop_mode, expected in (
+                    ('circle', ['wide_100x100.png']),
+                    ('triptych', ['wide_100x100-01.png', 'wide_100x100-02.png', 'wide_100x100-03.png']),
+                ):
+                    with self.subTest(crop_mode=crop_mode):
+                        settings = {
+                            'enable_crop': True, 'trim': 'none', 'crop_mode': crop_mode,
+                            'enable_resize': False, 'enable_rename': True, 'output_layout': 'flat',
+                            'rename': {'mode': 'template', 'template': '{name}_{width}x{height}'},
+                        }
+                        rp = artwork_adjust_service.rename_preview(app, {'input': str(src), 'settings': settings})
+                        self.assertEqual(rp['items'][0]['outputs'], expected)
+                        artwork_adjust_service.batch(app, src, root / f'out_{crop_mode}', settings)
+                        task = _wait_task(app)
+                        self.assertEqual(task['status'], 'done', task.get('error'))
+                        dest = Path(task['results'][0])
+                        self.assertEqual(sorted(p.name for p in dest.glob('*.png')), expected)
+            finally:
+                app.close()
+
+    def test_p1_1_lossless_copy_preserves_bmp_tif_tiff_ext_and_reserved_stem_aux_dot(self):
+        clean_aux, warns = batch_rename.sanitize_stem('AUX.test')
+        self.assertEqual(clean_aux, 'AUX_file.test')
+        self.assertTrue(warns)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / 'in'
+            src.mkdir()
+            bmp = src / '01_a.bmp'
+            tif = src / '02_b.tif'
+            tiff = src / '03_c.tiff'
+            Image.new('RGB', (20, 20), (200, 10, 10)).save(bmp, format='BMP')
+            Image.new('RGB', (20, 20), (10, 200, 10)).save(tif, format='TIFF')
+            Image.new('RGB', (20, 20), (10, 10, 200)).save(tiff, format='TIFF')
+            shas = [_sha256(bmp), _sha256(tif), _sha256(tiff)]
+
+            app = Service(root / 'data')
+            try:
+                settings = {
+                    'enable_crop': False, 'enable_resize': False, 'enable_rename': True,
+                    'format': 'keep', 'output_layout': 'flat',
+                    'rename': {'mode': 'sequence', 'sequence_start': 'RAW-01'},
+                }
+                artwork_adjust_service.batch(app, src, root / 'out', settings)
+                task = _wait_task(app)
+                self.assertEqual(task['status'], 'done', task.get('error'))
+                dest = Path(task['results'][0])
+                expected = [dest / 'RAW-01.bmp', dest / 'RAW-02.tif', dest / 'RAW-03.tiff']
+                for out_p, orig_sha in zip(expected, shas):
+                    self.assertTrue(out_p.is_file(), f'Missing {out_p}')
+                    self.assertEqual(_sha256(out_p), orig_sha)
+            finally:
+                app.close()
+
+    def test_p1_2_batch_output_has_no_state_json_and_discoverable_for_mockup_and_resumable(self):
+        from artwork_sources import discover
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / 'in'
+            src.mkdir()
+            Image.new('RGBA', (40, 40), (200, 50, 50, 255)).save(src / 'a.png')
+            Image.new('RGBA', (40, 40), (50, 50, 200, 255)).save(src / 'b.png')
+            app = Service(root / 'data')
+            try:
+                settings = {
+                    'enable_crop': False, 'enable_resize': True, 'size_mode': 'longest', 'longest': 20,
+                    'format': 'png', 'output_layout': 'flat',
+                }
+                artwork_adjust_service.batch(app, src, root / 'out', settings)
+                task = _wait_task(app)
+                self.assertEqual(task['status'], 'done', task.get('error'))
+                dest = Path(task['results'][0])
+                # Output folder must NOT contain 运行状态.json so mockup workbench discovers all images!
+                self.assertFalse((dest / '运行状态.json').exists())
+                discovered = discover(dest)
+                self.assertEqual(sorted(p.name for p in discovered), ['a.png', 'b.png'])
+                # Resume still works via separated metadata directory under app.root / adjust-batches
+                stamp = (dest / 'a.png').stat().st_mtime_ns
+                artwork_adjust_service.resume(app, str(dest))
+                task2 = _wait_task(app)
+                self.assertEqual(task2['status'], 'done', task2.get('error'))
+                self.assertEqual((dest / 'a.png').stat().st_mtime_ns, stamp)
+            finally:
+                app.close()
+
+    def test_p1_3_bottom_hook_with_local_pixel_mask_remains_visible_after_upward_shift(self):
+        # Original product 100x100 at (50, 40) -> bottom at y=140
+        orig_prod = Image.new('RGBA', (100, 100), (200, 60, 60, 255))
+        hook_bmp = Image.new('RGBA', (20, 40), (0, 0, 0, 0))
+        ImageDraw.Draw(hook_bmp).rectangle((6, 0, 13, 39), fill=(180, 180, 190, 255))
+        # Local pixel mask: white ONLY around original hook position (90, 132, 110, 172) on 200x220 canvas
+        local_mask = Image.new('L', (200, 220), 0)
+        ImageDraw.Draw(local_mask).rectangle((90, 132, 110, 172), fill=255)
+
+        quad = [50, 40, 150, 40, 150, 140, 50, 140]
+        data = {b'Sz  ': {b'Wdth': 100, b'Hght': 100}, b'Trnf': quad}
+        blocks = type('Blocks', (dict,), {'get_data': dict.get})
+        product = SimpleNamespace(
+            name='PRODUCT', visible=True, kind='smartobject', clipping=False, left=50, top=40,
+            tagged_blocks=blocks({Tag.SMART_OBJECT_LAYER_DATA1: SimpleNamespace(data=data)}),
+            topil=lambda: orig_prod.copy(),
+        )
+        hook_layer = SimpleNamespace(
+            name='挂钩', visible=True, kind='pixel', clipping=False, opacity=255,
+            blend_mode=BlendMode.NORMAL, fill_opacity=255, has_vector_mask=lambda: False,
+            has_effects=lambda: False, topil=lambda: hook_bmp.copy(),
+            width=20, height=40, left=90, top=132,
+            mask=SimpleNamespace(bbox=(90, 132, 110, 172)),
+        )
+        assets = {}
+
+        def add_asset(im):
+            k = f'a{len(assets)}'
+            assets[k] = im
+            return k
+
+        compiler = SimpleNamespace(
+            target_layer_ids={id(product)},
+            mask=lambda item, *a, **kw: local_mask if item is hook_layer else None,
+            asset=add_asset,
+        )
+        bindings = bottom_hooks.hook_bindings([product, hook_layer], compiler)
+        op, _ = bottom_hooks.compile_bottom_hook(
+            compiler, hook_layer, (200, 220), '挂钩', bindings[id(hook_layer)], with_original=True
+        )
+        self.assertEqual(op.get('hook_mask_mode'), 'local')
+
+        # Short artwork shifts hook upward by ~50px
+        short_art = Image.new('RGBA', (100, 100), (0, 0, 0, 0))
+        short_art.paste((30, 180, 70, 255), (10, 0, 90, 50))
+        scene = {'name': '挂钩', 'width': 200, 'height': 220, 'ops': [
+            op, {'kind': 'slot', 'native_size': [100, 100], 'quad': [[50, 40], [150, 40], [150, 140], [50, 140]]}
+        ]}
+        opts = {'fit': 'contain', 'fit_policy': 2, 'match_hanging': True}
+        prepared = {}
+        art_out, ctx = accessory.prepare_scene_artwork(scene, short_art, opts, prepared)
+        renderer = SimpleNamespace(assets=assets, allow_placement_overflow=False)
+
+        # Full-size render: hook must remain completely visible (8x40) at shifted position
+        rendered_full = bottom_hooks.render_bottom_hook(renderer, op, (200, 220), art_out, ctx, opts, prepared)
+        bbox_full = rendered_full.getbbox()
+        self.assertIsNotNone(bbox_full, 'Masked hook vanished after upward shift!')
+        self.assertEqual((bbox_full[2] - bbox_full[0], bbox_full[3] - bbox_full[1]), (8, 40))
+        self.assertLess(bbox_full[1], 95)
+
+        # Scaled thumbnail render (0.5x): hook must also remain visible and non-empty
+        op_half = json.loads(json.dumps(op))
+        accessory_templates.scale_accessory(op_half, 0.5)
+        assets_half = {
+            k: v.resize((max(1, round(v.width * 0.5)), max(1, round(v.height * 0.5))), Image.Resampling.LANCZOS)
+            for k, v in assets.items()
+        }
+        renderer_half = SimpleNamespace(assets=assets_half, allow_placement_overflow=False)
+        rendered_half = bottom_hooks.render_bottom_hook(renderer_half, op_half, (100, 110), art_out, ctx, opts, {})
+        bbox_half = rendered_half.getbbox()
+        self.assertIsNotNone(bbox_half, 'Masked hook vanished in scaled thumbnail preview!')
+        self.assertGreaterEqual(bbox_half[2] - bbox_half[0], 3)
+        self.assertGreaterEqual(bbox_half[3] - bbox_half[1], 18)
+
+    def test_p1_4_rotated_preview_returns_rotated_crop_stage_matching_output_aspect(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / 'wide.png'
+            Image.new('RGBA', (240, 120), (40, 120, 220, 255)).save(src)
+            app = Service(root / 'data')
+            try:
+                settings = {
+                    'enable_crop': True, 'trim': 'none', 'rotate': 90,
+                    'crop_mode': 'rect', 'crop_aspect': '1:1', 'crop_position': 'center',
+                    'enable_resize': False,
+                }
+                artwork_adjust_service.preview(app, src, settings)
+                task = _wait_task(app)
+                self.assertEqual(task['status'], 'done', task.get('error'))
+                prev = task['adjust_preview']
+                self.assertEqual(prev['source_size'], [240, 120])
+                self.assertEqual(prev['crop_stage_size'], [120, 240])
+                self.assertEqual(prev['output_size'], [120, 120])
+                rect = prev['applied_rect']
+                # Pixel dimensions on crop_stage_size must be exact 120x120 square
+                px_w = round(rect['w'] * prev['crop_stage_size'][0])
+                px_h = round(rect['h'] * prev['crop_stage_size'][1])
+                self.assertEqual((px_w, px_h), (120, 120))
+                stage_file = app.root / prev['crop_stage_url'].removeprefix('/media/')
+                with Image.open(stage_file) as stage_img:
+                    self.assertEqual(stage_img.size, (120, 240))
+            finally:
+                app.close()
+
+
 if __name__ == '__main__':
     unittest.main()
