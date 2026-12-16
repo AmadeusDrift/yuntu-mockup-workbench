@@ -986,7 +986,54 @@ input[type="checkbox"] {
 }
 
 .artwork-choice .artwork-image img {
-  transition: none;
+  transition: opacity 160ms ease;
+}
+
+.artwork-image.is-loading,
+.sample-thumb.is-loading {
+  background: linear-gradient(90deg, #eef3fa 25%, #e3ebf7 50%, #eef3fa 75%);
+  background-size: 200% 100%;
+  animation: artworkThumbShimmer 1.3s ease-in-out infinite;
+}
+
+.artwork-image.is-loading img,
+.sample-thumb.is-loading img {
+  opacity: 0;
+}
+
+.artwork-image.is-error,
+.sample-thumb.is-error {
+  background: #f5f7fb;
+}
+
+.artwork-image.is-error img,
+.sample-thumb.is-error img {
+  opacity: 0.25;
+}
+
+.artwork-summary-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.artwork-refresh-btn {
+  font-size: 11px;
+  min-height: 24px;
+  padding: 2px 6px;
+}
+
+@keyframes artworkThumbShimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .artwork-image.is-loading,
+  .sample-thumb.is-loading {
+    animation: none;
+  }
 }
 
 .artwork-choice.artwork-skipped .artwork-image img {

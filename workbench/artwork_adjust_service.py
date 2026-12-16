@@ -15,7 +15,7 @@ from PIL import Image
 import artwork_adjust
 import batch_rename
 import engine
-from artwork_sources import discover, signature, source_key
+from artwork_sources import discover, discover_cached, fast_resolved_str, fast_signature, signature, source_key
 from export_naming import plan_outputs
 from image_export import encode_image_bytes, export_pixels, save_image
 from parallel_batch import append_record, batch_lock, replay_journal, sha256
@@ -58,10 +58,20 @@ def _limit(value):
     return artwork_adjust._number(value, '处理数量', 0, integer=True)
 
 
-def discover_adjust_images(input_folder, settings, *, exclude_dir=None):
+def _invalidate_scan_cache(service, *folders):
+    scan_cache = getattr(service, 'scan_cache', None)
+    if scan_cache is None:
+        return
+    for folder in folders:
+        if folder:
+            scan_cache.invalidate(folder)
+
+
+def discover_adjust_images(input_folder, settings, *, exclude_dir=None, scan_cache=None):
     """Discover images using natural sort, optional recursion, junk-dir filter, and PNG preference."""
     src = Path(input_folder).resolve()
-    paths = discover(
+    paths = discover_cached(
+        scan_cache,
         src,
         artwork_adjust.EXTENSIONS,
         exclude=[],
@@ -71,10 +81,12 @@ def discover_adjust_images(input_folder, settings, *, exclude_dir=None):
     )
     if exclude_dir is not None:
         excl = Path(exclude_dir).resolve()
+        excl_norm = os.path.normcase(str(excl))
+        excl_prefix = excl_norm.rstrip('\\/') + os.sep
         filtered = []
         for p in paths:
-            rp = p.resolve()
-            if rp == excl or excl in rp.parents:
+            rp_norm = os.path.normcase(fast_resolved_str(p))
+            if rp_norm == excl_norm or rp_norm.startswith(excl_prefix):
                 continue
             filtered.append(p)
         paths = filtered
@@ -715,11 +727,14 @@ def batch(service, input_folder, output_folder, settings, limit=0, resume=None, 
         allow_nested=bool(settings.get('allow_nested_output', False)),
     )
     excl = output if (settings.get('allow_nested_output') and source in output.parents) else None
-    images = discover_adjust_images(source, settings, exclude_dir=excl)
+    images = discover_adjust_images(
+        source, settings, exclude_dir=excl,
+        scan_cache=None if resume else getattr(service, 'scan_cache', None),
+    )
     if not images:
         raise ValueError('印花文件夹里没有支持的图片')
     selected = images[:limit] if limit else images
-    files = [(path, *signature(path)) for path in selected]
+    files = [(path, *fast_signature(path)) for path in selected]
 
     resume_state_file = None
     if resume_meta_dir is not None and (Path(resume_meta_dir) / '运行状态.json').is_file():
@@ -753,7 +768,6 @@ def batch(service, input_folder, output_folder, settings, limit=0, resume=None, 
             files, source, settings,
             dimensions_map=dims, split_counts=splits, formats_map=formats, strict_raise=True,
         )
-
     with service.lock:
         service.idle_required()
 
@@ -804,6 +818,7 @@ def batch(service, input_folder, output_folder, settings, limit=0, resume=None, 
                 resume=resume, resume_meta_dir=resume_meta_dir, control=service.control, progress=progress,
             )
         remember_history(dest, state['status'], state['records'], meta_dir=meta_dir)
+        _invalidate_scan_cache(service, output, dest)
         service.update(results=[str(dest)])
 
     return service.start('adjust_batch', work)
@@ -866,6 +881,7 @@ def export_single(service, source, output_folder, settings):
             info = {'source_size': [w, h], 'output_size': [w, h], 'width': w, 'height': h,
                     'ppi': settings['ppi'], 'lossless_copy': True, 'bytes': sz, 'outputs': [str(path)]}
             _remember(service, dict(preview_source=str(source), output=str(output), settings=settings))
+            _invalidate_scan_cache(service, output, destination)
             service.update(results=[str(destination)], progress=1, total=1,
                            adjust_export=dict(info, source=str(source), path=str(path), settings=settings))
             return
@@ -913,6 +929,7 @@ def export_single(service, source, output_folder, settings):
             for img in outputs:
                 img.close()
         _remember(service, dict(preview_source=str(source), output=str(output), settings=settings))
+        _invalidate_scan_cache(service, output, destination)
         service.update(
             results=[str(destination)], progress=1, total=1,
             adjust_export=dict(

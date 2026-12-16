@@ -630,7 +630,7 @@ export function createArtworkAdjust({request, choose, notify, refresh, state, co
     if (!host) return;
     host.innerHTML = files.length
       ? `<div class="adjust-file-heading"><small>文件夹 ${total} 张 · 点选样本图预览</small><div><button type="button" data-adjust-action="previous" ${offset === 0 ? 'disabled' : ''}>←</button><button type="button" data-adjust-action="next" ${offset + 12 >= total ? 'disabled' : ''}>→</button></div></div><div class="adjust-files">${files.map(file =>
-          `<button type="button" data-adjust-source="${esc(file.path)}" title="${esc(file.name)}" class="${file.path === pref.preview_source ? 'selected' : ''}"><img src="${esc(file.url)}" alt="${esc(file.name)}"><span>${esc(file.name)}</span></button>`
+          `<button type="button" data-adjust-source="${esc(file.path)}" title="${esc(file.name)}" class="${file.path === pref.preview_source ? 'selected' : ''}"><img src="${esc(file.url)}" alt="${esc(file.name)}" loading="lazy" decoding="async"${file.thumb_key ? ` data-thumb-key="${esc(file.thumb_key)}"` : ''}><span>${esc(file.name)}</span></button>`
         ).join('')}</div>`
       : '';
   }

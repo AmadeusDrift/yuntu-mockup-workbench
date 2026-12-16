@@ -24,7 +24,8 @@ LOCAL_PUBLISH_WORKERS = 4
 SMB_PUBLISH_WORKERS_MIN = 6
 SMB_PUBLISH_WORKERS_MAX = 8
 PREFETCH_WORKERS_LOCAL = 2
-PREFETCH_WORKERS_SMB = 4
+PREFETCH_WORKERS_SMB = 8
+PREFETCH_MAX_INFLIGHT_BYTES = 256 * 1024 * 1024
 INLINE_BYTES_LIMIT = 16 * 1024 * 1024
 JOURNAL = '批次进度追加.jsonl'
 LOCK = '批次运行锁'
@@ -46,7 +47,11 @@ class ProgressWriteError(OSError):
     pass
 
 
-from artwork_sources import signature, discover, group_members, source_key, validate_roles
+import artwork_sources
+from artwork_sources import (
+    discover, fast_is_dir, fast_signature, group_members,
+    signature, source_key, stat_signature, validate_roles,
+)
 
 
 def default_rust_workers(perf_mode='balanced', cpu_count=None):
@@ -159,8 +164,8 @@ def input_snapshot(folder, extensions, limit, exclude=None, legacy=False):
     if limit < 0:
         raise ValueError('测试数量不能为负数')
     from artwork_sources import legacy_discover
-    paths = legacy_discover(folder, extensions) if legacy else discover(folder, extensions, exclude=exclude)
-    rows = [(path, *signature(path)) for path in paths]
+    paths = legacy_discover(folder, extensions) if legacy else artwork_sources.discover(folder, extensions, exclude=exclude)
+    rows = [(path, *fast_signature(path)) for path in paths]
     return rows[:limit] if limit else rows
 
 
@@ -169,13 +174,13 @@ def _prefetch_input_to_local(source, local_dir, expected_signature):
     source = Path(source)
     if expected_signature is None and source.resolve() != source.absolute():
         raise ValueError('原印花路径已变成链接，请将修复后的文件放回原位置。')
-    initial = signature(source)
+    initial, is_dir = stat_signature(source)
     if expected_signature is not None and initial != tuple(expected_signature):
         raise ValueError('原图在批次准备后发生变化，请新建批次。')
     job = Path(tempfile.mkdtemp(prefix='sku_', dir=str(local_dir)))
     try:
         local_input = job / ('input' + source.suffix)
-        members = group_members(source)
+        members = group_members(source) if is_dir else None
         if members:
             local_input = job / 'input'
             local_input.mkdir()
@@ -215,10 +220,11 @@ def prepare_product(renderer, source, local_dir, settings, expected_signature, *
         job = prefetched['job']
         local_input = prefetched['local_input']
         initial = prefetched['initial']
+        source_is_dir = False
     else:
         if expected_signature is None and source.resolve() != source.absolute():
             raise ValueError('原印花路径已变成链接，请将修复后的文件放回原位置。')
-        initial = signature(source)
+        initial, source_is_dir = stat_signature(source)
         if expected_signature is not None and initial != tuple(expected_signature):
             raise ValueError('原图在批次准备后发生变化，请新建批次。')
         job = Path(tempfile.mkdtemp(prefix='sku_', dir=str(local_dir)))
@@ -227,7 +233,7 @@ def prepare_product(renderer, source, local_dir, settings, expected_signature, *
     try:
         if local_input is None:
             local_input = job / ('input' + source.suffix)
-            members = group_members(source)
+            members = group_members(source) if source_is_dir else None
             if members:
                 local_input = job / 'input'
                 local_input.mkdir()
@@ -497,6 +503,16 @@ def _missing_scene_indices(dest, source_name, record, expected, naming, *, requi
     return missing
 
 
+def _norm_resolved_path(path):
+    """Normalize Path.resolve() so transient Windows \\\\?\\ prefixes cannot false-fail is_relative_to()."""
+    raw = str(path.resolve())
+    if raw.startswith('\\\\?\\UNC\\'):
+        return Path('\\\\' + raw[8:])
+    if raw.startswith('\\\\?\\'):
+        return Path(raw[4:])
+    return Path(raw)
+
+
 def _stage_product(prepared, dest, source_name, record_before, safe_name, naming=None):
     """Stage one product's files into a private temp directory under `dest` (safe to run concurrently)."""
     stem = naming['folder'] if naming else safe_name(Path(source_name).stem)
@@ -509,14 +525,15 @@ def _stage_product(prepared, dest, source_name, record_before, safe_name, naming
         current = current / part
         if current.is_symlink() or (hasattr(current, 'is_junction') and current.is_junction()):
             raise ValueError('产品输出路径不能是链接。')
-    if not product.resolve().is_relative_to(dest.resolve()):
+    dest_resolved = _norm_resolved_path(dest)
+    if not _norm_resolved_path(product).is_relative_to(dest_resolved):
         raise ValueError('产品输出路径超出批次目录。')
     product.parent.mkdir(parents=True, exist_ok=True)
     names = naming['files'] if naming else [f'{stem}_{file["index"]:02d}.{prepared["format"]}' for file in prepared['files']]
     if product.exists():
         if not product.is_dir() or product.is_symlink() or (hasattr(product, 'is_junction') and product.is_junction()):
             raise ValueError('已有产品输出路径类型无效，未覆盖。')
-        if not product.resolve().is_relative_to(dest.resolve()):
+        if not _norm_resolved_path(product).is_relative_to(dest_resolved):
             raise ValueError('已有产品输出路径超出批次目录。')
         allowed = set(names) | {name + '.part' for name in names}
         if any(not path.is_file() or path.name not in allowed for path in product.iterdir()):
@@ -865,14 +882,16 @@ def checkpoint(api, dest, state, files, journal=None):
         os.fsync(journal.fileno())
 
 
-def discover_inputs(api, source, settings, *, excluded_paths=None, excluded_dirs=None, filtered_duplicates=None):
+def discover_inputs(api, source, settings, *, excluded_paths=None, excluded_dirs=None,
+                    filtered_duplicates=None, scan_cache=None, refresh=False):
     if 'input_layout' not in settings:
         from artwork_sources import legacy_discover
         return legacy_discover(source, api.EXTENSIONS)
     selected = settings.get('selected_artworks', []) if settings.get('export_scope') == 'selected' else []
     top_level = selected and all(Path(p).parent == source for p in selected)
     recursive = bool(settings.get('input_recursive', True)) and not top_level
-    return discover(
+    return artwork_sources.discover_cached(
+        scan_cache,
         source,
         api.EXTENSIONS,
         exclude=settings.get('input_exclude'),
@@ -884,20 +903,21 @@ def discover_inputs(api, source, settings, *, excluded_paths=None, excluded_dirs
         prefer_png_over_jpg=bool(settings.get('prefer_png_over_jpg', False)),
         restored_duplicates=settings.get('restored_duplicate_artworks'),
         filtered_duplicates=filtered_duplicates,
+        refresh=refresh,
     )
 
 
-def batch_inputs(api, source, settings, limit):
+def batch_inputs(api, source, settings, limit, *, scan_cache=None, refresh=False):
     from artwork_selection import select_paths
     if limit < 0:
         raise ValueError('测试数量不能为负数')
-    paths = discover_inputs(api, source, settings)
+    paths = discover_inputs(api, source, settings, scan_cache=scan_cache, refresh=refresh)
     paths = select_paths(paths, settings)
     if limit:
         paths = paths[:limit]
     if not paths:
         raise ValueError('输入文件夹中没有可处理的印花图片')
-    return [(path, *signature(path)) for path in paths]
+    return [(path, *fast_signature(path)) for path in paths]
 
 
 def _identity_for_compare(identity):
@@ -987,7 +1007,7 @@ def run_batch(api, manifest, input_folder, output_folder, settings, limit=0, res
     }
     if explicit_output:
         identity.update(digests=explicit_output['digests'], output_names=plans)
-    is_triptych = any(path.is_dir() for path, _, _ in files)
+    is_triptych = any(fast_is_dir(path, extensions=api.EXTENSIONS) for path, _, _ in files)
     if is_triptych:
         validate_roles(template_data)
     import rust_engine
@@ -1058,7 +1078,7 @@ def run_batch(api, manifest, input_folder, output_folder, settings, limit=0, res
             else min(LOCAL_PUBLISH_WORKERS, max(2, effective_workers))
         ) if use_async_io else 0
         max_publish_inflight = publish_workers + 2 if publish_workers else 1
-        max_prefetch_inflight = effective_workers + prefetch_workers if prefetch_workers else 0
+        max_prefetch_inflight = min(effective_workers + prefetch_workers, 20) if prefetch_workers else 0
 
         completed = 0
         next_index = 0
@@ -1147,6 +1167,7 @@ def run_batch(api, manifest, input_folder, output_folder, settings, limit=0, res
                     scene_kwargs = {'scene_indices': missing_scenes} if missing_scenes is not None else {}
                     return {
                         'path': path,
+                        'size': max(0, int(size or 0)),
                         'key': key,
                         'old': old,
                         'expected_signature': expected_signature,
@@ -1223,6 +1244,7 @@ def run_batch(api, manifest, input_folder, output_folder, settings, limit=0, res
 
                         prefetch_pending = {}   # future -> item
                         prefetched_ready = deque()  # items ready to render (prefetch done)
+                        prefetch_inflight_bytes = 0
                         render_pending = {}     # future -> item
                         publish_pending = {}    # future -> (item, prepared)
 
@@ -1239,10 +1261,12 @@ def run_batch(api, manifest, input_folder, output_folder, settings, limit=0, res
                                    or prefetched_ready
                                    or render_pending
                                    or publish_pending):
-                                # 1. Keep prefetch window topped up (respecting backpressure from publish queue).
+                                # 1. Keep prefetch window topped up (respecting count + byte backpressure).
                                 if prefetch_pool is not None:
                                     while (next_index < len(work_files)
                                            and len(prefetch_pending) + len(prefetched_ready) < max_prefetch_inflight
+                                           and (prefetch_inflight_bytes < PREFETCH_MAX_INFLIGHT_BYTES
+                                                or (not prefetch_pending and not prefetched_ready))
                                            and len(publish_pending) < max_publish_inflight
                                            and not control.stop.is_set()
                                            and not control.paused.is_set()):
@@ -1257,6 +1281,7 @@ def run_batch(api, manifest, input_folder, output_folder, settings, limit=0, res
                                             item['path'], local_root, item['expected_signature'],
                                         )
                                         prefetch_pending[pf] = item
+                                        prefetch_inflight_bytes += item['size']
 
                                 # 2. Fill render pool from prefetched queue (or directly if prefetch disabled).
                                 while (len(render_pending) < effective_workers
@@ -1267,6 +1292,7 @@ def run_batch(api, manifest, input_folder, output_folder, settings, limit=0, res
                                         if not prefetched_ready:
                                             break
                                         item = prefetched_ready.popleft()
+                                        prefetch_inflight_bytes = max(0, prefetch_inflight_bytes - item['size'])
                                     else:
                                         if next_index >= len(work_files):
                                             break
@@ -1304,6 +1330,7 @@ def run_batch(api, manifest, input_folder, output_folder, settings, limit=0, res
                                         except Exception as err:
                                             staged_in = {'error': err}
                                         if control.stop.is_set():
+                                            prefetch_inflight_bytes = max(0, prefetch_inflight_bytes - item['size'])
                                             if isinstance(staged_in, dict) and staged_in.get('job') is not None:
                                                 remove_local_job(staged_in['job'], local_root)
                                             continue

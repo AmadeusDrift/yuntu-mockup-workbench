@@ -12,7 +12,7 @@ import uuid
 from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit, unquote
+from urllib.parse import parse_qs, urlsplit, unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bootstrap
@@ -72,6 +72,35 @@ def create_server(service, port=0, identity=None):
                 return self.reply(service.task_state())
             if route == '/api/adjust/template-slots':
                 return self.reply(artwork_adjust_service.template_slots(service))
+            if route == '/api/artwork-thumb':
+                qs = parse_qs(urlsplit(self.path).query)
+                key = qs.get('key', [''])[0]
+                epoch_raw = qs.get('epoch', [None])[0]
+                epoch = None
+                if epoch_raw is not None:
+                    try:
+                        epoch = int(epoch_raw)
+                    except ValueError:
+                        return self.reply({'error': '缩略图参数无效'}, 400)
+                content, status = service.get_artwork_thumbnail(key, epoch=epoch)
+                if status != 200 or content is None:
+                    if status == 409:
+                        msg = '缩略图请求已过期'
+                    elif status == 404:
+                        msg = '缩略图不存在'
+                    elif status == 413:
+                        msg = '图片像素超过安全上限'
+                    else:
+                        msg = '图片无法读取'
+                    return self.reply({'error': msg}, status)
+                self.send_response(200)
+                self.send_header('Content-Type', 'image/png')
+                self.send_header('Content-Length', str(len(content)))
+                self.send_header('Cache-Control', 'public, max-age=31536000, immutable')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.end_headers()
+                self.wfile.write(content)
+                return
             if route.startswith('/media/'):
                 root = service.root
                 relative = route[len('/media/'):]
@@ -219,6 +248,8 @@ def create_server(service, port=0, identity=None):
                         junk_dir_keywords=data.get('junk_dir_keywords'),
                         prefer_png_over_jpg=data.get('prefer_png_over_jpg', False),
                         restored_duplicates=data.get('restored_duplicates'),
+                        defer_thumbs=data.get('defer_thumbs', True),
+                        refresh=data.get('refresh', False),
                     )
                 elif route == '/api/overview-invert':
                     result = service.invert_overview_selection(
@@ -340,6 +371,7 @@ if __name__ == '__main__':
         if app:
             app.cloud.stop(closing=True)
             app.nas.shutdown()
+            app.shutdown_pools()
             app.close()
         if server:
             server.server_close()

@@ -1,14 +1,19 @@
 """Local workbench service. A single renderer serves previews, batches and queued jobs."""
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import gc
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 import uuid
+from contextlib import suppress
 from pathlib import Path
 from string import Formatter
+from PIL import Image
 
 import engine
 import rust_engine
@@ -18,16 +23,269 @@ import artwork_adjust_service
 import batch_delete
 import batch_recovery
 import nas_export
-from artwork_sources import DEFAULT_JUNK_DIR_KEYWORDS
+from artwork_sources import (
+    DEFAULT_JUNK_DIR_KEYWORDS, DirectoryScanCache, THUMB_CACHE_MAX_BYTES,
+    THUMB_CACHE_MAX_ITEMS, cached_thumbnail, discover_cached, fast_is_dir,
+    fast_relative_posix, fast_resolved_str, fast_signature,
+    peek_cached_thumbnail, prune_thumbnail_cache,
+    signature as artwork_signature, source_key, thumbnail_cache_key,
+)
 from cloud_export import CloudExports
 from cache import DiskCache
+from parallel_batch import _is_remote_path
 from preview_session import PreviewSession, file_identity
 from task_queue import TaskQueue
 
 PREFERENCES_VERSION = 4
 FLAT_BATCH_METADATA = '.套图批次'
+THUMB_WORKERS = 8
+THUMB_PRUNE_INTERVAL = 64
+THUMB_REGISTRY_MAX = 20000
+THUMB_META_CACHE_MAX = 10000
+TEMPLATE_PROBE_TTL = 30.0
+_HEX_KEY_RE = re.compile(r'^[0-9a-f]{64}$')
 DEFAULT_PLACEMENT = {'fit': 'auto', 'orientation': 'original', 'rotation': 0,
                      'input_layout': 'flat', 'input_exclude': []}
+
+
+class _StaleThumbnailError(Exception):
+    pass
+
+
+class ArtworkThumbnailManager:
+    """Concurrent artwork thumbnail loader with epoch cancellation, in-memory index, and 6000-item LRU cache."""
+
+    def __init__(self, cache_dir, *, workers=THUMB_WORKERS,
+                 max_items=THUMB_CACHE_MAX_ITEMS, max_bytes=THUMB_CACHE_MAX_BYTES):
+        self.cache_dir = Path(cache_dir)
+        self.workers = max(1, int(workers))
+        self.max_items = max(1, int(max_items))
+        self.max_bytes = max(1, int(max_bytes))
+        self._lock = threading.Lock()
+        self._epoch = 0
+        self._registry = OrderedDict()
+        self._inflight = {}
+        self._meta_cache = OrderedDict()
+        self._pool = None
+        self._writes_since_prune = 0
+        self._pruning = False
+
+    @property
+    def current_epoch(self):
+        with self._lock:
+            return self._epoch
+
+    def next_epoch(self):
+        with self._lock:
+            self._epoch += 1
+            return self._epoch
+
+    def _get_pool(self):
+        with self._lock:
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix='artwork-thumb')
+            return self._pool
+
+    def shutdown(self, wait=False):
+        with self._lock:
+            self._epoch += 1
+            pool, self._pool = self._pool, None
+        if pool is not None:
+            pool.shutdown(wait=wait, cancel_futures=True)
+
+    def _remember_meta(self, key, target, width, height, has_alpha):
+        try:
+            st = target.stat()
+            entry = (st.st_size, st.st_mtime_ns, width, height, has_alpha)
+        except OSError:
+            return
+        with self._lock:
+            self._meta_cache[key] = entry
+            self._meta_cache.move_to_end(key)
+            while len(self._meta_cache) > THUMB_META_CACHE_MAX:
+                self._meta_cache.popitem(last=False)
+
+    def lookup_cached(self, key):
+        """Return (width, height, has_alpha) if a valid local thumbnail exists; zero SMB RPCs."""
+        target = self.cache_dir / (key + '.png')
+        try:
+            st = target.stat()
+        except OSError:
+            with self._lock:
+                self._meta_cache.pop(key, None)
+            return None
+        with self._lock:
+            cached = self._meta_cache.get(key)
+            if cached is not None and cached[0] == st.st_size and cached[1] == st.st_mtime_ns:
+                self._meta_cache.move_to_end(key)
+                width, height, has_alpha = cached[2], cached[3], cached[4]
+                hit = (width, height, has_alpha)
+            else:
+                hit = None
+        if hit is not None:
+            if (time.time() - st.st_mtime) >= 300.0:
+                with suppress(OSError):
+                    os.utime(target, None)
+                    new_st = target.stat()
+                    with self._lock:
+                        self._meta_cache[key] = (new_st.st_size, new_st.st_mtime_ns, *hit)
+            return hit
+        parsed = peek_cached_thumbnail(target, touch_interval=300.0)
+        if parsed is None:
+            with self._lock:
+                self._meta_cache.pop(key, None)
+            return None
+        self._remember_meta(key, target, *parsed)
+        return parsed
+
+    def register_pending(self, key, path, resolved, sig, epoch):
+        with self._lock:
+            existing = self._registry.get(key)
+            if existing is not None and existing.get('epoch', 0) > epoch:
+                return
+            self._registry[key] = {
+                'path': path,
+                'resolved': resolved,
+                'sig': sig,
+                'epoch': epoch,
+            }
+            self._registry.move_to_end(key)
+            while len(self._registry) > THUMB_REGISTRY_MAX:
+                self._registry.popitem(last=False)
+
+    def _maybe_schedule_prune(self):
+        should_prune = False
+        with self._lock:
+            self._writes_since_prune += 1
+            if self._writes_since_prune >= THUMB_PRUNE_INTERVAL and not self._pruning:
+                self._writes_since_prune = 0
+                self._pruning = True
+                should_prune = True
+        if should_prune:
+            def _run():
+                try:
+                    prune_thumbnail_cache(self.cache_dir, max_items=self.max_items, max_bytes=self.max_bytes)
+                finally:
+                    with self._lock:
+                        self._pruning = False
+            threading.Thread(target=_run, daemon=True, name='artwork-thumb-prune').start()
+
+    def prune(self):
+        return prune_thumbnail_cache(self.cache_dir, max_items=self.max_items, max_bytes=self.max_bytes)
+
+    def _generate_one(self, key, spec, task_epoch, *, abort_on_stale):
+        if abort_on_stale and task_epoch is not None and task_epoch < self.current_epoch:
+            raise _StaleThumbnailError()
+        hit = self.lookup_cached(key)
+        if hit is not None:
+            return self.cache_dir / (key + '.png'), *hit
+        self.cache_dir.mkdir(exist_ok=True)
+        target, width, height, has_alpha = cached_thumbnail(
+            spec['path'], self.cache_dir, spec['resolved'], sig=spec['sig'],
+        )
+        self._remember_meta(key, target, width, height, has_alpha)
+        self._maybe_schedule_prune()
+        return target, width, height, has_alpha
+
+    def _submit(self, key, spec, task_epoch, *, abort_on_stale):
+        pool = self._get_pool()
+        with self._lock:
+            existing = self._inflight.get(key)
+            if existing is not None:
+                existing_fut, existing_epoch, existing_abort = existing
+                if not existing_fut.done() and (not existing_abort or existing_epoch is None or existing_epoch >= self._epoch):
+                    return existing_fut
+            fut = pool.submit(self._generate_one, key, spec, task_epoch, abort_on_stale=abort_on_stale)
+            self._inflight[key] = (fut, task_epoch, abort_on_stale)
+
+        def _cleanup(done_fut):
+            with self._lock:
+                cur = self._inflight.get(key)
+                if cur is not None and cur[0] is done_fut:
+                    self._inflight.pop(key, None)
+
+        fut.add_done_callback(_cleanup)
+        return fut
+
+    def schedule_prefetch(self, keys, epoch):
+        if not keys:
+            return
+        for key in keys:
+            if epoch < self.current_epoch:
+                break
+            with self._lock:
+                spec = self._registry.get(key)
+            if spec is None:
+                continue
+            self._submit(key, spec, epoch, abort_on_stale=True)
+
+    def get_thumbnail_bytes(self, key, *, epoch=None):
+        """Serve thumbnail PNG bytes on demand; returns (bytes_or_None, http_status)."""
+        if not isinstance(key, str) or not _HEX_KEY_RE.fullmatch(key):
+            return None, 404
+        if self.lookup_cached(key) is not None:
+            target = self.cache_dir / (key + '.png')
+            try:
+                return target.read_bytes(), 200
+            except OSError:
+                pass
+        if epoch is not None and epoch < self.current_epoch:
+            return None, 409
+        with self._lock:
+            spec = self._registry.get(key)
+        if spec is None:
+            return None, 404
+        req_epoch = epoch if epoch is not None else spec.get('epoch')
+        fut = self._submit(key, spec, req_epoch, abort_on_stale=(epoch is not None))
+        try:
+            target, _, _, _ = fut.result()
+        except _StaleThumbnailError:
+            if epoch is None or epoch >= self.current_epoch:
+                fut = self._submit(key, spec, epoch, abort_on_stale=(epoch is not None))
+                try:
+                    target, _, _, _ = fut.result()
+                except _StaleThumbnailError:
+                    return None, 409
+                except Image.DecompressionBombError:
+                    return None, 413
+                except (OSError, ValueError, SyntaxError, EOFError):
+                    return None, 422
+            else:
+                return None, 409
+        except Image.DecompressionBombError:
+            return None, 413
+        except (OSError, ValueError, SyntaxError, EOFError):
+            return None, 422
+        try:
+            return target.read_bytes(), 200
+        except OSError:
+            return None, 422
+
+    def generate_sync_batch(self, tasks):
+        """Generate multiple uncached thumbnails concurrently (used by sync Python callers)."""
+        if not tasks:
+            return {}
+        results = {}
+        if len(tasks) == 1:
+            key, path, resolved, sig = tasks[0]
+            try:
+                results[key] = self._generate_one(
+                    key, {'path': path, 'resolved': resolved, 'sig': sig}, None, abort_on_stale=False,
+                )
+            except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError) as exc:
+                results[key] = exc
+            return results
+        pool = self._get_pool()
+        futures = {}
+        for key, path, resolved, sig in tasks:
+            spec = {'path': path, 'resolved': resolved, 'sig': sig}
+            futures[key] = pool.submit(self._generate_one, key, spec, None, abort_on_stale=False)
+        for key, fut in futures.items():
+            try:
+                results[key] = fut.result()
+            except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError) as exc:
+                results[key] = exc
+        return results
 
 DEFAULTS = {'input': '', 'output': '', 'remember_output': True, 'settings': {'width': 0, 'height': 0,
             'ppi': 72, 'quality': 100, 'format': 'jpg', 'trim': False, 'fit_policy': 2, 'brightness': 0,
@@ -69,6 +327,12 @@ class Service:
             self.save('preferences.json',self.preferences)
         self.history = self._read('history.json', [])
         self.cache = DiskCache(self.root / 'cache', self._read('cache-settings.json', {}).get('limit_bytes', 10 * 1024**3))
+        self.scan_cache = DirectoryScanCache()
+        self.thumbs = ArtworkThumbnailManager(self.root / 'artworks')
+        self.template_probe_ttl = TEMPLATE_PROBE_TTL
+        self._template_stale_lock = threading.Lock()
+        self._template_stale_cache = {}
+        self._template_probe_sem = threading.Semaphore(2)
         self.preview_session = PreviewSession(self.cache)
         self.next_preview_lock = threading.Lock()
         self._quality_lock = threading.Lock()
@@ -91,6 +355,9 @@ class Service:
         self.adjust_preferences = artwork_adjust_service.load_preferences(self)
         self.cloud.recover()
         rust_engine.is_available()
+        for template in self.templates:
+            if _is_remote_path(template.get('path', '')):
+                self._template_stale(template)
 
     def _read(self, name, default):
         try:
@@ -114,6 +381,67 @@ class Service:
         result['renderEngine'] = rust_engine.engine_info(pref_settings)
         return result
 
+    def _invalidate_template_probe(self, ident=None):
+        with self._template_stale_lock:
+            if ident is None:
+                self._template_stale_cache.clear()
+                return
+            for key in [k for k in self._template_stale_cache if k[0] == ident]:
+                self._template_stale_cache.pop(key, None)
+
+    def _template_stale(self, template):
+        path_str = template.get('path', '')
+        sig = template.get('signature') or {}
+        expected = (sig.get('bytes'), sig.get('mtime'))
+        if not path_str:
+            return True
+        if not _is_remote_path(path_str):
+            try:
+                stat = Path(path_str).stat()
+                return (stat.st_size, stat.st_mtime_ns) != expected
+            except OSError:
+                return True
+        key = (template.get('id', ''), path_str, expected[0], expected[1])
+        now = time.monotonic()
+        should_probe = False
+        with self._template_stale_lock:
+            entry = self._template_stale_cache.get(key)
+            if entry is not None and entry['checked_at'] > 0 and (now - entry['checked_at']) <= self.template_probe_ttl:
+                return entry['stale']
+            current_stale = entry['stale'] if entry is not None else False
+            if entry is None:
+                entry = {'stale': False, 'checked_at': 0.0, 'probing': True}
+                self._template_stale_cache[key] = entry
+                should_probe = True
+            elif not entry['probing']:
+                entry['probing'] = True
+                should_probe = True
+        if should_probe:
+            def _probe():
+                acquired = self._template_probe_sem.acquire(timeout=1.0)
+                if not acquired:
+                    with self._template_stale_lock:
+                        cur = self._template_stale_cache.get(key)
+                        if cur is not None:
+                            cur['probing'] = False
+                    return
+                try:
+                    try:
+                        stat = Path(path_str).stat()
+                        stale = (stat.st_size, stat.st_mtime_ns) != expected
+                    except OSError:
+                        stale = True
+                    with self._template_stale_lock:
+                        cur = self._template_stale_cache.get(key)
+                        if cur is not None:
+                            cur['stale'] = stale
+                            cur['checked_at'] = time.monotonic()
+                            cur['probing'] = False
+                finally:
+                    self._template_probe_sem.release()
+            threading.Thread(target=_probe, daemon=True, name='template-remote-probe').start()
+        return current_stale
+
     def state(self):
         with self.lock:
             self._snapshot_id += 1
@@ -130,11 +458,7 @@ class Service:
         result['renderEngine'] = rust_engine.engine_info(pref_settings)
         for template in result['templates']:
             template['compatibility'] = compatibility.current(template) or {'status':'pending','issues':[],'warnings':[]}
-            try:
-                stat = Path(template['path']).stat()
-                template['stale'] = (stat.st_size, stat.st_mtime_ns) != (template['signature']['bytes'], template['signature']['mtime'])
-            except OSError:
-                template['stale'] = True
+            template['stale'] = self._template_stale(template)
         result['cache'] = self.cache.summary()
         return result
 
@@ -146,6 +470,9 @@ class Service:
     def close(self):
         self.preview_session.close()
         self._verified_source = None
+
+    def shutdown_pools(self, wait=False):
+        self.thumbs.shutdown(wait=wait)
 
     def update(self, **values):
         with self.lock:
@@ -305,6 +632,7 @@ class Service:
                     templates = [t for t in self.templates if t['id'] != item['id']] + [item]
                     self.save('templates.json', templates)
                     self.templates = templates
+                self._invalidate_template_probe(item['id'])
                 imported += 1
             except Exception as exc:
                 failures.append(Path(path).name + '：' + str(exc))
@@ -457,77 +785,164 @@ class Service:
     @staticmethod
     def input_images(folder, exclude=None, *, excluded_paths=None, recursive=True,
                      exclude_junk_dirs=False, junk_dir_keywords=None, excluded_dirs=None,
-                     prefer_png_over_jpg=False, restored_duplicates=None, filtered_duplicates=None):
-        from artwork_sources import discover
-        return discover(
+                     prefer_png_over_jpg=False, restored_duplicates=None, filtered_duplicates=None,
+                     scan_cache=None, refresh=False, return_hit=False):
+        return discover_cached(
+            scan_cache,
             folder, engine.EXTENSIONS, exclude=exclude, recursive=recursive,
             excluded_paths=excluded_paths, exclude_junk_dirs=exclude_junk_dirs,
             junk_dir_keywords=junk_dir_keywords, excluded_dirs=excluded_dirs,
             prefer_png_over_jpg=prefer_png_over_jpg, restored_duplicates=restored_duplicates,
-            filtered_duplicates=filtered_duplicates,
+            filtered_duplicates=filtered_duplicates, refresh=refresh, return_hit=return_hit,
         )
+
+    def get_artwork_thumbnail(self, key, *, epoch=None):
+        return self.thumbs.get_thumbnail_bytes(key, epoch=epoch)
 
     def artworks(self, folder, offset=0, limit=40, exclude=None, *, query='', skipped=None,
                  recursive=True, exclude_junk_dirs=False, junk_dir_keywords=None,
-                 prefer_png_over_jpg=False, restored_duplicates=None):
+                 prefer_png_over_jpg=False, restored_duplicates=None,
+                 defer_thumbs=False, refresh=False):
         offset=int(offset);limit=min(100,max(1,int(limit)))
         if offset<0:raise ValueError('图片分页位置不能为负数')
         if not str(folder).strip():
             raise ValueError('请选择存在的印花文件夹')
         if not isinstance(query, str) or len(query) > 500:
             raise ValueError('印花搜索词无效')
-        if type(recursive) is not bool or type(exclude_junk_dirs) is not bool or type(prefer_png_over_jpg) is not bool:
+        if (type(recursive) is not bool or type(exclude_junk_dirs) is not bool
+                or type(prefer_png_over_jpg) is not bool or type(defer_thumbs) is not bool
+                or type(refresh) is not bool):
             raise ValueError('印花读取规则参数无效')
         from artwork_selection import checked_paths, path_key
         skipped_keys = {path_key(path) for path in checked_paths([] if skipped is None else skipped, '跳过印花')}
         if restored_duplicates is not None:
             checked_paths(restored_duplicates, '恢复副本印花')
-        source = Path(folder).resolve()
+        source = Path(fast_resolved_str(folder))
+        # Allocate thumb epoch BEFORE scanning so a slow older directory finishing late
+        # never supersedes a newer view's active epoch and cancels its thumbnails with 409.
+        thumb_epoch = self.thumbs.next_epoch() if defer_thumbs else None
         excluded_paths=[]
         excluded_dirs=[]
         filtered_duplicates=[]
-        images=self.input_images(
+        images, from_cache = self.input_images(
             source, exclude, excluded_paths=excluded_paths, recursive=recursive,
             exclude_junk_dirs=exclude_junk_dirs, junk_dir_keywords=junk_dir_keywords,
             excluded_dirs=excluded_dirs, prefer_png_over_jpg=prefer_png_over_jpg,
             restored_duplicates=restored_duplicates, filtered_duplicates=filtered_duplicates,
+            scan_cache=self.scan_cache, refresh=refresh, return_hit=True,
         )
-        files=[]
-        from artwork_sources import cached_thumbnail, source_key
         needle = query.strip().replace('\\', '/').casefold()
         filtered = [path for path in images if needle in source_key(path, source).casefold()] if needle else images
         offset = min(offset, (max(0, len(filtered)-1) // limit) * limit)
-        skipped_count = sum(os.path.normcase(str(path)) in skipped_keys for path in images) if skipped_keys else 0
-        cache=self.root/'artworks'
-        for path in filtered[offset:offset+limit]:
-            resolved=path.resolve()
-            label=source_key(path,source)
-            kind='triptych' if path.is_dir() else 'image'
-            try:
-                thumbnail,width,height,has_alpha=cached_thumbnail(path,cache,resolved)
-                files.append(dict(path=str(resolved),name=label,kind=kind,url='/media/artworks/'+thumbnail.name,
-                                  width=width,height=height,has_alpha=has_alpha))
-            except (OSError,ValueError) as exc:
-                files.append(dict(path=str(resolved),name=label,kind=kind,url='',width=0,height=0,
-                                  has_alpha=False,error='图片无法读取：'+str(exc)))
-        cached=sorted((p for p in cache.glob('*.png') if not p.is_symlink()),key=lambda p:p.stat().st_mtime,reverse=True)
-        for path in cached[512:]:
-            if path.resolve().parent==cache.resolve() and len(path.stem)==64:
-                path.unlink(missing_ok=True)
+        skipped_count = sum(path_key(path) in skipped_keys for path in images) if skipped_keys else 0
+        page_paths = filtered[offset:offset+limit]
+        is_remote_source = _is_remote_path(source)
+        files = []
+
+        if defer_thumbs:
+            prefetch_keys = []
+            for path in page_paths:
+                resolved = fast_resolved_str(path)
+                label = source_key(path, source)
+                is_dir = fast_is_dir(path, extensions=engine.EXTENSIONS)
+                kind = 'triptych' if is_dir else 'image'
+                try:
+                    sig = fast_signature(path)
+                    key = thumbnail_cache_key(resolved, sig)
+                    hit = self.thumbs.lookup_cached(key)
+                    if hit is not None:
+                        width, height, has_alpha = hit
+                        files.append(dict(
+                            path=resolved, name=label, kind=kind,
+                            url='/media/artworks/' + key + '.png',
+                            thumb_key=key, thumb_ready=True,
+                            width=width, height=height, has_alpha=has_alpha,
+                        ))
+                    else:
+                        self.thumbs.register_pending(key, path, resolved, sig, thumb_epoch)
+                        prefetch_keys.append(key)
+                        files.append(dict(
+                            path=resolved, name=label, kind=kind,
+                            url=f'/api/artwork-thumb?key={key}&epoch={thumb_epoch}',
+                            thumb_key=key, thumb_ready=False,
+                            width=0, height=0, has_alpha=False,
+                        ))
+                except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                    files.append(dict(
+                        path=resolved, name=label, kind=kind, url='',
+                        thumb_key='', thumb_ready=False, width=0, height=0,
+                        has_alpha=False, error='图片无法读取：' + str(exc),
+                    ))
+            if prefetch_keys and thumb_epoch >= self.thumbs.current_epoch:
+                self.thumbs.schedule_prefetch(prefetch_keys, thumb_epoch)
+        else:
+            pending_tasks = []
+            slots = []
+            for path in page_paths:
+                resolved = fast_resolved_str(path)
+                label = source_key(path, source)
+                is_dir = fast_is_dir(path, extensions=engine.EXTENSIONS)
+                kind = 'triptych' if is_dir else 'image'
+                try:
+                    sig = artwork_signature(path) if (from_cache and not is_remote_source) else fast_signature(path)
+                    key = thumbnail_cache_key(resolved, sig)
+                    hit = self.thumbs.lookup_cached(key)
+                    if hit is not None:
+                        width, height, has_alpha = hit
+                        slots.append(('ok', dict(
+                            path=resolved, name=label, kind=kind,
+                            url='/media/artworks/' + key + '.png',
+                            thumb_key=key, thumb_ready=True,
+                            width=width, height=height, has_alpha=has_alpha,
+                        )))
+                    else:
+                        pending_tasks.append((key, path, resolved, sig))
+                        slots.append(('pending', (key, resolved, label, kind)))
+                except (OSError, ValueError) as exc:
+                    slots.append(('ok', dict(
+                        path=resolved, name=label, kind=kind, url='',
+                        thumb_key='', thumb_ready=False, width=0, height=0,
+                        has_alpha=False, error='图片无法读取：' + str(exc),
+                    )))
+            generated = self.thumbs.generate_sync_batch(pending_tasks) if pending_tasks else {}
+            for tag, payload in slots:
+                if tag == 'ok':
+                    files.append(payload)
+                    continue
+                key, resolved, label, kind = payload
+                outcome = generated.get(key)
+                if isinstance(outcome, Exception) or outcome is None:
+                    files.append(dict(
+                        path=resolved, name=label, kind=kind, url='',
+                        thumb_key=key, thumb_ready=False, width=0, height=0,
+                        has_alpha=False, error='图片无法读取：' + str(outcome or '生成缩略图失败'),
+                    ))
+                else:
+                    thumb_path, width, height, has_alpha = outcome
+                    files.append(dict(
+                        path=resolved, name=label, kind=kind,
+                        url='/media/artworks/' + thumb_path.name,
+                        thumb_key=key, thumb_ready=True,
+                        width=width, height=height, has_alpha=has_alpha,
+                    ))
+
         excluded_dirs_summary = dict(
             dir_count=len(excluded_dirs),
             image_count=sum(item['image_count'] for item in excluded_dirs),
             dirs=excluded_dirs[:100],
         )
-        return dict(folder=str(source),total=len(filtered),total_all=len(images),skipped_count=skipped_count,
-                    offset=offset,files=files,excluded_count=len(excluded_paths),
-                    excluded_total=len(excluded_paths),
-                    excluded=[source_key(path,source) for path in excluded_paths[:100]],
-                    excluded_dirs=excluded_dirs[:100],
-                    excluded_dirs_summary=excluded_dirs_summary,
-                    auto_filtered_duplicates=filtered_duplicates[:200],
-                    auto_filtered_duplicates_count=len(filtered_duplicates),
-                    filtered_duplicates_total=len(filtered_duplicates))
+        result = dict(folder=str(source),total=len(filtered),total_all=len(images),skipped_count=skipped_count,
+                      offset=offset,files=files,excluded_count=len(excluded_paths),
+                      excluded_total=len(excluded_paths),
+                      excluded=[source_key(path,source) for path in excluded_paths[:100]],
+                      excluded_dirs=excluded_dirs[:100],
+                      excluded_dirs_summary=excluded_dirs_summary,
+                      auto_filtered_duplicates=filtered_duplicates[:200],
+                      auto_filtered_duplicates_count=len(filtered_duplicates),
+                      filtered_duplicates_total=len(filtered_duplicates))
+        if thumb_epoch is not None:
+            result['thumb_epoch'] = thumb_epoch
+        return result
 
     @staticmethod
     def output_directory(value, input_folder=''):
@@ -634,6 +1049,7 @@ class Service:
                 junk_dir_keywords=settings.get('junk_dir_keywords'),
                 prefer_png_over_jpg=bool(settings.get('prefer_png_over_jpg', False)),
                 restored_duplicates=settings.get('restored_duplicate_artworks'),
+                scan_cache=self.scan_cache,
             )
             if not images:raise ValueError('印花文件夹里没有支持的图片')
             source = images[0]
@@ -651,15 +1067,24 @@ class Service:
                 slot = next(slots(data['scenes'][scene]['ops']), None)
                 if slot is None:raise ValueError('这个场景是固定图，没有可调整的印花层，请选择换图场景')
                 stage = tuple(slot['native_size'])
-                artwork = engine.load_image(source,preserve_alpha=settings['fit'] in ('auto','cover_bleed'))
+                base_artwork, owns_base = self.preview_session.load_artwork(source)
+                borrowed_id = None if owns_base else id(base_artwork)
+                artwork = engine.normalize_edge_alpha(
+                    base_artwork, preserve_alpha=settings['fit'] in ('auto', 'cover_bleed'),
+                )
                 try:
                     if settings.get('trim') and settings['fit']!='auto':
                         bounds=artwork.getchannel('A').getbbox()
                         if bounds:
-                            cropped=artwork.crop(bounds);artwork.close();artwork=cropped
+                            cropped=artwork.crop(bounds)
+                            if id(artwork) != borrowed_id:
+                                artwork.close()
+                            artwork=cropped
                     if settings.get('brightness',0):
                         adjusted=engine.adjust_artwork_brightness(artwork,settings['brightness'])
-                        artwork.close();artwork=adjusted
+                        if id(artwork) != borrowed_id:
+                            artwork.close()
+                        artwork=adjusted
                     prepared, layout = engine.prepare_placement_artwork(artwork,stage,settings['fit'],settings.get('fit_policy',1),settings.get('orientation','original'),settings.get('rotation',0))
                     try:
                         thumb=prepared.copy();thumb.thumbnail((1600,1600),Image.Resampling.LANCZOS)
@@ -674,8 +1099,13 @@ class Service:
                         for old in sorted(folder.glob('*.png'),key=lambda p:p.stat().st_mtime,reverse=True)[16:]:
                             if not old.is_symlink() and old.resolve().parent==folder.resolve():old.unlink()
                     finally:
-                        if prepared is not artwork:prepared.close()
-                finally:artwork.close()
+                        if prepared is not artwork and id(prepared) != borrowed_id:
+                            prepared.close()
+                finally:
+                    if id(artwork) != borrowed_id:
+                        artwork.close()
+                    if owns_base and artwork is not base_artwork:
+                        base_artwork.close()
         return self.start('editor',work)
 
     def preview(self, ident, source, settings, scene=None, draft=False):
@@ -695,6 +1125,7 @@ class Service:
                 junk_dir_keywords=settings.get('junk_dir_keywords'),
                 prefer_png_over_jpg=bool(settings.get('prefer_png_over_jpg', False)),
                 restored_duplicates=settings.get('restored_duplicate_artworks'),
+                scan_cache=self.scan_cache,
             )
             if not images:
                 raise ValueError('印花文件夹里没有支持的图片')
@@ -703,7 +1134,6 @@ class Service:
             raise ValueError('请选择一张印花图片或印花文件夹')
         def work():
             manifest = self.manifest(template)
-            from artwork_sources import signature as artwork_signature
             preview_stamp=list(artwork_signature(source))
             with self.preview_session.use(manifest, draft=draft) as renderer:
                 fit_info=[]
@@ -716,44 +1146,59 @@ class Service:
                         if op.get('base_op'):collect([op['base_op']])
                 for candidate_scene in self.preview_session.renderer.data['scenes']:
                     if not candidate_scene.get('fixed'):collect(candidate_scene['ops'])
-                need_fit = bool(source.is_file() and native_sizes and (settings['fit']=='auto' or 'orientation' in settings))
-                if source.is_file() and native_sizes:
-                    artwork=engine.load_image(source,preserve_alpha=True)
-                    try:
+                preloaded = None
+                owns_preloaded = False
+                is_single_file = not fast_is_dir(source, extensions=engine.EXTENSIONS)
+                if is_single_file:
+                    preloaded, owns_preloaded = self.preview_session.load_artwork(source, sig=tuple(preview_stamp))
+                try:
+                    if preloaded is not None and native_sizes:
                         from accessory_outline import inspect_acrylic_artwork
-                        acrylic_inspection = inspect_acrylic_artwork(artwork)
-                        if need_fit:
-                            direction_source=engine.prepare_cover_artwork(artwork) if settings['fit']=='cover_bleed' else artwork
-                            turned={0:direction_source}
+                        acrylic_inspection = inspect_acrylic_artwork(preloaded)
+                    if preloaded is not None and native_sizes and (settings['fit']=='auto' or 'orientation' in settings):
+                        direction_source=engine.prepare_cover_artwork(preloaded) if settings['fit']=='cover_bleed' else preloaded
+                        turned={0:direction_source}
+                        try:
                             for size in sorted(native_sizes):
                                 direction=engine.orientation_info(direction_source,size,settings.get('orientation','original'),rotation=settings.get('rotation',0))
                                 angle=direction['rotation']
                                 if angle in (0,90,180,270) and angle not in turned:turned[angle]=engine.rotate_artwork(direction_source,angle)
                                 info=engine.auto_fit_info(turned.get(angle,direction_source),size,policy=settings.get('fit_policy',1)) if settings['fit']=='auto' else dict(mode=settings['fit'],reason={'contain':'等比完整放入','cover':'等比铺满、居中裁切','cover_bleed':'去白边后等比铺满','stretch':'拉伸填满'}[settings['fit']])
                                 fit_info.append(dict(size=list(size),mode=info['mode'],rotation=angle,reason=direction['reason']+'；'+info['reason']))
-                    finally:artwork.close()
-                destination = self.root / 'previews' / uuid.uuid4().hex
-                destination.mkdir()
-                previews = []
-                indices=list(range(len(renderer.data['scenes']))) if scene is None else [scene]
-                render_settings = dict(settings)
-                if draft and max(settings['width'], settings['height']) > 720:
-                    ratio = 720 / max(settings['width'], settings['height'])
-                    render_settings.update(width=max(1, round(settings['width'] * ratio)),
-                                           height=max(1, round(settings['height'] * ratio)))
-                for position, (name, image) in enumerate(renderer.render(source, render_settings,scene_indices=indices)):
-                    i=indices[position]
-                    if self.control.stop.is_set():
+                        finally:
+                            for angle, rotated in turned.items():
+                                if angle != 0 and rotated is not direction_source and rotated is not preloaded:
+                                    rotated.close()
+                            if direction_source is not preloaded:
+                                direction_source.close()
+                    destination = self.root / 'previews' / uuid.uuid4().hex
+                    destination.mkdir()
+                    previews = []
+                    indices=list(range(len(renderer.data['scenes']))) if scene is None else [scene]
+                    render_settings = dict(settings)
+                    if draft and max(settings['width'], settings['height']) > 720:
+                        ratio = 720 / max(settings['width'], settings['height'])
+                        render_settings.update(width=max(1, round(settings['width'] * ratio)),
+                                               height=max(1, round(settings['height'] * ratio)))
+                    render_iter = (renderer.render(source, render_settings, scene_indices=indices, preloaded_image=preloaded)
+                                   if preloaded is not None
+                                   else renderer.render(source, render_settings, scene_indices=indices))
+                    for position, (name, image) in enumerate(render_iter):
+                        i=indices[position]
+                        if self.control.stop.is_set():
+                            image.close()
+                            break
+                        # Preview is rendered with export settings so framing matches final output.
+                        image.save(destination / f'{i}.png', compress_level=1 if draft else 6)
+                        previews.append({'name': name, 'url': f'/media/previews/{destination.name}/{i}.png','scene_index':i})
                         image.close()
-                        break
-                    # Preview is rendered with export settings so framing matches final output.
-                    image.save(destination / f'{i}.png', compress_level=1 if draft else 6)
-                    previews.append({'name': name, 'url': f'/media/previews/{destination.name}/{i}.png','scene_index':i})
-                    image.close()
-                    self.update(progress=position + 1, total=len(indices), message='生成场景 ' + name)
-                self.update(preview=previews, preview_quality='draft' if draft else 'full', preview_signature=preview_stamp, preview_manifest=hashlib.sha256(manifest.read_bytes()).hexdigest(), preview_fit=fit_info, preview_acrylic_inspection=acrylic_inspection, preview_template_id=template['id'], preview_settings=settings,
-                            preview_source=requested_source, preview_scenes=[
-                                {k: s.get(k,{}) for k in ('id', 'mode', 'targets', 'artwork_roles')} for s in template['scenes']])
+                        self.update(progress=position + 1, total=len(indices), message='生成场景 ' + name)
+                    self.update(preview=previews, preview_quality='draft' if draft else 'full', preview_signature=preview_stamp, preview_manifest=hashlib.sha256(manifest.read_bytes()).hexdigest(), preview_fit=fit_info, preview_acrylic_inspection=acrylic_inspection, preview_template_id=template['id'], preview_settings=settings,
+                                preview_source=requested_source, preview_scenes=[
+                                    {k: s.get(k,{}) for k in ('id', 'mode', 'targets', 'artwork_roles')} for s in template['scenes']])
+                finally:
+                    if owns_preloaded and preloaded is not None:
+                        preloaded.close()
             # Keep recent previews only; paths checked before any recursive removal.
             import shutil
             folders = sorted((p for p in (self.root / 'previews').iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -788,7 +1233,7 @@ class Service:
             else:
                 if not data.get('input') or not Path(data['input']).is_dir():
                     raise ValueError('请先选择印花文件夹或预览样图')
-                source = batch_inputs(engine, Path(data['input']).resolve(), settings, 1)[0][0]
+                source = batch_inputs(engine, Path(data['input']).resolve(), settings, 1, scan_cache=self.scan_cache)[0][0]
             compatibility.require(template)
             identity = file_identity(template['path'])
             if (catalog.fingerprint(template['path'])['sha256'] != template['digest']
@@ -837,7 +1282,7 @@ class Service:
         candidates = (self.input_images(
             folder, exclude, recursive=recursive, exclude_junk_dirs=exclude_junk_dirs,
             junk_dir_keywords=junk_dir_keywords, prefer_png_over_jpg=prefer_png_over_jpg,
-            restored_duplicates=restored_duplicates,
+            restored_duplicates=restored_duplicates, scan_cache=self.scan_cache,
         ) if folder.strip() else [])
         candidates.extend(Path(path) for path in added
                           if Path(path).is_file() and Path(path).suffix.lower() in engine.EXTENSIONS)
@@ -1032,7 +1477,7 @@ class Service:
             raise ValueError('印花目录必须与 NAS 本机工作目录分开')
         limit = int(limit)
         if recorded_files is None:
-            files = batch_inputs(engine, source, settings, limit)
+            files = batch_inputs(engine, source, settings, limit, scan_cache=None if resume else self.scan_cache)
         else:
             files = []
             for name, size, stamp in recorded_files:
@@ -1049,7 +1494,7 @@ class Service:
             for template_name, scenes in scene_numbers:
                 plan_outputs(files, len(scenes), settings, engine.safe_name, source, template_name)
         plan = dict(templates=templates, input=str(source), output=str(output), settings=settings, limit=limit,
-                    files=[[path.relative_to(source).as_posix(), size, stamp] for path, size, stamp in files],
+                    files=[[fast_relative_posix(path, source), size, stamp] for path, size, stamp in files],
                     scene_selection=copy.deepcopy(scene_selection), scene_numbers=scene_numbers, flat_plans=flat_plans,
                     has_transient_exclusions=bool(excluded_paths),
                     had_base_skipped_key=has_base_skipped,
@@ -1482,4 +1927,5 @@ class Service:
             self.close()
             self.templates = [t for t in self.templates if t['id'] != ident]
             self.save('templates.json', self.templates)
+        self._invalidate_template_probe(ident)
         return {'ok': True}
