@@ -148,12 +148,14 @@ class NasExportTests(unittest.TestCase):
         entered, release, lock = threading.Event(), threading.Event(), threading.Lock()
         real = smb.publish_jpeg
         active = peak = 0
+        limit = self.app.nas.image_writer_limit
+        self.assertGreaterEqual(limit, 4)
         def gated(target, source, expected, *, reserved):
             nonlocal active, peak
             with lock:
                 active += 1
                 peak = max(peak, active)
-                if active == 2:
+                if active == limit:
                     entered.set()
             try:
                 if not release.wait(8):
@@ -172,11 +174,11 @@ class NasExportTests(unittest.TestCase):
                 self.assertFalse(self.request(first).exists())
                 direct = self.start()
                 self.until(lambda: self.app.nas.status(direct)['status'] == 'publishing', '单批未开始交付')
-                self.assertEqual(peak, 2)
+                self.assertEqual(peak, limit)
             finally:
                 release.set()
             self.wait()
-        self.assertEqual(peak, 2)
+        self.assertEqual(peak, limit)
         for ident, operator, count in [(first, 'peter', 6), (second, 'lily', 3), (direct, 'peter', 6)]:
             info = self.app.nas.status(ident)
             raw = (self.share/'incoming/导出请求'/operator/(ident+'.json')).read_bytes()
@@ -198,11 +200,12 @@ class NasExportTests(unittest.TestCase):
         both, release, lock = threading.Event(), threading.Event(), threading.Lock()
         called = 0
         real = smb.publish_jpeg
+        limit = self.app.nas.image_writer_limit
         def gated(*args, **kwargs):
             nonlocal called
             with lock:
                 called += 1
-                if called == 2:
+                if called == limit:
                     both.set()
             if not release.wait(8):
                 raise TimeoutError('test gate')
@@ -217,7 +220,7 @@ class NasExportTests(unittest.TestCase):
                 release.set()
             self.wait()
         info = self.app.nas.status(ident)
-        self.assertEqual((info['status'], info['writtenImageCount'], called), ('upload_paused', 2, 2))
+        self.assertEqual((info['status'], info['writtenImageCount'], called), ('upload_paused', limit, limit))
         self.assertFalse(self.request(ident).exists())
         self.app.nas.control_upload(ident, 'resume')
         self.wait()
@@ -346,7 +349,8 @@ class NasExportTests(unittest.TestCase):
             self.wait()
         info = self.app.nas.status(ident)
         self.assertEqual(info['status'], 'staged')
-        self.assertIn(info['writtenImageCount'], (1,2))
+        self.assertGreaterEqual(info['writtenImageCount'], 1)
+        self.assertLessEqual(info['writtenImageCount'], self.app.nas.image_writer_limit)
         self.assertFalse(self.request(ident).exists())
         self.app.nas.shutdown()
         other = Service(self.app.root, nas_root=self.share)

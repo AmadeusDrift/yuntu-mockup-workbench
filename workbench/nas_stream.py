@@ -30,7 +30,8 @@ class RenderUploads:
             self.first_generated = self.first_generated or now
             if self.failure is None and not self.sealed:
                 self.queue.extend(entries)
-                while self.workers < 2 and self.workers < len(self.queue) + self.inflight:
+                limit = getattr(self.manager, 'image_writer_limit', 4)
+                while self.workers < limit and self.workers < len(self.queue) + self.inflight:
                     self.workers += 1
                     self.manager.image_workers.submit(self._work)
             report = self.generated == len(entries) or time.monotonic() - self.last_report >= .25

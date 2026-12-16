@@ -1091,6 +1091,16 @@ class Renderer:
         scale, offset_x, offset_y = placement_values(placement)
         opts = placement if isinstance(placement, dict) else {}
         import rust_engine
+        inner_parallel = opts.get('_inner_parallel', getattr(self, '_batch_inner_parallel', None))
+        disable_clip_roi = bool(opts.get('_disable_clip_roi', False))
+        disable_prescale = bool(opts.get('_disable_prescale', False))
+        extra_flags = {}
+        if inner_parallel is not None:
+            extra_flags['inner_parallel'] = bool(inner_parallel)
+        if disable_clip_roi:
+            extra_flags['disable_clip_roi'] = True
+        if disable_prescale:
+            extra_flags['disable_prescale'] = True
         if (artwork_session is not None
                 and type(handle).render_scene is rust_engine._DEFAULT_HANDLE_RENDER_SCENE):
             return handle.render_scene_prepared(
@@ -1110,6 +1120,7 @@ class Renderer:
                 normal_print_blend=bool(opts.get('normal_print_blend', False)),
                 allow_placement_overflow=bool(self.allow_placement_overflow),
                 performance_mode=opts.get('performance_mode', 'balanced'),
+                **extra_flags,
             )
         return handle.render_scene(
             scene_index,
@@ -1130,6 +1141,7 @@ class Renderer:
             normal_print_blend=bool(opts.get('normal_print_blend', False)),
             allow_placement_overflow=bool(self.allow_placement_overflow),
             performance_mode=opts.get('performance_mode', 'balanced'),
+            **extra_flags,
         )
 
     def scaled_preview(self, max_edge=720):

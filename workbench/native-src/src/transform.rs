@@ -293,6 +293,103 @@ pub fn transform_affine_rgba(
     dst
 }
 
+/// Parallel perspective bicubic projection directly into a tight ROI buffer `dst`
+/// of size `(x1 - x0) x (y1 - y0)` representing scene sub-rectangle `roi = [x0, y0, x1, y1]`
+/// inside a full scene of `(scene_w, scene_h)`.
+/// Bit-for-bit identical to `project_perspective_rgba` inside `roi`, with zero full-canvas allocation.
+pub fn project_perspective_rgba_roi(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    dst: &mut [u8],
+    scene_w: usize,
+    scene_h: usize,
+    roi: [usize; 4],
+    coeff: [f64; 8],
+    mask: Option<&[u8]>,
+    rgb_lut: Option<&[[u8; 256]; 3]>,
+    opacity: u8,
+) {
+    let [x0, y0, x1, y1] = roi;
+    let x0 = x0.min(scene_w);
+    let x1 = x1.min(scene_w);
+    let y0 = y0.min(scene_h);
+    let y1 = y1.min(scene_h);
+    if x0 >= x1 || y0 >= y1 || scene_w == 0 || scene_h == 0 {
+        return;
+    }
+    let bw = x1 - x0;
+    let bh = y1 - y0;
+    let row_bytes = bw * 4;
+    if dst.len() < bh * row_bytes {
+        return;
+    }
+    let [a, b, c, d, e, f, g, h] = coeff;
+
+    let process_row = |rel_y: usize, out_row: &mut [u8]| {
+        let y = y0 + rel_y;
+        let py = y as f64 + 0.5;
+        let by_c = b * py + c;
+        let ey_f = e * py + f;
+        let hy_1 = h * py + 1.0;
+        let m_row = mask.map(|m| &m[y * scene_w..(y + 1) * scene_w]);
+
+        for rel_x in 0..bw {
+            let x = x0 + rel_x;
+            let mv = if let Some(mr) = m_row {
+                let v = mr[x];
+                if v == 0 {
+                    out_row[rel_x * 4..rel_x * 4 + 4].fill(0);
+                    continue;
+                }
+                v
+            } else {
+                255
+            };
+            let px = x as f64 + 0.5;
+            let denom = g * px + hy_1;
+            if denom.abs() < 1e-12 {
+                out_row[rel_x * 4..rel_x * 4 + 4].fill(0);
+                continue;
+            }
+            let inv_d = 1.0 / denom;
+            let sx = (a * px + by_c) * inv_d;
+            let sy = (d * px + ey_f) * inv_d;
+            let mut rgba = sample_bicubic_rgba_fill(src, sw, sh, sx, sy, [0, 0, 0, 0]);
+            if rgba[3] != 0 {
+                if let Some(lut) = rgb_lut {
+                    rgba[0] = lut[0][rgba[0] as usize];
+                    rgba[1] = lut[1][rgba[1] as usize];
+                    rgba[2] = lut[2][rgba[2] as usize];
+                }
+                let mut al = rgba[3] as u32;
+                if mv != 255 {
+                    al = (al * mv as u32) / 255;
+                }
+                if opacity != 255 {
+                    al = ((al as f32) * (opacity as f32) / 255.0).round_ties_even() as u32;
+                }
+                rgba[3] = al as u8;
+            }
+            out_row[rel_x * 4..rel_x * 4 + 4].copy_from_slice(&rgba);
+        }
+    };
+
+    if crate::use_rayon() && bw * bh >= 16_384 {
+        dst[..bh * row_bytes]
+            .par_chunks_exact_mut(row_bytes)
+            .enumerate()
+            .for_each(|(rel_y, out_row)| process_row(rel_y, out_row));
+    } else {
+        for (rel_y, out_row) in dst[..bh * row_bytes]
+            .chunks_exact_mut(row_bytes)
+            .enumerate()
+        {
+            process_row(rel_y, out_row);
+        }
+    }
+}
+
 /// Parallel perspective bicubic projection matching Pillow `Image.Transform.PERSPECTIVE` + `BICUBIC`.
 /// Supports optional bounding box, optional mask, and optional fused RGB LUT (`curves_lut` / `color_overlay_lut`).
 pub fn project_perspective_rgba(

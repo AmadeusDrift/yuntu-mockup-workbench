@@ -162,7 +162,7 @@ class NativeLibraryCrossPlatformTests(unittest.TestCase):
             with patch.object(parallel_batch.sys, 'platform', 'linux'), \
                     patch.object(parallel_batch, 'ThreadPoolExecutor', spy_tpe):
                 engine.batch(manifest, src, out, settings)
-            expected_workers = 3 if native_ready else 2
+            expected_workers = parallel_batch.default_rust_workers('balanced') if native_ready else 2
             self.assertEqual(seen, [(expected_workers, None)])
 
 

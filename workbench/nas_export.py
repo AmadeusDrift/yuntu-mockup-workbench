@@ -160,6 +160,7 @@ def check_inventory(rows, items):
 
 
 class NasExports:
+    image_writer_limit = 4
     poll_interval = 5
     poll_seconds = 90
     reconnect_interval = 15
@@ -184,7 +185,7 @@ class NasExports:
         self.cleanup_threads = {}
         self.cleanup_disk = threading.Semaphore(1)
         self.closed = threading.Event()
-        self.image_workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix='nas-jpg')
+        self.image_workers = ThreadPoolExecutor(max_workers=self.image_writer_limit, thread_name_prefix='nas-jpg')
         self.delivery_changed = threading.Condition(service.lock)
         self.pending_uploads = {}  # FIFO insertion order, each value is the next eligible monotonic time.
         self.delivery_thread = None
@@ -683,7 +684,7 @@ class NasExports:
                     self._checkpoint(control)
                     if failure is not None:
                         break
-                while (failure is None and len(pending) < 2 and next_index < len(items)
+                while (failure is None and len(pending) < self.image_writer_limit and next_index < len(items)
                        and not control.paused.is_set() and not control.stop.is_set() and not self.closed.is_set()):
                     if next_index not in confirmed:
                         pending.add(self.image_workers.submit(copy_one, next_index, items[next_index]))

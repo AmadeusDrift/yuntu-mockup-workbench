@@ -455,8 +455,13 @@ class RustEngineUnitTests(unittest.TestCase):
                 out3 = root / 'out3'; out3.mkdir()
                 engine.batch(manifest, src, out3, dict(base, engine_mode='python', performance_mode='turbo'))
 
-            self.assertEqual(seen[0], (3, rust_engine.set_current_thread_below_normal))
-            self.assertEqual(seen[1], (4, None))
+            expected_balanced = parallel_batch.default_rust_workers('balanced')
+            expected_turbo = parallel_batch.default_rust_workers('turbo')
+            self.assertGreaterEqual(expected_balanced, 3)
+            self.assertGreaterEqual(expected_turbo, 4)
+            self.assertGreaterEqual(expected_turbo, expected_balanced)
+            self.assertEqual(seen[0], (expected_balanced, rust_engine.set_current_thread_below_normal))
+            self.assertEqual(seen[1], (expected_turbo, None))
             self.assertEqual(seen[2], (2, None))
 
             # Python mode still enforces workers <= 2

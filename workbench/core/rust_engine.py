@@ -512,6 +512,9 @@ class RustTemplateHandle:
         normal_print_blend: bool = True,
         allow_placement_overflow: bool | None = None,
         performance_mode: str = 'balanced',
+        inner_parallel: bool | None = None,
+        disable_clip_roi: bool = False,
+        disable_prescale: bool = False,
     ) -> Image.Image:
         with self._lock:
             if self._closing or not self._handle.value:
@@ -562,6 +565,12 @@ class RustTemplateHandle:
             }
             if allow_placement_overflow is not None:
                 payload['allow_placement_overflow'] = bool(allow_placement_overflow)
+            if inner_parallel is not None:
+                payload['inner_parallel'] = bool(inner_parallel)
+            if disable_clip_roi:
+                payload['disable_clip_roi'] = True
+            if disable_prescale:
+                payload['disable_prescale'] = True
             params_bytes = json.dumps(payload, separators=(',', ':')).encode('utf-8')
 
             out_w = ctypes.c_uint32(0)
@@ -625,6 +634,9 @@ class RustTemplateHandle:
         normal_print_blend: bool = True,
         allow_placement_overflow: bool | None = None,
         performance_mode: str = 'balanced',
+        inner_parallel: bool | None = None,
+        disable_clip_roi: bool = False,
+        disable_prescale: bool = False,
     ) -> Image.Image:
         with self._lock:
             if self._closing or not self._handle.value:
@@ -666,6 +678,12 @@ class RustTemplateHandle:
             }
             if allow_placement_overflow is not None:
                 payload['allow_placement_overflow'] = bool(allow_placement_overflow)
+            if inner_parallel is not None:
+                payload['inner_parallel'] = bool(inner_parallel)
+            if disable_clip_roi:
+                payload['disable_clip_roi'] = True
+            if disable_prescale:
+                payload['disable_prescale'] = True
             params_bytes = json.dumps(payload, separators=(',', ':')).encode('utf-8')
 
             out_w = ctypes.c_uint32(0)
