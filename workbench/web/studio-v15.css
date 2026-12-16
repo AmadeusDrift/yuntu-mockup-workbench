@@ -1240,6 +1240,7 @@ input[type="checkbox"] {
    ========================================================================== */
 
 .v15-engine-panel {
+  position: relative;
   margin: 12px 0 0;
   padding: 11px 13px 10px;
   border-radius: var(--v15-r-lg);
@@ -3046,4 +3047,22 @@ dialog.naming-conflict-dialog::backdrop {
   .conflict-rename-box {
     grid-column: 1 / -1;
   }
+}
+
+.v15-form select.sr-only,
+.sr-only {
+  position: absolute !important;
+  top: 0;
+  left: 0;
+  width: 1px !important;
+  height: 1px !important;
+  min-width: 0 !important;
+  min-height: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  overflow: hidden !important;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  pointer-events: none;
 }
