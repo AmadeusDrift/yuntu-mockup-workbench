@@ -318,6 +318,7 @@ main[data-surface=workbench]{padding-top:12px}
 .quality-options summary {cursor:pointer;width:fit-content;font-weight:600;padding:3px 0}
 .quality-options-body {display:grid;gap:8px;margin:9px 0}
 .quality-options-body .check-label {display:flex;align-items:center;gap:8px}
+.quality-options-body .quality-hint {margin:0;color:var(--muted);font-size:12px;line-height:1.45}
 .quality-actions:empty,.batch-inspection [role=status]:empty {display:none}
 .quality-picker {border-left:2px solid var(--blue);padding-left:12px}
 .quality-picker p {color:var(--muted);margin:4px 0 8px}

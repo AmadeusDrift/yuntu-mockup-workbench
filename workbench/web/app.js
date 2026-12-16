@@ -30,11 +30,43 @@ const isPicked=path=>pickedArtworks().some(p=>artworkKey(p)===artworkKey(path));
 const skippedArtworks=()=>settings.skipped_artworks||[];
 const skippedKeys=()=>new Set(skippedArtworks().map(artworkKey));
 const pickedForExport=()=>{const skipped=skippedKeys();return pickedArtworks().filter(path=>!skipped.has(artworkKey(path)));};
+const templateQualityRequests = new Map();
+function templateQualitySignature(template){
+  if(!template)return '';
+  const scenes=(template.scenes||[]).map(s=>`${s.id}:${s.mode}:${(s.targets||[]).join(',')}`).join('|');
+  return `${template.id}:${template.digest||''}:${scenes}`;
+}
+function isTemplateQualityLoading(template){
+  return Boolean(template && templateQualityRequests.get(templateQualitySignature(template))==='loading');
+}
+async function ensureTemplateQuality(templateId){
+  const template=state.templates.find(t=>t.id===templateId);
+  if(!template||!connected)return;
+  if(template.compatibility?.scene_quality&&typeof template.compatibility.scene_quality==='object')return;
+  const sig=templateQualitySignature(template);
+  if(templateQualityRequests.has(sig))return;
+  templateQualityRequests.set(sig,'loading');
+  if(selectedId===template.id)paintQualityFields();
+  try{
+    const result=await request('/api/template/quality',{id:template.id});
+    templateQualityRequests.set(sig,'done');
+    const latest=state.templates.find(t=>t.id===template.id);
+    if(latest&&templateQualitySignature(latest)===sig&&result?.compatibility){
+      latest.compatibility=result.compatibility;
+      if(selectedId===latest.id)paintQualityFields();
+    }
+  }catch(_){
+    templateQualityRequests.delete(sig);
+    if(selectedId===template.id)paintQualityFields();
+  }
+}
 const sceneEditing=createSceneEditing(()=>{
   const template=currentTemplate(), scene=editorScenes()[editorSceneIndex];
   return {settings,scope:placementScope,art:artworkKey(source),get selected(){return pickedArtworks().map(artworkKey);},
     sceneKey:template&&scene?[template.id,template.digest,scene.id].join('/'):'',
-    fixed:scene?.mode==='fixed',get url(){return samplePage().files.find(item=>item.path===source)?.url;},capabilities:template?.compatibility?.scene_quality?.[scene?.id]};
+    fixed:scene?.mode==='fixed',get url(){return samplePage().files.find(item=>item.path===source)?.url;},
+    capabilities:template?.compatibility?.scene_quality?.[scene?.id],
+    capabilitiesLoading:isTemplateQualityLoading(template)};
 });
 const placement=new Proxy({}, {
   get(_,key){return sceneEditing.editingValue(key);},
@@ -354,6 +386,7 @@ function renderPage() {
   let replacement;
   $('#page-content').innerHTML = ({draft:nextBatch.markup,workbench:renderWorkbench,queue:taskQueue.render,adjust:artworkAdjust.render,templates:renderTemplates,history:renderHistory,cache:renderCache}[page])();
   if(page==='adjust')artworkAdjust.mount();
+  if(page==='workbench'&&workflowStep===3&&selectedId)void ensureTemplateQuality(selectedId);
   updateLocks(); filterTemplates(); updateQueueCount();
   paintEditor(); observeEditor();paintPreviewStatus();
   if(focusAttribute){
@@ -1684,7 +1717,7 @@ app.addEventListener('click', async (event)=> {
   else if(button.dataset.page) { navigate(button.dataset.page); }
   else if(button.dataset.action) await handleAction(button.dataset.action);
   else if(button.dataset.control) await action('/api/control',{action:button.dataset.control});
-  else if(button.dataset.configureTemplate) { selectedId=button.dataset.configureTemplate; renderPage(); }
+  else if(button.dataset.configureTemplate) { selectedId=button.dataset.configureTemplate; renderPage(); void ensureTemplateQuality(selectedId); }
   else if(button.dataset.overviewRemove){
     overviewSelected.delete(button.dataset.overviewRemove);
     overviewAdded.delete(button.dataset.overviewRemove);
@@ -1693,7 +1726,7 @@ app.addEventListener('click', async (event)=> {
   else if(button.dataset.artwork) selectSample(button.dataset.artwork);
   else if(button.dataset.sampleArtwork) selectSample(button.dataset.sampleArtwork,Number(button.dataset.sampleIndex));
   else if(button.dataset.sampleStep) await stepSample(Number(button.dataset.sampleStep));
-  else if(button.dataset.openTemplate) { selectedId=button.dataset.openTemplate; workflowStep=1; sceneSettingsOpen=true; navigate('workbench'); }
+  else if(button.dataset.openTemplate) { selectedId=button.dataset.openTemplate; workflowStep=1; sceneSettingsOpen=true; navigate('workbench'); void ensureTemplateQuality(selectedId); }
   else if(button.dataset.removeTemplate) {
     const template=state.templates.find(t=>t.id===button.dataset.removeTemplate);
     if(confirm(`从模板库移除“${template?.name||'此模板'}”？PSD 原文件会保留。`)) await action('/api/remove-template',{id:button.dataset.removeTemplate},'已从模板库移除');
@@ -1857,7 +1890,7 @@ app.addEventListener('change',async (event)=> {
   if(field.id==='overview-scene')overviewScene=Number(field.value);
   if(field.id==='junk-dir-keywords'){settings.junk_dir_keywords=field.value.split(/[,，]/).map(s=>s.trim()).filter(Boolean);if(input.trim())loadArtworks(0,false);savePreferences();}
   if(field.id==='input-exclude'){settings.input_exclude=field.value.split(/[,，]/).map(s=>s.trim()).filter(Boolean);overviewSelected.clear();loadArtworks(0,true);savePreferences();}
-  if(field.id==='template-select') { selectedId=field.value; renderPage(); }
+  if(field.id==='template-select') { selectedId=field.value; renderPage(); void ensureTemplateQuality(selectedId); }
   if(field.dataset.selectTemplate) { if(field.checked)selectedIds.add(field.dataset.selectTemplate);else selectedIds.delete(field.dataset.selectTemplate); renderPage(); }
   if(field.dataset.model==='input' && input.trim()!==artworkFolder)loadArtworks(0,true);
   if(field.dataset.model==='input' || field.dataset.model==='output')savePreferences();

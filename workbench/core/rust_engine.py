@@ -298,9 +298,11 @@ def _inspect_ops(ops):
 def can_render_scene(template_data, scene, artwork, settings=None) -> bool:
     """Decide whether one scene can be rendered by the Rust engine.
 
-    Any unsupported PSD feature, triptych artwork, accessory option, legacy
-    version <= 3 cache, or `engine_mode == 'python'` seamlessly returns False
-    so the caller falls back to the pure-Python renderer.
+    Any unsupported PSD feature, triptych artwork, chain/stake accessory scene,
+    legacy version <= 3 cache, or `engine_mode == 'python'` seamlessly returns
+    False so the caller falls back to the pure-Python renderer. Transparent
+    acrylic edges (`acrylic=True`) are preprocessed once per product and
+    rendered natively in Rust whenever the scene has no unsupported ops.
     """
     if not is_available():
         return False
@@ -310,8 +312,6 @@ def can_render_scene(template_data, scene, artwork, settings=None) -> bool:
     if not isinstance(template_data, dict) or template_data.get('version', 0) <= 3:
         return False
     if isinstance(artwork, dict):
-        return False
-    if opts.get('acrylic') or opts.get('match_hanging'):
         return False
     if not isinstance(scene, dict):
         return False

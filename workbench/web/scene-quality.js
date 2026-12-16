@@ -2,8 +2,16 @@ const positionKeys = ['scale','offset_x','offset_y'];
 const defaults = {acrylic:false, acrylic_width:2, match_hanging:false};
 
 export function createSceneEditing(context) {
-  let open = false;
+  let manualOpen = null;
+  let manualKey = '';
   let picking = null;
+  function effectiveCapabilities(state) {
+    const known = state.capabilities && typeof state.capabilities === 'object' ? state.capabilities : null;
+    return known || {acrylic: true, chain: false, stake: false};
+  }
+  function openKeyFor(state, caps) {
+    return (state.sceneKey || '') + ':' + (caps.chain || caps.stake ? '1' : '0');
+  }
   function local(state) {
     return state.settings.artwork_scene_placements?.[state.art]?.[state.sceneKey] || {};
   }
@@ -70,8 +78,17 @@ export function createSceneEditing(context) {
     return range;
   }
   function fields(esc) {
-    const state = context(), caps = state.capabilities;
-    if (state.fixed || !caps || !(caps.acrylic || caps.chain || caps.stake)) return '';
+    const state = context();
+    if (state.fixed || !state.sceneKey) return '';
+    const caps = effectiveCapabilities(state);
+    if (!(caps.acrylic || caps.chain || caps.stake)) return '';
+    const hasAccessory = Boolean(caps.chain || caps.stake);
+    const openKey = openKeyFor(state, caps);
+    if (manualKey !== openKey) {
+      manualKey = openKey;
+      manualOpen = null;
+    }
+    const isOpen = manualOpen !== null ? manualOpen : (hasAccessory || Boolean(picking));
     const override=local(state);
     const scoped=state.scope==='scene'?override:state.settings.artwork_placements?.[state.art]||{};
     const read = editingValue;
@@ -79,15 +96,20 @@ export function createSceneEditing(context) {
       (read(key)?'checked':'')+' data-edit>'+label+'</label>';
     const acrylic = caps.acrylic ? checkbox('acrylic','添加透明亚克力边')+(read('acrylic')?
       '<label>边宽 · 主体最长边的 %<input type="number" min="0.3" max="8" step="0.1" data-quality-field="acrylic_width" value="'+esc(read('acrylic_width'))+'" data-edit></label>':'') : '';
-    const attachment = caps.chain || caps.stake ? checkbox('match_hanging','让配件跟随印花轮廓') : '';
+    const attachment = hasAccessory ? checkbox('match_hanging','让配件跟随印花轮廓') : '';
+    const hint = caps.acrylic && !hasAccessory
+      ? '<small class="quality-hint">'+(state.capabilitiesLoading
+        ? '正在检测模板链条与插杆图层，当前可先开启透明亚克力边'
+        : '当前模板未检测到独立链条或插杆图层，仅显示亚克力边')+'</small>'
+      : '';
     const buttons = read('match_hanging') && state.url ? [[caps.chain,'attachment_points','校正挂点'],[caps.stake,'stake_point','校正插杆位置']]
       .filter(([available])=>available).map(([,key,name])=>'<button type="button" data-quality-pick="'+key+'" data-edit>'+name+'</button>').join('') : '';
     const custom = Object.keys(scoped).filter(key=>Object.hasOwn(defaults,key));
     const reset = custom.length && state.scope !== 'all' ? '<button data-quality-reset data-edit>恢复默认配件设置</button>' : '';
     const calibrated = ['attachment_points','stake_point'].some(key=>Object.hasOwn(override,key));
     const auto = calibrated ? '<button data-quality-auto data-edit>恢复自动连接点</button>' : '';
-    return '<details class="quality-options" data-quality-details '+(open?'open':'')+'><summary>轮廓与配件</summary><div class="quality-options-body">'+
-      acrylic+attachment+'<div class="quality-actions">'+buttons+auto+reset+'</div>'+picker(state,esc)+'</div></details>';
+    return '<details class="quality-options" data-quality-details '+(isOpen?'open':'')+'><summary>轮廓与配件</summary><div class="quality-options-body">'+
+      acrylic+attachment+hint+'<div class="quality-actions">'+buttons+auto+reset+'</div>'+picker(state,esc)+'</div></details>';
   }
   function picker(state,esc) {
     if (!picking || picking.art!==state.art || picking.scene!==state.sceneKey) return '';
@@ -104,7 +126,8 @@ export function createSceneEditing(context) {
     if (!state.art || !state.sceneKey || !state.url) return;
     const saved=effective(key);
     picking={key,art:state.art,scene:state.sceneKey,index:0,confirmed:saved?[true,true]:[false,false],points:structuredClone(saved || (key==='attachment_points'?[[.25,.15],[.75,.15]]:[[.5,.90]]))};
-    open=true;
+    manualKey = openKeyFor(state, effectiveCapabilities(state));
+    manualOpen = true;
   }
   function setPoint(axis,value) {
     if (picking && Number.isFinite(value)) {
@@ -121,5 +144,10 @@ export function createSceneEditing(context) {
     write(picking.key,picking.points,'scene');picking=null;return true;
   }
   return {effective,editingValue,write,fields,scopeFields,scopeLabel,start,setPoint,next,positionKeys,clear,
-    closePicker(){picking=null;},setOpen(value){open=value;}};
+    closePicker(){picking=null;},
+    setOpen(value){
+      const state = context();
+      manualKey = openKeyFor(state, effectiveCapabilities(state));
+      manualOpen = Boolean(value);
+    }};
 }

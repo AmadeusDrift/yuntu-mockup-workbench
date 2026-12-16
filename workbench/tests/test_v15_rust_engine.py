@@ -382,8 +382,10 @@ class RustEngineUnitTests(unittest.TestCase):
         simple_slot = {'kind': 'slot', 'native_size': [40, 40], 'quad': [[0, 0], [40, 0], [40, 40], [0, 40]]}
         art = Image.new('RGBA', (40, 40), (200, 100, 50, 255))
 
-        # Baseline eligible
+        # Baseline eligible (including acrylic=True on scenes without chain/stake ops)
         self.assertTrue(rust_engine.can_render_scene(base_tpl, {'width': 40, 'height': 40, 'ops': [simple_slot]}, art, {'engine_mode': 'auto'}))
+        self.assertTrue(rust_engine.can_render_scene(base_tpl, {'width': 40, 'height': 40, 'ops': [simple_slot]}, art, {'acrylic': True}))
+        self.assertTrue(rust_engine.can_render_scene(base_tpl, {'width': 40, 'height': 40, 'ops': [simple_slot]}, art, {'acrylic': True, 'match_hanging': True}))
 
         # All explicit fallback conditions
         unsupported_cases = [
@@ -393,11 +395,9 @@ class RustEngineUnitTests(unittest.TestCase):
             ('artwork_role', base_tpl, {'ops': [{**simple_slot, 'artwork_role': 'left'}]}, art, {}),
             ('warp', base_tpl, {'ops': [{**simple_slot, 'warp': 'warp_0001.npz'}]}, art, {}),
             ('gaussian_filter', base_tpl, {'ops': [{**simple_slot, 'gaussian_filter': {'radius': 2, 'opacity': 1.0}}]}, art, {}),
-            ('hanging_chain', base_tpl, {'ops': [{'kind': 'hanging_chain', 'asset': 'a.png'}]}, art, {}),
+            ('hanging_chain', base_tpl, {'ops': [{'kind': 'hanging_chain', 'asset': 'a.png'}]}, art, {'match_hanging': True}),
             ('unmatched_asset', base_tpl, {'ops': [{'kind': 'group', 'ops': [], 'unmatched_asset': 'u.png'}]}, art, {}),
-            ('stake', base_tpl, {'ops': [{**simple_slot, 'stake': {'asset': 'r.png'}}]}, art, {}),
-            ('acrylic', base_tpl, {'ops': [simple_slot]}, art, {'acrylic': True}),
-            ('match_hanging', base_tpl, {'ops': [simple_slot]}, art, {'match_hanging': True}),
+            ('stake', base_tpl, {'ops': [{**simple_slot, 'stake': {'asset': 'r.png'}}]}, art, {'match_hanging': True}),
             ('adjustment', base_tpl, {'ops': [{'kind': 'adjustment', 'lut': list(range(256))}]}, art, {}),
             ('dimension_axis', base_tpl, {'ops': [{'kind': 'group', 'ops': [], 'dimension_axis': 'horizontal'}]}, art, {}),
         ]

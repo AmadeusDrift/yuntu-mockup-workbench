@@ -115,6 +115,8 @@ def create_server(service, port=0, identity=None):
                     result = service.scan(data['paths'])
                 elif route == '/api/template':
                     result = service.configure(data['id'], data['scenes'])
+                elif route == '/api/template/quality':
+                    result = service.ensure_template_quality(data['id'])
                 elif route == '/api/preview':
                     result = service.preview(data['id'], data['source'], data['settings'], data.get('scene'), data.get('draft', False))
                 elif route == '/api/queue/preview':

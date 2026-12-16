@@ -165,6 +165,30 @@ class Compiler:
         image.save(self.folder / name)
         return name
 
+    _FILL_OPACITY_SPECIAL_MODES = frozenset((
+        'color_burn', 'linear_burn', 'color_dodge', 'linear_dodge',
+        'vivid_light', 'linear_light', 'hard_mix', 'difference',
+    ))
+
+    @staticmethod
+    def has_enabled_effects(layer):
+        if not layer.has_effects():
+            return False
+        effects = getattr(layer, 'effects', None)
+        if effects is None:
+            return True
+        if getattr(effects, 'enabled', True) is False:
+            return False
+        return any(getattr(effect, 'enabled', True) for effect in effects)
+
+    @staticmethod
+    def effective_opacity(layer):
+        opacity = int(getattr(layer, 'opacity', 255))
+        fill_opacity = int(getattr(layer, 'fill_opacity', 255))
+        if fill_opacity == 255:
+            return opacity
+        return round(opacity * fill_opacity / 255)
+
     def check_layer(self, layer, label):
         from psd_tools.constants import BlendMode, Tag
         if layer.kind=='artboard':
@@ -173,7 +197,14 @@ class Compiler:
         if layer.blend_mode != BlendMode.PASS_THROUGH and layer.blend_mode.name.lower() not in SUPPORTED_MODES:
             raise ValueError(label + '：暂不支持混合模式 ' + str(layer.blend_mode))
         if layer.fill_opacity != 255:
-            raise ValueError(label + '：暂不支持非 100% 的填充不透明度')
+            can_fold_fill = (
+                not layer.is_group()
+                and layer.kind in ('pixel', 'smartobject', 'type', 'shape')
+                and not self.has_enabled_effects(layer)
+                and self.blend_name(layer) not in self._FILL_OPACITY_SPECIAL_MODES
+            )
+            if not can_fold_fill:
+                raise ValueError(label + '：暂不支持非 100% 的填充不透明度')
         from blend_if import parse_blend_if
         try:blend_if=parse_blend_if(layer)
         except ValueError as exc:raise ValueError(label+'：'+str(exc)) from exc
@@ -196,8 +227,9 @@ class Compiler:
     @staticmethod
     def check_clip_base(layer, label, blend_if):
         from psd_tools.constants import BlendMode, Tag
-        if layer.opacity!=255:
-            raise ValueError(label+f'：剪贴基层不透明度为 {layer.opacity}/255，目前需为 100%')
+        eff_opacity = Compiler.effective_opacity(layer)
+        if eff_opacity != 255:
+            raise ValueError(label+f'：剪贴基层不透明度为 {eff_opacity}/255，目前需为 100%')
         if blend_if:
             raise ValueError(label+'：剪贴基层使用了混合颜色带，目前暂不支持此组合')
         if not layer.tagged_blocks.get_data(Tag.BLEND_CLIPPING_ELEMENTS,1):
@@ -374,7 +406,7 @@ class Compiler:
         if panels and mesh is not None:
             raise ValueError(label+'：暂不支持透视变形滤镜与网格变形组合')
         mask=self.mask(layer,size,label)
-        slot={'kind':'slot','native_size':native,'quad':quad,'opacity':layer.opacity,'blend':self.blend_name(layer),
+        slot={'kind':'slot','native_size':native,'quad':quad,'opacity':self.effective_opacity(layer),'blend':self.blend_name(layer),
               'mask':self.asset(mask) if mask and not validate_only else None,'shadow':self.shadow(layer,label,ignore_color_overlay=not legacy)}
         if not legacy and layer.has_effects() and any(effect.enabled and effect.name == 'ColorOverlay' for effect in layer.effects):
             # Normal overlays depend on each source RGB channel independently.
@@ -563,11 +595,12 @@ class Compiler:
                 if overlay_supported:
                     full=self.color_overlays(full,layer,here)
                 shadow=self.shadow(layer,here,ignore_color_overlay=overlay_supported)
-                if shadow and not layer.clipping:shadow=dict(shadow,opacity=shadow['opacity']*layer.opacity/255)
+                eff_opacity = self.effective_opacity(layer)
+                if shadow and not layer.clipping:shadow=dict(shadow,opacity=shadow['opacity']*eff_opacity/255)
                 if layer.clipping:
                     # The renderer draws the shadow inside the clipping group.
                     # Store the unattenuated alpha for the shadow's source shape.
-                    clip_stack['ops'].append({'kind':'static','asset':self.asset(full),'opacity':layer.opacity,
+                    clip_stack['ops'].append({'kind':'static','asset':self.asset(full),'opacity':eff_opacity,
                                              'shadow':shadow,'blend':self.blend_name(layer),'blend_if':blend_if})
                 elif index+1<len(layers) and layers[index+1].clipping:
                     self.check_clip_base(layer,here,blend_if)
@@ -579,13 +612,13 @@ class Compiler:
                     if shadow:
                         ink=add_shadow(Image.new('RGBA',size),full,shadow)
                         if ink.getbbox():ops.append({'kind':'static','asset':self.asset(ink)})
-                    ops.append({'kind':'static','asset':self.asset(apply_opacity(full,layer.opacity)),
+                    ops.append({'kind':'static','asset':self.asset(apply_opacity(full,eff_opacity)),
                                 'blend':self.blend_name(layer),'blend_if':blend_if})
                 else:
                     if run.fixed is not None:
-                        run.add_static(full,shadow,layer.opacity)
+                        run.add_static(full,shadow,eff_opacity)
                     static=add_shadow(static,full,shadow)
-                    full=apply_opacity(full,layer.opacity)
+                    full=apply_opacity(full,eff_opacity)
                     static=Image.alpha_composite(static,full)
         flush()
         return ops
@@ -1070,6 +1103,71 @@ class Renderer:
                 return index
         return None
 
+    @staticmethod
+    def _iter_ops(ops):
+        for op in ops:
+            yield op
+            if op.get('ops'):
+                yield from Renderer._iter_ops(op['ops'])
+            if op.get('base_op'):
+                yield from Renderer._iter_ops((op['base_op'],))
+
+    def _slot_edge_info(self):
+        data_id = id(self.data)
+        cached = getattr(self, '_cached_slot_edge_info', None)
+        if cached is not None and cached[0] == data_id:
+            return cached[1], cached[2]
+        largest = 0
+        is_draft = False
+        for scene in self.data.get('scenes', ()):
+            if scene.get('fixed'):
+                continue
+            for op in self._iter_ops(scene.get('ops', ())):
+                if op.get('kind') == 'slot':
+                    ns = op.get('native_size') or ()
+                    if len(ns) == 2:
+                        largest = max(largest, int(ns[0]), int(ns[1]))
+                    if op.get('preview_native_size'):
+                        is_draft = True
+        self._cached_slot_edge_info = (data_id, largest, is_draft)
+        return largest, is_draft
+
+    def _acrylic_work_edge(self, settings=None):
+        slot_edge, is_draft = self._slot_edge_info()
+        if slot_edge <= 0:
+            return None
+        if slot_edge <= 1280:
+            base = min(1600, max(720 if is_draft else 1024, math.ceil(slot_edge * 1.25)))
+        else:
+            base = min(2400, max(1600, slot_edge))
+        opts = settings if isinstance(settings, dict) else {}
+        scale_pct = placement_values(opts)[0]
+        if scale_pct > 100:
+            base = min(4096, math.ceil(base * scale_pct / 100.0))
+        return base
+
+    def _prepare_rust_acrylic(self, scene, artwork, options, prepared):
+        if scene.get('fixed') or not options.get('acrylic'):
+            return artwork, (prepared.get('_rust_session') if isinstance(prepared, dict) else None)
+        from accessory import prepare_scene_artwork
+        acrylic_art, _ = prepare_scene_artwork(
+            scene, artwork, options, prepared, max_edge=self._acrylic_work_edge(options)
+        )
+        session = None
+        if (isinstance(prepared, dict)
+                and '_rust_acrylic_sessions' in prepared
+                and self._get_rust_handle() is not None):
+            sessions = prepared['_rust_acrylic_sessions']
+            art_id = id(acrylic_art)
+            if art_id not in sessions:
+                import rust_engine
+                try:
+                    sessions[art_id] = rust_engine.RustArtworkSession.from_image(acrylic_art)
+                except Exception:
+                    sessions[art_id] = None
+            session = sessions[art_id]
+        return acrylic_art, session
+
     def _can_use_rust(self, scene, artwork, settings=None):
         if getattr(self, '_rust_owner', None) != id(self):
             return False
@@ -1181,10 +1279,11 @@ class Renderer:
         if self._can_use_rust(scene, artwork, opts):
             scene_index = self._scene_index(scene)
             if scene_index is not None:
+                rust_options = dict(opts, fit=mode, fit_policy=fit_policy, orientation=orientation, rotation=rotation)
+                rust_artwork, rust_session = self._prepare_rust_acrylic(scene, artwork, rust_options, prepared)
                 try:
-                    rust_session = prepared.get('_rust_session') if isinstance(prepared, dict) else None
                     rendered = self._render_scene_rust(
-                        scene_index, scene, artwork, mode,
+                        scene_index, scene, rust_artwork, mode,
                         fit_policy=fit_policy, orientation=orientation,
                         rotation=rotation, placement=opts,
                         target=(0, 0), output_format='rgba',
@@ -1197,7 +1296,7 @@ class Renderer:
         self._ensure_python_assets()
         from accessory import prepare_scene_artwork, render_chain, render_stake
         options=dict(placement or {},fit=mode,fit_policy=fit_policy,orientation=orientation,rotation=rotation)
-        artwork,attachment=prepare_scene_artwork(scene,artwork,options,prepared)
+        artwork,attachment=prepare_scene_artwork(scene,artwork,options,prepared,max_edge=self._acrylic_work_edge(opts))
         if artwork is not original_artwork:
             # Native fitted planes are shared across scenes of the same product.
             # Keep each acrylic width separate from the unmodified print.
@@ -1348,7 +1447,7 @@ class Renderer:
         from artwork_sources import group_members,validate_roles
         members=group_members(path)
         if members:validate_roles(self.data)
-        images={};prepared={}
+        images={};prepared={'_rust_acrylic_sessions': {}}
         brightness = settings.get('brightness', 0)
         keep_geometry = any(row.get('acrylic') or row.get('match_hanging')
                             for row in (settings,*settings.get('_source_scenes',{}).values()))
@@ -1390,11 +1489,15 @@ class Renderer:
             rust_eligible_scenes = [
                 self._can_use_rust(sc, None, for_scene(settings, sc))
                 for sc in target_scenes
-            ] if (not members and not keep_geometry and settings.get('engine_mode', 'auto') != 'python') else []
+            ] if (not members and settings.get('engine_mode', 'auto') != 'python') else []
             all_rust = bool(target_scenes) and bool(rust_eligible_scenes) and all(rust_eligible_scenes)
             any_rust = any(rust_eligible_scenes)
+            needs_plain_rust_session = any(
+                eligible and not sc.get('fixed') and not for_scene(settings, sc).get('acrylic')
+                for sc, eligible in zip(target_scenes, rust_eligible_scenes)
+            )
 
-            if all_rust and default_hooks and self._get_rust_handle() is not None:
+            if all_rust and not keep_geometry and default_hooks and self._get_rust_handle() is not None:
                 import rust_engine
                 try:
                     rust_session = rust_engine.RustArtworkSession.from_file(
@@ -1430,7 +1533,7 @@ class Renderer:
                         artwork.close()
                         artwork = adjusted
                     images[role]=artwork
-                if any_rust and not members and self._get_rust_handle() is not None:
+                if any_rust and needs_plain_rust_session and not members and self._get_rust_handle() is not None:
                     import rust_engine
                     try:
                         rust_session = rust_engine.RustArtworkSession.from_image(images['single'])
@@ -1441,6 +1544,18 @@ class Renderer:
         finally:
             if rust_session is not None:
                 rust_session.close()
+            for extra_session in prepared.get('_rust_acrylic_sessions', {}).values():
+                if extra_session is not None:
+                    extra_session.close()
+            owned_image_ids = {id(img) for img in images.values()}
+            for key, value in list(prepared.items()):
+                if isinstance(key, tuple) and key and key[0] == 'acrylic' and isinstance(value, tuple):
+                    for candidate in value:
+                        if candidate is not None and id(candidate) not in owned_image_ids and hasattr(candidate, 'close'):
+                            try:
+                                candidate.close()
+                            except Exception:
+                                pass
             for image in images.values():image.close()
 
     def _render_images(self,artwork,settings,prepared,scene_indices=None):
@@ -1473,16 +1588,33 @@ class Renderer:
             if ('render_scene' not in self.__dict__
                     and type(self).render_scene is _DEFAULT_RENDER_SCENE
                     and self._can_use_rust(scene, artwork, scene_settings)):
+                if scene.get('fixed'):
+                    rust_art = None
+                    scene_rust_session = None
+                else:
+                    rust_art = artwork
+                    scene_rust_session = rust_session
+                    if scene_settings.get('acrylic'):
+                        if artwork is None and lazy_loader is not None:
+                            artwork = lazy_loader()
+                        rust_options = dict(
+                            scene_settings,
+                            fit=settings['fit'],
+                            fit_policy=settings.get('fit_policy', 1),
+                            orientation=settings.get('orientation', 'original'),
+                            rotation=settings.get('rotation', 0),
+                        )
+                        rust_art, scene_rust_session = self._prepare_rust_acrylic(scene, artwork, rust_options, prepared)
                 try:
                     im=self._render_scene_rust(
-                        scene_index, scene, artwork, settings['fit'],
+                        scene_index, scene, rust_art, settings['fit'],
                         fit_policy=settings.get('fit_policy',1),
                         orientation=settings.get('orientation','original'),
                         rotation=settings.get('rotation',0),
                         placement=scene_settings,
                         target=target,
                         output_format=settings['format'],
-                        artwork_session=rust_session,
+                        artwork_session=scene_rust_session,
                     )
                 except Exception:
                     im=None

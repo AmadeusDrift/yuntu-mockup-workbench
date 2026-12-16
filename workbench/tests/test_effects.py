@@ -256,10 +256,24 @@ class EffectsTests(unittest.TestCase):
         self.assertEqual(engine.fit_image(art, (4, 4), 'contain').tobytes(), original.fit_image(art, (4, 4), 'contain').tobytes())
 
     def test_unsupported_fill_opacity_remains_an_explicit_error(self):
-        layer = Layer('shade', mode=BlendMode.SOFT_LIGHT)
-        layer.fill_opacity = 128
+        # Enabled layer styles (FX) + fill_opacity != 255 must still be rejected
+        # because Photoshop applies fill_opacity only to pixels, not FX.
+        fx_layer = Layer('fx_shade', mode=BlendMode.NORMAL)
+        fx_layer.fill_opacity = 128
+        fx_layer.has_effects = lambda: True
+        fx_layer.effects = [SimpleNamespace(
+            enabled=True, name='DropShadow', descriptor={}, blend_mode=BlendMode.NORMAL,
+            color={b'Rd  ': 0, b'Grn ': 0, b'Bl  ': 0},
+            angle=180, distance=2, size=0, noise=0, choke=0, opacity=50,
+        )]
         with self.assertRaisesRegex(ValueError, '填充不透明度'):
-            engine.Compiler(self.folder, 'PRODUCT').compile_layers([layer], (4, 4), 'test')
+            engine.Compiler(self.folder, 'PRODUCT').compile_layers([fx_layer], (4, 4), 'test')
+
+        # Special-8 blend modes whose fill opacity differs from layer opacity must stay rejected.
+        special_layer = Layer('burn', mode=BlendMode.LINEAR_BURN)
+        special_layer.fill_opacity = 128
+        with self.assertRaisesRegex(ValueError, '填充不透明度'):
+            engine.Compiler(self.folder, 'PRODUCT').compile_layers([special_layer], (4, 4), 'test')
 
     def test_fixed_scene_cache_reuses_final_pixels_returns_copies_and_resets_for_size(self):
         fixed_image = Image.new('RGBA', (4, 4), (25, 75, 150, 128))

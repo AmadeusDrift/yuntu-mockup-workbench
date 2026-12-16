@@ -66,7 +66,28 @@ def check_source(caps, options, *, grouped, transparent, max_alpha):
         raise ValueError('印花没有可见主体，无法生成描边或匹配配件')
 
 
-def prepare_scene_artwork(scene, artwork, settings, prepared):
+def acrylic_work_size(size, max_edge, fit='auto'):
+    """Compute a high-quality working size before acrylic distance-field synthesis."""
+    if not max_edge or max_edge <= 0:
+        return tuple(size)
+    w, h = size
+    if w <= 0 or h <= 0:
+        return tuple(size)
+    ref = min(w, h) if fit in ('cover', 'cover_bleed') else max(w, h)
+    if ref <= max_edge:
+        return (w, h)
+    ratio = max_edge / ref
+    return (max(1, round(w * ratio)), max(1, round(h * ratio)))
+
+
+def remap_attachment_points(points, source_size, crop_origin, scale_xy=(1.0, 1.0), pad=0):
+    """Map normalized original-image points into scaled/acrylic pixel coordinates."""
+    arr = np.asarray(points, dtype=float)
+    return ((arr * np.asarray(source_size, dtype=float) - np.asarray(crop_origin, dtype=float))
+            * np.asarray(scale_xy, dtype=float) + pad)
+
+
+def prepare_scene_artwork(scene, artwork, settings, prepared, *, max_edge=None):
     context = {'match_chain': False, 'match_stake': False}
     acrylic = settings.get('acrylic', False)
     matching = settings.get('match_hanging', False)
@@ -78,25 +99,33 @@ def prepare_scene_artwork(scene, artwork, settings, prepared):
         return artwork, context
     if isinstance(artwork, dict):
         check_source(caps, settings, grouped=True, transparent=False, max_alpha=0)
+    orig_artwork = artwork
     source_size, crop_origin, transparent = artwork.info.get(_SOURCE, (artwork.size, (0, 0), None))
     alpha = artwork.convert('RGBA').getchannel('A') if artwork.mode != 'RGBA' else artwork.getchannel('A')
     low, high = alpha.getextrema()
     if transparent is None:
         transparent = low < 255
     check_source(caps, settings, grouped=False, transparent=transparent, max_alpha=high)
-    context['source'] = artwork
+    working_source = artwork
     if acrylic:
         width = checked_width(settings.get('acrylic_width', 2))
-        key = ('acrylic', id(artwork), width)
+        work_size = acrylic_work_size(artwork.size, max_edge, settings.get('fit', 'auto'))
+        key = ('acrylic', id(artwork), width, work_size)
         if key not in prepared:
-            prepared[key] = apply_acrylic(artwork, width, source_transparent=transparent)
-        artwork = prepared[key]
-    pad = (artwork.width-context['source'].width)//2
+            scaled = (artwork.resize(work_size, Image.Resampling.LANCZOS)
+                      if work_size != artwork.size else artwork)
+            decorated = apply_acrylic(scaled, width, source_transparent=transparent)
+            prepared[key] = (decorated, scaled)
+        artwork, working_source = prepared[key]
+    context['source'] = working_source
+    pad = (artwork.width - working_source.width) // 2
     context['pad'] = pad
+    scale_xy = (working_source.width / orig_artwork.width, working_source.height / orig_artwork.height)
     for key in ('attachment_points', 'stake_point'):
         if key in settings:
-            points = np.asarray(checked_option(key, settings[key]), dtype=float)
-            context[key] = points*np.asarray(source_size) - np.asarray(crop_origin) + pad
+            context[key] = remap_attachment_points(
+                checked_option(key, settings[key]), source_size, crop_origin, scale_xy, pad
+            )
     return artwork, context
 
 

@@ -71,6 +71,7 @@ class Service:
         self.cache = DiskCache(self.root / 'cache', self._read('cache-settings.json', {}).get('limit_bytes', 10 * 1024**3))
         self.preview_session = PreviewSession(self.cache)
         self.next_preview_lock = threading.Lock()
+        self._quality_lock = threading.Lock()
         self._verified_source = None
         self._snapshot_id = 0
         self.task = {'status': 'idle', 'kind': '', 'message': '选择模板，开始套图。', 'progress': 0,
@@ -324,6 +325,75 @@ class Service:
             self.save('templates.json', self.templates)
         return {'ok': True}
 
+    @staticmethod
+    def _fallback_scene_quality(template):
+        return {
+            scene['id']: {'acrylic': scene.get('mode') != 'fixed', 'chain': False, 'stake': False}
+            for scene in template.get('scenes', ())
+            if scene.get('mode') != 'skip'
+        }
+
+    def _quality_from_cache(self, template):
+        from cache import cache_key
+        manifest = self.cache.root / cache_key(template) / 'template.json'
+        active = [s for s in template.get('scenes', ()) if s.get('mode') != 'skip']
+        try:
+            cached = json.loads(manifest.read_bytes())
+            scenes = cached['scenes']
+            if (cached.get('version', 0) >= engine.VERSION
+                    and cached.get('source_digest') == template['digest']
+                    and len(scenes) == len(active)):
+                from accessory import scene_capabilities
+                result = compatibility.report(template, [], cached.get('warnings', ()))
+                result['scene_quality'] = {s['id']: scene_capabilities(compiled) for s, compiled in zip(active, scenes)}
+                return result
+        except (FileNotFoundError, OSError, ValueError, KeyError, TypeError):
+            pass
+        return None
+
+    def _persist_compatibility(self, ident, value):
+        with self.lock:
+            current = next((t for t in self.templates if t['id'] == ident), None)
+            if current and compatibility.key(current) == value['key']:
+                current['compatibility'] = value
+                self.save('templates.json', self.templates)
+
+    def ensure_template_quality(self, ident):
+        """Lazily backfill scene_quality for a single selected template without scanning others."""
+        with self.lock:
+            template = copy.deepcopy(self.find(ident))
+        current = compatibility.current(template)
+        if current and isinstance(current.get('scene_quality'), dict):
+            return {'ok': True, 'id': ident, 'compatibility': current,
+                    'scene_quality': current['scene_quality'], 'refreshed': False, 'fallback': False}
+        with self._quality_lock:
+            with self.lock:
+                template = copy.deepcopy(self.find(ident))
+            current = compatibility.current(template)
+            if current and isinstance(current.get('scene_quality'), dict):
+                return {'ok': True, 'id': ident, 'compatibility': current,
+                        'scene_quality': current['scene_quality'], 'refreshed': False, 'fallback': False}
+            report = self._quality_from_cache(template)
+            if report is not None:
+                self._persist_compatibility(ident, report)
+                return {'ok': True, 'id': ident, 'compatibility': report,
+                        'scene_quality': report['scene_quality'], 'refreshed': True, 'fallback': False}
+            try:
+                path = Path(template['path'])
+                if not path.is_file():
+                    raise FileNotFoundError('原 PSD 文件不存在或已移动')
+                if catalog.fingerprint(path)['sha256'] != template['digest']:
+                    raise ValueError('原 PSD 文件已修改')
+                report = catalog.audit(catalog.PSDImage.open(path), template)
+            except Exception as exc:
+                fallback = self._fallback_scene_quality(template)
+                compat = dict(current or {'status': 'pending', 'issues': [], 'warnings': []}, scene_quality=fallback)
+                return {'ok': True, 'id': ident, 'compatibility': compat,
+                        'scene_quality': fallback, 'refreshed': False, 'fallback': True, 'reason': str(exc)}
+            self._persist_compatibility(ident, report)
+            return {'ok': True, 'id': ident, 'compatibility': report,
+                    'scene_quality': report['scene_quality'], 'refreshed': True, 'fallback': False}
+
     def manifest(self, template):
         compatibility.require(template)
         identity = (file_identity(template['path']), template['digest'])
@@ -338,14 +408,17 @@ class Service:
             self._verified_source = identity
         def save_report(value):
             template['compatibility'] = value
-            with self.lock:
-                current = next((t for t in self.templates if t['id'] == template['id']), None)
-                if current and compatibility.key(current) == value['key']:
-                    current['compatibility'] = value
-                    self.save('templates.json', self.templates)
-        return self.cache.ensure(template, lambda folder: catalog.compile_template(
+            self._persist_compatibility(template['id'], value)
+        manifest = self.cache.ensure(template, lambda folder: catalog.compile_template(
             template, folder, lambda message: self.update(message=message),
             report=None if template.get('_legacy_compiler') else save_report))
+        if not template.get('_legacy_compiler'):
+            current = compatibility.current(template)
+            if not (current and isinstance(current.get('scene_quality'), dict)):
+                cached_report = self._quality_from_cache(template)
+                if cached_report is not None:
+                    save_report(cached_report)
+        return manifest
 
     def batch_manifest(self, template, expected_hash):
         """Continue previously started output using exactly its pinned compositor manifest."""
