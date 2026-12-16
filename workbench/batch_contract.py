@@ -697,7 +697,10 @@ def _delivery(service, job, mode, rows, *, require_formal_receipt=False):
         if urls_file.is_file():
             from cloud_export import receipt_links
             try:
-                items, urls = receipt_links(folder, {'exportId': ident, 'rows': rows}, service.cloud.api)
+                items, urls = receipt_links(
+                    folder, {'exportId': ident, 'rows': rows}, service.cloud.api,
+                    image_origins=getattr(service.cloud, 'image_origins', None),
+                )
                 links = {number: (items[number - 1]['sha256'], url) for number, url in urls.items()}
             except (ValueError, OSError, KeyError, TypeError) as exc:
                 return 'failed', {}, None, None, 0, str(exc)
@@ -706,7 +709,10 @@ def _delivery(service, job, mode, rows, *, require_formal_receipt=False):
         elif (folder / 'cloud.sqlite3').is_file():
             from cloud_export import checkpoint_links
             try:
-                links = checkpoint_links(folder, _read(folder / 'plan.json')['cloud'], service.cloud.api)
+                links = checkpoint_links(
+                    folder, _read(folder / 'plan.json')['cloud'], service.cloud.api,
+                    image_origins=getattr(service.cloud, 'image_origins', None),
+                )
             except (sqlite3.Error, ValueError, OSError, KeyError, TypeError):
                 # The uploader can still be opening or replacing its checkpoint.
                 pass

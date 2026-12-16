@@ -25,6 +25,9 @@ import nas_protocol
 from nas_spool import Ledger
 
 RUNTIME = Path(__file__).resolve().parent / 'cloud-runtime'
+DEFAULT_IMAGE_ORIGINS = ('https://img.htcerp.app',)
+ALLOWED_IMAGE_EXTENSIONS = frozenset({'.jpg', '.png', '.webp'})
+_FILE_ID_RE = re.compile(r'[A-Za-z0-9_-]{1,128}')
 PSD_OPERATOR = 'mockup-psd'
 PSD_GROUP = 'mockup-carousel'
 EXCEL_LOCKED_MESSAGE = '图片已全部上传到云图，但汇总表格正被 Excel/WPS 占用；请关闭表格后点击“仅重新生成表格”。'
@@ -94,12 +97,87 @@ def read_json(path):
     return json.loads(path.read_text(encoding='utf-8'))
 
 
-def _validate_receipt_data(items, receipt, batch, origin):
+def _normalize_image_origin(entry):
+    if not isinstance(entry, str):
+        return None
+    origin = entry.strip().rstrip('/')
+    parts = urlsplit(origin)
+    if (parts.scheme != 'https' or not parts.netloc or parts.username or parts.password
+            or parts.path or parts.query or parts.fragment):
+        return None
+    return origin
+
+
+def _parse_image_origins(config):
+    if not isinstance(config, dict):
+        raise ValueError('云图服务配置无效')
+    raw = config.get('imageBases')
+    if raw is None:
+        raw = config.get('publicImageBases')
+    if raw is None:
+        return DEFAULT_IMAGE_ORIGINS
+    if not isinstance(raw, list):
+        raise ValueError('云图图片域名配置无效')
+    origins = []
+    for entry in raw:
+        origin = _normalize_image_origin(entry)
+        if origin is None:
+            raise ValueError('云图图片域名配置无效')
+        if origin not in origins:
+            origins.append(origin)
+    return tuple(origins)
+
+
+def _configured_image_origins():
+    config_path = RUNTIME / 'server.json'
+    if config_path.is_file():
+        return _parse_image_origins(read_json(config_path))
+    return DEFAULT_IMAGE_ORIGINS
+
+
+def _expected_image_ext(filename=''):
+    if not filename:
+        return '.jpg'
+    if not isinstance(filename, str):
+        return None
+    suffix = Path(filename).suffix.lower()
+    if not suffix:
+        return '.jpg'
+    if suffix in ALLOWED_IMAGE_EXTENSIONS:
+        return suffix
+    return None
+
+
+def _is_valid_cloud_url(url, fid, api_origin, image_origins=None, filename=''):
+    if not isinstance(url, str) or not url:
+        return False
+    if not isinstance(fid, str) or not _FILE_ID_RE.fullmatch(fid):
+        return False
+    if isinstance(api_origin, str):
+        api_base = api_origin.strip().rstrip('/')
+        if api_base and url == f'{api_base}/img/{fid}':
+            return True
+    ext = _expected_image_ext(filename)
+    if ext is None:
+        return False
+    candidates = _configured_image_origins() if image_origins is None else image_origins
+    if isinstance(candidates, str):
+        candidates = (candidates,)
+    for entry in candidates:
+        img_origin = _normalize_image_origin(entry)
+        if img_origin and url == f'{img_origin}/{fid}{ext}':
+            return True
+    return False
+
+
+def _validate_receipt_data(items, receipt, batch, origin, image_origins=None):
     if not isinstance(receipt, dict):
         raise ValueError('云图回执格式无效')
     rows = receipt['rows']
     if not isinstance(rows, list) or receipt['exportId'] != batch['exportId'] or len(rows) != len(items):
         raise ValueError('云图回执与本次导出不符')
+    if image_origins is None:
+        image_origins = _configured_image_origins()
     links, ids = {}, set()
     for row in rows:
         if not isinstance(row, dict):
@@ -108,28 +186,30 @@ def _validate_receipt_data(items, receipt, batch, origin):
         if type(number) is not int or not 1 <= number <= len(items) or number in links:
             raise ValueError('云图回执图位无效或重复')
         item = items[number - 1]
-        if (row['file'] != item['file'] or row['sha256'] != item['sha256'] or fid in ids
-                or not isinstance(fid, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', fid)
-                or row['url'] != origin.rstrip('/') + '/img/' + fid):
+        if (row['file'] != item['file'] or row['sha256'] != item['sha256']
+                or not isinstance(fid, str) or fid in ids
+                or not _is_valid_cloud_url(row.get('url'), fid, origin, image_origins, filename=item['file'])):
             raise ValueError('云图链接与本批成品记录不符')
         ids.add(fid)
         links[number] = row['url']
     return links
 
 
-def receipt_links(folder, batch, origin):
+def receipt_links(folder, batch, origin, image_origins=None):
     items = read_json(folder / 'items.json')
     nas_export.check_inventory(batch['rows'], items)
     receipt = read_json(folder / 'urls.json')
-    links = _validate_receipt_data(items, receipt, batch, origin)
+    links = _validate_receipt_data(items, receipt, batch, origin, image_origins=image_origins)
     return items, links
 
 
-def checkpoint_links(folder, batch, origin):
+def checkpoint_links(folder, batch, origin, image_origins=None):
     """Expose remotely confirmed members of an interrupted or in-flight upload."""
     path = folder / 'cloud.sqlite3'
     if not path.is_file():
         return {}
+    if image_origins is None:
+        image_origins = _configured_image_origins()
     owner = batch['owner']
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=.2)) as db:
         header = db.execute('SELECT meta FROM checkpoint WHERE owner=?', (owner,)).fetchone()
@@ -147,20 +227,21 @@ def checkpoint_links(folder, batch, origin):
             if number > len(batch['rows']):
                 continue
             item = json.loads(raw)
+            expected_file = batch['rows'][number - 1]['file']
             fid, url, digest = item.get('fileId'), item.get('url'), item.get('sha256')
             if (item.get('status') != 'success' or item.get('id') != str(number)
-                    or item.get('relativePath') != batch['rows'][number - 1]['file']
+                    or item.get('relativePath') != expected_file
                     or not isinstance(digest, str) or not nas_protocol.HASH.fullmatch(digest)
-                    or not isinstance(fid, str) or fid in used_ids or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', fid)
-                    or url != origin.rstrip('/') + '/img/' + fid):
+                    or not isinstance(fid, str) or fid in used_ids
+                    or not _is_valid_cloud_url(url, fid, origin, image_origins, filename=expected_file)):
                 continue
             links[number] = digest, url
             used_ids.add(fid)
         return links
 
 
-def assemble(folder, batch, origin, destination=None):
-    items, links = receipt_links(folder, batch, origin)
+def assemble(folder, batch, origin, destination=None, image_origins=None):
+    items, links = receipt_links(folder, batch, origin, image_origins=image_origins)
     raw = json.dumps(dict(exportId=batch['exportId'], items=items), ensure_ascii=False).encode()
     table = [item | {'url': links[index]} for index, item in enumerate(items, 1)]
     workbook = nas_group.workbook_bytes(batch, table, 1, hashlib.sha256(raw).hexdigest(), cloud=True)
@@ -190,9 +271,11 @@ class CloudExports:
         self.service = service
         self.root = service.root / 'cloud-exports'
         self.root.mkdir(exist_ok=True)
-        self.api = read_json(RUNTIME / 'server.json')['apiBase'].rstrip('/')
+        server_config = read_json(RUNTIME / 'server.json')
+        self.api = server_config['apiBase'].rstrip('/')
         if urlsplit(self.api).scheme != 'https':
             raise ValueError('云图服务地址无效')
+        self.image_origins = _parse_image_origins(server_config)
         self.jobs = {}
         self.waiting = []
         self.retry_timers = {}
@@ -682,7 +765,7 @@ class CloudExports:
             if not raw_urls:
                 raise ValueError('云图回执为空')
             receipt = json.loads(raw_urls.decode('utf-8'))
-            _validate_receipt_data(items, receipt, batch, self.api)
+            _validate_receipt_data(items, receipt, batch, self.api, image_origins=self.image_origins)
             return True
         except (UnicodeDecodeError, ValueError, KeyError, TypeError):
             with suppress(OSError):
@@ -873,7 +956,7 @@ class CloudExports:
         delays = list(self.excel_retry_delays)
         for attempt in range(len(delays) + 1):
             try:
-                return assemble(folder, batch, self.api, destination)
+                return assemble(folder, batch, self.api, destination, image_origins=self.image_origins)
             except OSError as exc:
                 locked = isinstance(exc, PermissionError) or getattr(exc, 'winerror', None) in (5, 32, 33)
                 if not locked:
@@ -984,7 +1067,7 @@ class CloudExports:
                 self.update(ident, **extra_updates, **delivered)
 
         if batch.get('skip_excel_export'):
-            items, _links = receipt_links(folder, batch, self.api)
+            items, _links = receipt_links(folder, batch, self.api, image_origins=self.image_origins)
             raw = json.dumps(dict(exportId=batch['exportId'], items=items), ensure_ascii=False).encode()
             if 'localOutput' in batch:
                 commit_ready(None, {'workbookPath': None})

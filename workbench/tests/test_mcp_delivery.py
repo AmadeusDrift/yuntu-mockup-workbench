@@ -177,3 +177,73 @@ class BatchDeliveryTests(unittest.TestCase):
         self.assertEqual(self.service.queue.jobs[-1]['status'], 'done')
         self.assertEqual(self.service.queue.jobs[-1]['cloudId'], ident)
         self.assertEqual(self.get_batch(self.service, batch)['rendered_count'], 3)
+
+    def test_cloud_delivery_supports_new_direct_and_mixed_urls_across_checkpoint_workbook_and_manifest(self):
+        self.add_artwork('third', 'frame', 'variant-03', 'green')
+        self.document['export'].update(mode='cloud', format='jpg')
+        plan = self.plan()
+        cloud = self.service.cloud
+        img_origin = 'https://img.htcerp.app'
+        with patch.object(cloud, 'retry_delays', ()), patch.object(cloud, 'session', side_effect=ConnectionError('test offline')):
+            batch = self.submit_batch(self.service, plan['plan_id'], 'cloud-dual-track-delivery')['batch_id']
+            cloud_id = self.service.queue.jobs[-1]['cloudId']
+            self.until(lambda: self.service.queue.jobs[-1]['status'] == 'done' and cloud.active is None)
+        folder = cloud.root / cloud_id
+        sealed = json.loads((folder / 'items.json').read_bytes())
+        saved_batch = json.loads((folder / 'plan.json').read_bytes())['cloud']
+        receipt = [
+            dict(
+                number=i,
+                file=item['file'],
+                sha256=item['sha256'],
+                fileId=f'dual-{i}',
+                url=(f'{cloud.api}/img/dual-{i}' if i == 2 else f'{img_origin}/dual-{i}.jpg'),
+            )
+            for i, item in enumerate(sealed, 1)
+        ]
+        with sqlite3.connect(folder / 'cloud.sqlite3') as checkpoint:
+            checkpoint.execute('CREATE TABLE checkpoint(owner TEXT, meta TEXT)')
+            checkpoint.execute('CREATE TABLE checkpoint_item(owner TEXT, itemId TEXT, data TEXT)')
+            owner = saved_batch['owner']
+            meta = dict(ownerId=owner, clientTaskId=saved_batch['batchId'], groupId=saved_batch['groupId'])
+            checkpoint.execute('INSERT INTO checkpoint VALUES (?,?)', (owner, json.dumps(meta)))
+            checkpoint_rows = [
+                ('1', sealed[0]['file'], sealed[0]['sha256'], 'dual-1', f'{img_origin}/dual-1.jpg'),
+                ('2', sealed[1]['file'], sealed[1]['sha256'], 'dual-2', f'{cloud.api}/img/dual-2'),
+                ('3', sealed[2]['file'], sealed[2]['sha256'], 'dual-3', 'https://evil.example/dual-3.jpg'),
+                ('4', sealed[3]['file'], sealed[3]['sha256'], 'dual-4', f'{img_origin}/dual-4.gif'),
+            ]
+            for number, rel, digest, fid, url in checkpoint_rows:
+                item = dict(id=number, status='success', relativePath=rel, sha256=digest, fileId=fid, url=url)
+                checkpoint.execute('INSERT INTO checkpoint_item VALUES (?,?,?)', (owner, number, json.dumps(item)))
+        checkpoint.close()
+
+        partial = self.get_batch(self.service, batch)
+        self.assertEqual(partial['complete_count'], 2)
+        self.assertEqual(partial['results'][0]['url'], f'{img_origin}/dual-1.jpg')
+        self.assertEqual(partial['results'][1]['url'], f'{cloud.api}/img/dual-2')
+        self.assertIsNone(partial['results'][2]['url'])
+        self.assertIsNone(partial['results'][3]['url'])
+
+        (folder / 'urls.json').write_text(json.dumps(dict(exportId=cloud_id, rows=receipt)), encoding='utf-8')
+        with patch.object(self.service, 'start', side_effect=AssertionError('must not re-render on upload retry')):
+            control_batch(self.service, batch, 'retry')
+            self.until(lambda: cloud.jobs[cloud_id]['upload'] == 'ready')
+
+        done = self.get_batch(self.service, batch)
+        self.assertTrue(done['ready_to_fill'])
+        self.assertEqual(done['complete_count'], 4)
+        self.assertTrue(done['manifest_path'] and Path(done['manifest_path']).is_file())
+        manifest = json.loads(Path(done['manifest_path']).read_text(encoding='utf-8'))
+        for row, manifest_row, uploaded in zip(done['results'], manifest['results'], receipt):
+            self.assertEqual(row['url'], uploaded['url'])
+            self.assertEqual(manifest_row['url'], uploaded['url'])
+
+        with ZipFile(done['workbook_path']) as workbook:
+            sheet = workbook.read('xl/worksheets/sheet1.xml').decode('utf-8')
+        cells = {cell.get('r'): ''.join(cell.itertext()) for cell in ElementTree.fromstring(sheet).findall('.//{*}c')}
+        self.assertEqual(cells['A2'], 'variant-01')
+        self.assertEqual(cells['B2'], receipt[1]['url'])
+        self.assertEqual(cells['E2'], receipt[0]['url'])
+        self.assertIn(receipt[2]['url'], cells.values())
+        self.assertIn(receipt[3]['url'], cells.values())
